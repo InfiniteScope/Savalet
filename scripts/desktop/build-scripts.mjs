@@ -6,6 +6,7 @@ export function buildScripts(destination, identity) {
     entryPoints: {
       "scripts/start-local": "scripts/start-local.mjs",
       "scripts/agent-learning-worker": "apps/server/src/agent-learning-worker.mjs",
+      "scripts/compat-worker": "apps/server/src/extensions/compat-worker.mjs",
       "apps/mcp-server/src/main": "apps/mcp-server/src/main.ts",
       "apps/cli/src/main": "apps/cli/src/main.ts",
       // The lazy offline CLI resolves its fallback root three directories up.

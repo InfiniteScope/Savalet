@@ -154,7 +154,9 @@ function allowedHistory(sessions, refusals, blocked, limited, invalid, refusedTu
   const kept = new Set(allowed);
   const removed = sessions.filter(s => !kept.has(s)).map(s => s.session_id);
   const invalidated = [...new Set([...blocked, ...removed].map(hash))];
+  const earlierCutoff = refusals.reduce((at, item) => Math.max(at, item.time), 0);
   return { ...summarize(allowed, limited, invalid), ...(invalidated.length ? { invalidated } : {}),
+    ...(earlierCutoff && { earlierCutoff }),
     ...(refusedTurns.length && { refusedTurns }), ...(pendingTurns.length && { pendingTurns }) };
 }
 
@@ -774,7 +776,7 @@ async function openCode(since, prior) {
       const current = checked(path);
       if (historyIdentity !== hash(JSON.stringify([path, current.dev, current.ino, current.birthtimeMs]))) throw Error();
     }
-    return { fingerprint, ...result };
+    return { fingerprint, database: historyIdentity, ...result };
   } finally { db.close(); }
 }
 
@@ -964,6 +966,11 @@ async function collect({ client, since, prior, paths, deep: requested }) {
   const blocked = [...next].filter(([, row]) => excluded.has(row.turns)).map(([path]) => hash(path));
   const pending = [...next.values()].flatMap(row => row.invalid || row.limited ? [] : incomplete.get(row.turns)?.proofs ?? []);
   const result = allowedHistory(sessions, refusals, blocked, limited, invalid, proofs, pending);
+  // A known transcript rewritten to empty must lose its evidence. Files
+  // outside the bounded scan are intentionally not considered removed.
+  const emptyChats = [...next].filter(([, row]) => !row.limited && !readable(row.turns))
+    .map(([path]) => hash(hash(path)));
+  if (emptyChats.length) result.emptyChats = emptyChats;
   if (deferred) result.stats.deferred = deferred;
   return { fingerprint, ...result, ...(noChange ? { sessions: [], unchanged: true } : {}),
     bytes: total - budget.input };

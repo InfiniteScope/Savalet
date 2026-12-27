@@ -18,6 +18,7 @@ test("the first-run guide and the searchable handbook share destinations in both
       assert.equal(library.some(row => row.id === "terminal"), isDesktop);
       assert.equal(chapters.some(row => row.id === "interop"), true);
       assert.equal(chapters.some(row => row.id === "plugins"), true);
+      assert.equal(chapters.some(row => row.id === "plugins" && matchesTopic(row, "vendor")), local);
       for (const topic of chapters) {
         assert.equal(library.find(row => row.id === topic.id)?.destination, topic.destination);
       }

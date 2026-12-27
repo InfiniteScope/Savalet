@@ -8,7 +8,7 @@ import type { WithdrawalVeto } from "./preference-withdrawal.ts";
 // A length limit on a deliverable belongs to that deliverable. Only count
 // direct questions about a subject, never quoted input, tests or instructions
 // for another reader. The numbers and subjects are not part of the draft.
-function briefQuestion(text: string) {
+export function briefQuestion(text: string) {
   const cap = /(?:控制在|不超过|最多|限)?\s*(\d{1,3})\s*(?:个?字(?:以内|之内|内)|句(?:话)?以?内)|\b(?:in|under|within|at most|no more than) (\d{1,3}) (words?|sentences?)\b/iu.exec(text);
   const limit = cap && Number(cap[1] ?? cap[2]);
   if (cap && (/\d$/u.test(text.slice(0, cap.index)) || !limit || limit > (/句|sentence/iu.test(cap[0]) ? 4 : cap[1] ? 200 : 100))) return;

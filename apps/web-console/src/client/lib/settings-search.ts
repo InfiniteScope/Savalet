@@ -42,6 +42,8 @@ const panels = [
   ["storage", "locations", "当前数据位置", "Data locations", "数据目录 路径 数据在哪 本地存储 空间 用量 location directory path disk"],
   ["storage", "notes", "默认笔记目录", "Notes folder", "本地笔记 目录 笔记库 文件夹 写入 保存位置 notes folder"],
   ["storage", "transfer", "数据迁移与备份", "Migration and backup", "搬家 备份 恢复 导入 还原 换机 旧版数据 旧数据 恢复备份 开发版 丢失 数据找不到 迁移 备份恢复 backup migration import restore"],
+  ["plugins", "official", "官方插件", "Built-in plugins", "内置插件 插件卸载 装回 official plugins reinstall"],
+  ["plugins", "vendor", "我的插件", "My plugins", "导入插件 个人插件 插件包 开发 本地插件 扫描 脚本 隔离检测 工具 连接 DSH 知识库 配对码 vendor DSH Pi scan script import personal plugins /plugin connect dsh-bridge pair"],
   ["plugins", "extensions", "技能与 MCP", "Skills and MCP", "技能 导入技能 连接 MCP 服务 Agent Skills SKILL.md MCP Client"],
   ["plugins", "local-notes", "本地文件写入", "Local file writing", "local-notes 笔记插件 写入插件 本地写入 Office Word Excel PPT"],
   ["plugins", "research-agent", "文档研读", "Document review", "长文 研究助手 research"],
@@ -83,7 +85,7 @@ export function settingsDestinations(query: string, language: UiLanguage, canMan
     ? [{ tab: "general" as const, id, label: language === "en" ? en : zh }] : []) : [];
   const sections = canManage ? panels.flatMap(([tab, id, zh, en, aliases]) => {
     if ((id === "transfer" || id === "translation") && !local) return [];
-    if (tab === "plugins" && !local && id === "extensions") return [];
+    if (tab === "plugins" && !local && (id === "extensions" || id === "vendor")) return [];
     if (tab === "plugins" && !desktop && (id === "harness-dock" || id.startsWith("desktop-"))) return [];
     return matches([zh, en, aliases].join(" ")) ? [{ tab, id, label: language === "en" ? en : zh }] : [];
   }) : [];

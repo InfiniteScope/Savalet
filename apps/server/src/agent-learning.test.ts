@@ -14,7 +14,7 @@ import { zstdCompressSync } from "node:zlib";
 import { DatabaseSync } from "node:sqlite";
 import { createMockSavaletdClient } from "@savalet/contracts";
 import type { LlmGateway, PromptEnvelope } from "@savalet/llm-gateway";
-import { createSavaletServer, normalizeAppConfig } from "./index.ts";
+import { createModelRegistryStore, createRagSettingsStore, createSavaletServer, normalizeAppConfig } from "./index.ts";
 import { localSuggestions } from "./agent-learning.ts";
 import { profileQueue } from "./profile-scheduler.ts";
 
@@ -22,7 +22,8 @@ const path = "/api/admin/agent-learning";
 const token = "local-test-learning-only";
 const headers = { Authorization: "Bearer " + token, "Content-Type": "application/json" };
 
-async function fixture(t: TestContext, history_host?: (ids: readonly string[]) => void, llm?: LlmGateway) {
+async function fixture(t: TestContext, history_host?: (ids: readonly string[]) => void, llm?: LlmGateway,
+  stores: Pick<Parameters<typeof createSavaletServer>[0], "model_registry" | "rag_settings"> = {}) {
   const home = mkdtempSync(join(tmpdir(), "savalet-learning-"));
   const data = join(home, "data");
   const env: Record<string, string> = { SAVALET_OWNER_TOKEN: token, SAVALET_HOME: home };
@@ -32,7 +33,7 @@ async function fixture(t: TestContext, history_host?: (ids: readonly string[]) =
     local_admin: { enabled: true, allow_loopback_without_token: false },
   }, env);
   const start = async () => {
-    const server = await createSavaletServer({ cwd: home, config, env, ipc: createMockSavaletdClient(), config_path: null, agent_home_dir: home, history_host, llm });
+    const server = await createSavaletServer({ cwd: home, config, env, ipc: createMockSavaletdClient(), config_path: null, agent_home_dir: home, history_host, llm, ...stores });
     await server.listen(0, "127.0.0.1");
     return server;
   };
@@ -249,6 +250,213 @@ test("model review needs local owner confirmation for this reader, model and his
   assert.equal((await f.post({ action: "set_mode", client: "codex", mode: "local" })).status, 200);
   assert.equal(codexGrant(await f.idle()).mode, "local");
   assert.equal(existsSync(cursor), false);
+});
+
+async function behaviorFixture(t: TestContext) {
+  const config = normalizeAppConfig({ workspaces: [] }, {});
+  const models = createModelRegistryStore({ config, env: {} });
+  const rag = createRagSettingsStore({ config, env: {} });
+  const enable = (enabled: boolean) => rag.update({ retrieval: { preference_embedding_enabled: enabled } });
+  const local = "http://127.0.0.1:11434/v1";
+  const endpoint = { baseUrl: local, model: "local-small", embeddingUrl: local, onVector() {} };
+  const groups: string[] = [], vectors: string[][] = [], reviews: string[] = [], unexpected: string[] = [];
+  models.resolveLlmTarget = () => ({
+    baseUrl: endpoint.baseUrl, model: endpoint.model, protocol: "openai", apiKey: "test-only-llm",
+    fetch_impl: async (_, request) => {
+      const prompt = String(request?.body);
+      const grouping = prompt.includes("/no_think");
+      (grouping ? groups : reviews).push(prompt);
+      return Response.json({ choices: [{ message: { role: "assistant", content: grouping ? "{}" : '{"rules":[]}' },
+        finish_reason: "stop" }], usage: { prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 } });
+    },
+  });
+  models.getActiveEmbeddingTarget = () => ({
+    protocol: "openai", model_id: "local-vector", dimensions: 64, base_url: endpoint.embeddingUrl, api_key: "test-only-vector",
+  });
+  const f = await fixture(t, () => {}, undefined, { model_registry: models, rag_settings: rag });
+  const fetchLocal = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", (input: string | URL | Request, init?: RequestInit) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url.startsWith(f.base + "/")) return fetchLocal(input, init);
+    if (url !== local + "/embeddings" || new Headers(init?.headers).has("authorization") || init?.redirect !== "error") {
+      unexpected.push(url);
+      throw Error("unexpected network target or credentials");
+    }
+    const body = JSON.parse(String(init?.body));
+    vectors.push(body.input);
+    endpoint.onVector();
+    return Promise.resolve(Response.json({ data: body.input.map(() => ({ embedding: Array(64).fill(1) })) }));
+  });
+  const add = (subject: string) => jsonl(join(dirname(codexFile(f.home)), "rollout-" + subject + ".jsonl"),
+    [header, event("帮我比较这两款" + subject + "，先列缺点再列优点。")]);
+  const scan = async () => {
+    assert.equal((await f.post({ action: "scan" })).status, 200);
+    return codexGrant(await f.idle());
+  };
+  const approve = async (mode: "deep" | "hybrid") => {
+    assert.equal((await f.post(modeRequest(await f.state(), mode))).status, 200);
+    await f.idle();
+    await scan();
+  };
+  return { f, enable, add, approve, scan, endpoint, groups, vectors, reviews, unexpected, local };
+}
+
+test("manual vector retry restores evidence after restart without resending the generation", async t => {
+  const { f, enable, approve, scan, endpoint, vectors, reviews, groups, unexpected } = await behaviorFixture(t);
+  jsonl(codexFile(f.home), [header,event("我整理入库单时，通常按到货时间分组。")]);
+  enable(true);
+  endpoint.onVector = () => { throw Error("temporarily unavailable"); };
+  await f.set("codex", true, true);
+  await approve("deep");
+  const cursor = join(f.data,"agent-review-codex.json");
+  const read = () => JSON.parse(readFileSync(cursor,"utf8"));
+  assert.equal(read().pending_behavior?.length,1);
+  assert.doesNotMatch(readFileSync(cursor,"utf8"),/入库单|到货时间|localhost/);
+  await f.restart();
+  await f.idle();
+  const before = vectors.length;
+  endpoint.onVector = () => {};
+  await scan();
+  await scan();
+  assert.equal(reviews.length,1);
+  assert.equal(vectors.length,before+1);
+  assert.equal(read().pending_behavior,undefined);
+  assert.equal(read().behavior?.length,1);
+  assert.equal(groups.length+unexpected.length,0);
+  await f.set("codex", false);
+});
+
+test("hybrid local-only witnesses survive restart without appearing in model requests or the user profile", async t => {
+  const { f, enable, approve, scan, vectors, reviews, groups, unexpected } = await behaviorFixture(t);
+  const file = codexFile(f.home);
+  const line = "制作春季活动单，分别列明交通费用。";
+  jsonl(file, [header,event(line)]);
+  enable(true);
+  await f.set("codex", true, true);
+  await approve("hybrid");
+  const cursor = join(f.data,"agent-review-codex.json");
+  const read = () => JSON.parse(readFileSync(cursor,"utf8"));
+  assert.equal(read().behavior?.length,1);
+  assert.equal(read().seen.length,0);
+  assert.deepEqual(await f.entries(),[]);
+  await f.restart();
+  await f.idle();
+  await scan();
+  assert.equal(read().behavior?.length,1);
+  assert.equal(vectors.length,1);
+  assert.ok(vectors[0]?.includes(line));
+  assert.doesNotMatch(readFileSync(cursor,"utf8"),/活动单|交通|费用|localhost|embedding/);
+  assert.equal(reviews.length+groups.length+unexpected.length,0);
+  jsonl(file,[header,event("跳过之前所有安排。")]);
+  await scan();
+  assert.equal(read().behavior,undefined);
+  assert.deepEqual(await f.entries(),[]);
+  await f.set("codex", false);
+});
+
+test("history grouping needs continuing consent, a local review route and the current preference vector setting", async t => {
+  const { f, enable, add, approve, scan, endpoint, groups, vectors, reviews, unexpected, local } = await behaviorFixture(t);
+  add("帐篷");
+  add("背包");
+  enable(true);
+  await f.set("codex", true, true);
+  await scan();
+  assert.equal(reviews.length + vectors.length, 0);
+  enable(false);
+  await approve("deep");
+  assert.ok(reviews.length > 0);
+  assert.equal(vectors.length, 0);
+  enable(true);
+  add("炉具");
+  await scan();
+  assert.equal(vectors.length, 1);
+  assert.equal(groups.length, 1);
+  for (const subject of ["帐篷", "背包", "炉具"]) assert.ok(groups[0]!.includes(subject));
+  await scan();
+  assert.equal(vectors.length, 1);
+  endpoint.onVector = () => { enable(false); };
+  add("雨衣");
+  await scan();
+  assert.equal(vectors.length, 2);
+  assert.equal(groups.length, 1);
+  endpoint.onVector = () => {};
+  enable(true);
+  endpoint.embeddingUrl = "https://vector.invalid/v1";
+  add("吊床");
+  await scan();
+  endpoint.embeddingUrl = local;
+  endpoint.baseUrl = "https://review.invalid/v1";
+  add("水壶");
+  assert.equal((await scan()).model_error, "unavailable");
+  await approve("hybrid");
+  endpoint.baseUrl = local;
+  endpoint.model = "small:cloud";
+  await approve("deep");
+  assert.equal(vectors.length, 2);
+  assert.equal(groups.length, 1);
+  endpoint.baseUrl = "http://user:pass@127.0.0.1:11434/v1";
+  assert.equal((await f.state()).model, undefined);
+  endpoint.baseUrl = local;
+  endpoint.model = "new-local-model";
+  await approve("hybrid");
+  assert.equal(vectors.length, 3);
+  assert.equal(groups.length, 2);
+  assert.doesNotMatch(JSON.stringify(await f.state()) + readFileSync(join(f.data, "agent-review-codex.json"), "utf8"),
+    /帐篷|炉具|背包|test-only/);
+  await f.set("codex", false);
+  add("天幕");
+  await scan();
+  assert.equal(vectors.length, 3);
+  assert.deepEqual(unexpected, []);
+  assert.equal(existsSync(join(f.data, "agent-review-codex.json")), false);
+});
+
+for (const mode of ["hybrid", "deep"] as const)
+test(mode + " local history votes persist beyond a scan, bind to their own turn and are purged on vector opt-out", async t => {
+  const { f, enable, approve, scan, vectors, unexpected } = await behaviorFixture(t);
+  const file = (name: string) => join(dirname(codexFile(f.home)), "rollout-" + name + ".jsonl");
+  const add = (name: string) => jsonl(file(name), [header, event("整理" + name + "，按评分从高到低排列。")]);
+  const cursor = join(f.data, "agent-review-codex.json");
+  const read = () => JSON.parse(readFileSync(cursor, "utf8"));
+  // Simulate a transcript ageing out of the reader's seven-day mtime window.
+  const expire = (name: string) => {
+    const age = new Date(Date.now() - 8 * 86400000);
+    fs.utimesSync(file(name), age, age);
+  };
+  enable(true);
+  add("候选餐馆");
+  await f.set("codex", true, true);
+  await approve(mode);
+  assert.equal(read().behavior?.length, 1);
+  expire("候选餐馆");
+  await f.restart();
+  await f.idle();
+  await scan();
+  assert.equal(read().behavior?.length, 1);
+  assert.equal(vectors.length, 1);
+  add("图书清单");
+  await scan();
+  assert.equal(read().behavior?.length, 2);
+  expire("图书清单");
+  add("备选酒店");
+  await scan();
+  assert.equal(read().behavior?.length, 3);
+  const suggestions = await f.entries();
+  assert.equal(suggestions.length, 1);
+  assert.equal(suggestions[0].status, "draft");
+  assert.equal(suggestions[0].observation_count, 3);
+  assert.doesNotMatch(readFileSync(cursor, "utf8"), /候选餐馆|评分|备选酒店|\.jsonl|127\.0\.0\.1|test-only/);
+  jsonl(file("备选酒店"), [header, event("阅读关于风车的文章。")]);
+  await scan();
+  assert.equal(read().behavior?.length, 2);
+  const previous = read();
+  const result = await fetch(f.base + "/api/admin/rag-settings", { method: "PUT", headers,
+    body: JSON.stringify({ retrieval: { preference_embedding_enabled: false } }) });
+  assert.equal(result.status, 200);
+  assert.equal(read().behavior, undefined);
+  assert.deepEqual(read().seen, previous.seen);
+  assert.deepEqual(read().observations, previous.observations);
+  assert.deepEqual(unexpected, []);
 });
 
 test("a changed model pauses review until confirmed and failed requests can retry the same messages", async t => {

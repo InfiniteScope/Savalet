@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants, copyFileSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { constants, copyFileSync, lstatSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { replaceStagedFile } from "./local-state.ts";
 import { dirname, join } from "node:path";
 import { isPublicWorkspace, workspaceRoot, type WorkspaceConfig } from "./config.ts";
 import { pathsOverlap, realPathOrSelf, resolveNotesDirectory, resolveWorkspaceDirectory } from "./local-directory.ts";
@@ -172,9 +173,14 @@ export function writeContextPackToDir(
       if (unchanged(dest, previous) !== replace) conflict("导出期间目标文件发生变化。");
     }
     // The compiler places MANIFEST.json last. New files use exclusive creation.
-    for (const [index, { dest, replace }] of plan.entries()) {
+    for (const [index, { dest, replace, previous, file }] of plan.entries()) {
       const temp = staged[index]!;
-      if (replace) renameSync(temp, dest);
+      if (replace) replaceStagedFile(temp, dest, () => {
+        for (const parent of parents) checkParent(parent);
+        if (!unchanged(dest, previous) || !existingFile(temp) || readFileSync(temp, "utf8") !== file.content) {
+          conflict("导出期间文件发生变化，已停止替换。");
+        }
+      });
       else copyFileSync(temp, dest, constants.COPYFILE_EXCL);
     }
   } finally {

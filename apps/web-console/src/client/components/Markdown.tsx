@@ -13,6 +13,7 @@ import type { InlineToken, MarkdownBlock, TableAlign } from "../lib/markdown.ts"
 
 export interface MarkdownProps {
   source: string;
+  en?: boolean;
   onCitation?: (evidenceId: string) => void;
   onCitationHover?: (evidenceId: string | null) => void;
   selectedEvidenceId?: string | null;
@@ -130,16 +131,19 @@ function Inline({
   );
 }
 
-function CodeBlock({ lang, code }: { lang: string; code: string }) {
+function CodeBlock({ lang, code, en }: { lang: string; code: string; en?: boolean }) {
   const [copied, setCopied] = useState(false);
+  const [failed, setFailed] = useState(false);
 
   const copy = async (): Promise<void> => {
     try {
       await navigator.clipboard.writeText(code);
+      setFailed(false);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1600);
     } catch {
       setCopied(false);
+      setFailed(true);
     }
   };
 
@@ -148,7 +152,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
       <figcaption className="code-head">
         <span className="code-lang">{lang.length > 0 ? lang : "text"}</span>
         <button type="button" className="copy-btn" onClick={copy}>
-          {copied ? "已复制" : "复制"}
+          {failed ? (en ? "Retry copy" : "重试复制") : copied ? (en ? "Copied" : "已复制") : (en ? "Copy" : "复制")}
         </button>
       </figcaption>
       <pre className="code-body">
@@ -193,7 +197,7 @@ function renderBlock(
         </p>
       );
     case "code":
-      return <CodeBlock key={key} lang={block.lang} code={block.code} />;
+      return <CodeBlock key={key} lang={block.lang} code={block.code} en={props.en} />;
     case "list": {
       const items = block.items.map((item, itemIndex) => (
         <li key={`${key}-item-${itemIndex}`} className="md-list-item">

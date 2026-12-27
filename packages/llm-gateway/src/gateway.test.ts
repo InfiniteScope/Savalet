@@ -107,6 +107,25 @@ test("OpenAI payloads include explicit effort only for the selected reasoning mo
   );
 });
 
+test("only a local Qwen3 extraction asks to skip reasoning", async () => {
+  const payloads: Record<string, unknown>[] = [];
+  for (const [baseUrl, model, disable_thinking] of [
+    ["http://127.0.0.1:11434/v1","qwen3:1.7b",true],
+    ["http://localhost:11434/v1","qwen3:1.7b",false],
+    ["http://localhost:11434/v1","other",true],
+    ["https://localhost.example.org/v1","qwen3:1.7b",true],
+  ] as const) {
+    const gateway = createOpenAiCompatibleGateway({baseUrl, fastModel:model, mainModel:model,
+      fetch_impl: async (_url, init) => {
+        payloads.push(JSON.parse(String(init?.body)));
+        return Response.json({ choices: [{ message: {content: "ok"} }] });
+      }});
+    await gateway.generate(ENVELOPE, budget(), { disable_thinking });
+  }
+  assert.deepEqual(payloads.map(p => p.reasoning_effort), ["none",undefined,undefined,undefined]);
+  assert.deepEqual(payloads.map(p => p.response_format), [{ type: "json_object" },undefined,undefined,undefined]);
+});
+
 test("mock gateway records call count and usage without external network", async () => {
   const gateway = new MockLlmGateway({
     replies: [

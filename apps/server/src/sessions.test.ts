@@ -47,6 +47,43 @@ function sampleAnswer(text: string, withEvidence = true): Answer {
   };
 }
 
+test("local tool exchanges survive reload but stay out of model history, compaction and profile learning", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "savalet-local-history-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const open = () => createSessionStore({
+    sessions_dir: dir, persist: true, compaction: normalizeAppConfig({}).context_compaction,
+  });
+  const store = open();
+  const id = "local_tools";
+  for (const [input, output, local] of [
+    ["/plugin glossary/lookup private-first", "private-answer", true],
+    ["visible-first", "visible-answer", false],
+    ["/plugin glossary/lookup private-second", "private-again", true],
+    ["visible-second", "visible-tail", false],
+  ] as const) store.recordExchange(id, {
+    user_message: input, user_created_at: new Date().toISOString(), answer: sampleAnswer(output, false), exclude_from_context: local,
+  });
+  const reload = open();
+  const saved = reload.getSession(id)!.session;
+  assert.doesNotMatch(saved.title, /private/);
+  assert.equal(saved.messages.length, 8);
+  assert.equal(saved.messages.filter(m => m.exclude_from_profile).length, 4);
+  assert.equal(saved.messages[1]?.text, "private-answer");
+  const before = reload.projectContext(id);
+  assert.equal(before.session_window.recent_turns, 2);
+  assert.doesNotMatch(JSON.stringify(before), /private/);
+  const llm = new MockLlmGateway({ handler: () => ({ text: "A summary of the first visible pair of messages." }) });
+  const result = await reload.compactSession(id, { mode: "manual", llm });
+  assert.ok(result.compacted);
+  assert.match(JSON.stringify(llm.calls), /visible-first/);
+  assert.doesNotMatch(JSON.stringify(llm.calls), /private|visible-second/);
+  const after = open().projectContext(id);
+  assert.equal(after.stats.latest_checkpoint?.covered_until_index, 3);
+  assert.equal(after.session_window.recent_turns, 1);
+  assert.match(JSON.stringify(after), /visible-tail/);
+  assert.doesNotMatch(JSON.stringify(after), /private|visible-first/);
+});
+
 test("session store persists to disk, reloads intact, and masks raw evidence into compact refs", () => {
   const dir = mkdtempSync(join(tmpdir(), "savalet-sessions-test-"));
   try {

@@ -6,7 +6,8 @@ import { changeScenarios, isStoredScenario, matchScenario, resolveScenario, scen
 import { mineScenarios, summarizeScenarioDocuments, type MinedScenario, type ScenarioDocumentStats } from "./scenario-mining.ts";
 import { isScenarioLearning, moveSuggestedDrafts, refreshProposals, reviewableScenarios, settleProposals, type ScenarioLearning } from "./scenario-review.ts";
 import type { ConversationProfileSource, ScopedUserProfileExport } from "./index.ts";
-import { isHistoryDraftBatch, type HistoryDraftBatch } from "./history-drafts.ts";
+import { isHistoryDraftBatch, isHistoryRoutine, type HistoryDraftBatch } from "./history-drafts.ts";
+import { currentCorrections, feedbackId, rememberEdit, reviewFeedback, type ReviewCorrection } from "./review-feedback.ts";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
@@ -116,11 +117,19 @@ export class UserProfileError extends Error {
   }
 }
 
+// Internal metadata stays in the private store, never on the export/HTTP types.
+type StoredTombstone = RejectedProfileTombstone & { owner_id: string; decision?: string };
+
+function storedRejection(entry: UserProfileEntry, at: string): StoredTombstone {
+  return { ...buildTombstoneFromEntry(entry, at), owner_id: entry.user_id, decision: feedbackId(entry) };
+}
+
 interface StoreFile {
   schema_version: string;
   user_id: string;
   entries: UserProfileEntry[];
-  rejected_fingerprints: RejectedProfileTombstone[];
+  rejected_fingerprints: StoredTombstone[];
+  review_corrections?: ReviewCorrection[];
   scenarios: StoredScenario[];
   scenario_learning: ScenarioLearning;
 }
@@ -327,28 +336,29 @@ function hydrateEntry(entry: UserProfileEntry): UserProfileEntry {
 }
 
 function upsertTombstoneList(
-  list: readonly RejectedProfileTombstone[],
-  tombstone: RejectedProfileTombstone,
-): RejectedProfileTombstone[] {
+  list: readonly StoredTombstone[],
+  tombstone: StoredTombstone,
+): StoredTombstone[] {
   const filtered = list.filter(
     (item) =>
-      !(
-        item.fingerprint === tombstone.fingerprint ||
+      item.owner_id !== tombstone.owner_id || !(
         (item.scope === tombstone.scope && item.key === tombstone.key) ||
         (tombstone.entry_id && item.entry_id === tombstone.entry_id)
       ),
   );
-  filtered.push(tombstone);
-  return filtered.slice(-MAX_TOMBSTONES);
+  const others = filtered.filter(t => t.owner_id !== tombstone.owner_id);
+  const owned = filtered.filter(t => t.owner_id === tombstone.owner_id);
+  return [...others, ...owned.slice(1 - MAX_TOMBSTONES), tombstone];
 }
 
 async function loadStoreFromDisk(storagePath: string, source?: unknown): Promise<{
   entries: UserProfileEntry[];
-  tombstones: RejectedProfileTombstone[];
+  tombstones: StoredTombstone[];
+  corrections: ReviewCorrection[];
   scenarios: StoredScenario[];
   learning: ScenarioLearning;
 }> {
-  const empty = () => ({ entries: [], tombstones: [], scenarios: [], learning: { pending: [], dismissed: [] } });
+  const empty = () => ({ entries: [], tombstones: [], corrections: [], scenarios: [], learning: { pending: [], dismissed: [] } });
   try {
     if (source === null) return empty();
     const parsed: unknown = source ?? JSON.parse(await readFile(storagePath, "utf8"));
@@ -356,15 +366,21 @@ async function loadStoreFromDisk(storagePath: string, source?: unknown): Promise
       throw new UserProfileError("STORAGE_ERROR", "用户画像存储格式无效");
     }
     const entries = parsed.entries.filter(isValidEntry).map(hydrateEntry);
-    let tombstones: RejectedProfileTombstone[] = Array.isArray(parsed.rejected_fingerprints)
-      ? parsed.rejected_fingerprints.filter(isValidTombstone)
+    const corrections = currentCorrections(parsed.review_corrections, entries);
+    const owners = new Map(entries.map(e => [e.entry_id, e.user_id]));
+    let tombstones: StoredTombstone[] = Array.isArray(parsed.rejected_fingerprints)
+      ? parsed.rejected_fingerprints.filter(isValidTombstone).map(t => {
+        const stored = t as Partial<StoredTombstone>;
+        const owner = owners.get(t.entry_id ?? "") ?? stored.owner_id ?? parsed.user_id;
+        return { ...t, owner_id: typeof owner === "string" ? owner : "owner" };
+      })
       : [];
     // v1 -> v2 自动迁移：把既有 rejected 条目补录进永久忽略墓碑，避免升级后复活。
     for (const entry of entries) {
       if (entry.status === "rejected") {
         tombstones = upsertTombstoneList(
           tombstones,
-          buildTombstoneFromEntry(entry, entry.rejected_at ?? entry.updated_at),
+          storedRejection(entry, entry.rejected_at ?? entry.updated_at),
         );
       }
     }
@@ -374,7 +390,7 @@ async function loadStoreFromDisk(storagePath: string, source?: unknown): Promise
     }
     const learning = parsed.scenario_learning ?? empty().learning;
     if (!isScenarioLearning(learning)) throw new UserProfileError("STORAGE_ERROR", "场景建议数据无效，已保留原文件");
-    return { entries, tombstones, scenarios, learning };
+    return { entries, tombstones, corrections, scenarios, learning };
   } catch (error) {
     if (
       error &&
@@ -393,7 +409,8 @@ async function loadStoreFromDisk(storagePath: string, source?: unknown): Promise
 async function writeStoreToDisk(
   storagePath: string,
   entries: readonly UserProfileEntry[],
-  tombstones: readonly RejectedProfileTombstone[],
+  tombstones: readonly StoredTombstone[],
+  corrections: ReviewCorrection[],
   scenarios: StoredScenario[],
   learning: ScenarioLearning,
 ): Promise<void> {
@@ -403,6 +420,7 @@ async function writeStoreToDisk(
     user_id: entries[0]?.user_id ?? "owner",
     entries: [...entries],
     rejected_fingerprints: [...tombstones], scenarios, scenario_learning: learning,
+    ...(corrections.length && { review_corrections: corrections }),
   };
   const temporary = `${storagePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
   await writeFile(temporary, `${JSON.stringify(payload, null, 2)}\n`, {
@@ -520,7 +538,8 @@ function fallbackKnowledgeDrafts(sources: readonly KnowledgeProfileSource[]): Ca
 function createService(deps: UserProfileServiceDeps): UserProfileService {
   const storagePath = resolve(deps.storage_path ?? DEFAULT_USER_PROFILE_STORAGE_PATH);
   let entries: UserProfileEntry[] | null = null;
-  let tombstones: RejectedProfileTombstone[] = [];
+  let tombstones: StoredTombstone[] = [];
+  let corrections: ReviewCorrection[] = [];
   let scenarios: StoredScenario[] = [];
   let learning: ScenarioLearning = { pending: [], dismissed: [] };
   // The last authorized catalog summary is enough for the quick post-chat pass.
@@ -552,6 +571,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
         .then((loaded) => {
           entries = loaded.entries;
           tombstones = loaded.tombstones;
+          corrections = loaded.corrections;
           scenarios = loaded.scenarios;
           learning = loaded.learning;
           loadedStamp = currentStamp;
@@ -599,10 +619,12 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
   }
 
   async function persist(): Promise<void> {
+    corrections = currentCorrections(corrections, entries ?? []);
     if (deps.core) {
       const payload: StoreFile = {
         schema_version: STORE_SCHEMA_VERSION, user_id: entries?.[0]?.user_id ?? "owner",
         entries: entries ?? [], rejected_fingerprints: tombstones, scenarios, scenario_learning: learning,
+        ...(corrections.length && { review_corrections: corrections }),
       };
       try {
         revision = (await deps.core.save("profile", revision, payload)).revision;
@@ -611,7 +633,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       }
       return;
     }
-    await writeStoreToDisk(storagePath, entries ?? [], tombstones, scenarios, learning);
+    await writeStoreToDisk(storagePath, entries ?? [], tombstones, corrections, scenarios, learning);
     loadedStamp = readDiskStamp(storagePath);
   }
 
@@ -643,18 +665,15 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
     });
   }
 
-  function clearMatchingTombstones(params: {
-    entryId?: string;
-    scope: string;
-    key: string;
-    fingerprint: string;
+  function clearMatchingTombstones(item: Pick<UserProfileEntry, "user_id" | "scope" | "key" | "category" | "value"> & {
+    entry_id?: string;
   }): void {
+    const decision = feedbackId(item);
     tombstones = tombstones.filter(
       (t) =>
-        !(
-          (params.entryId && t.entry_id === params.entryId) ||
-          t.fingerprint === params.fingerprint ||
-          (t.scope === params.scope && t.key === params.key)
+        t.owner_id !== item.user_id || !(
+          (item.entry_id && t.entry_id === item.entry_id) ||
+          (t.scope === item.scope && t.key === item.key) || t.decision === decision
         ),
     );
   }
@@ -696,7 +715,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
     if (batch?.reconsider.size) {
       const retained = previous.filter(entry => {
         if (entry.user_id !== ctx.viewer.user_id || entry.status !== "draft" || entry.origin !== "inferred" ||
-            entry.pinned || entry.created_at !== entry.updated_at || entry.observation_count !== 1 ||
+            entry.pinned || entry.created_at !== entry.updated_at || entry.observation_count !== 1 && !isHistoryRoutine(entry) ||
             entry.evidence.source_session_id !== batch.source || entry.session_ids?.length !== 1 ||
             entry.session_ids[0] !== batch.source || entry.scope !== "global" && !isDomainScope(entry.scope) ||
             !batch.withdraw(entry)) return true;
@@ -707,6 +726,8 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       if (retained.length !== previous.length) entries = retained;
     }
     const created: UserProfileEntry[] = [];
+    const reviewed = ctx.session_id === "mcp:local-history"
+      ? reviewFeedback(previous, corrections, ctx.viewer.user_id) : undefined;
     const custom = scenarios.filter(s => s.user_id === ctx.viewer.user_id).map(s => ({ ...s, custom: true }));
     const overridden = new Set(custom.map(s => s.scope));
     for (const original of inputs) {
@@ -717,29 +738,28 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       // A renamed legacy scope no longer means what the old classifier assumes.
       // Don't attach an unrelated draft to it or promote the draft to global.
       if (!match && overridden.has(original.scope)) continue;
-      const input = match ? { ...original, scope: match.scope } : original;
+      let input = match ? { ...original, scope: match.scope } : original;
       // The owner may already have reviewed the same habit before accepting
       // its scenario. A rescan must respect that choice of scope.
       if (match && entries?.some(e => e.user_id === ctx.viewer.user_id && e.scope !== match.scope &&
           (e.scope === "global" || e.scope === original.scope) && e.key === input.key &&
           e.value === normalizeValue(input.value))) continue;
-      if (ctx.session_id === "mcp:local-history") {
+      if (reviewed) {
         if (batch?.redundant(original, input.scope, entries ?? previous)) continue;
+        const adjusted = reviewed(input);
+        if (!adjusted) continue;
+        input = adjusted;
         const routine = externalRoutine(input.value);
         if (entries?.some(e => e.user_id === ctx.viewer.user_id && e.scope === input.scope &&
             (e.value === input.value || routine && e.category === input.category &&
               e.evidence.source_session_id === input.source_session_id && externalRoutine(e.value) === routine))) continue;
-        // A removed rejected entry can still have a permanent tombstone.
-        // Short methods may not have enough tokens for fuzzy matching.
-        if (routine && tombstones.some(t => t.scope === input.scope && t.category === input.category &&
-            t.source_value && externalRoutine(t.source_value) === routine)) continue;
       }
       // Older catalogs assigned these observations to a guessed domain. Moving
       // new observations to global must not duplicate or revive reviewed items.
       if (input.source_session_id === "knowledge_synthesis" && input.scope === "global" &&
           (input.key === "tech_stack" || input.key === "recent_focus") &&
           (previous.some(e => e.user_id === ctx.viewer.user_id && e.key === input.key && isDomainScope(e.scope)) ||
-           tombstones.some(t => t.key === input.key && isDomainScope(t.scope)))) continue;
+           tombstones.some(t => t.owner_id === ctx.viewer.user_id && t.key === input.key && isDomainScope(t.scope)))) continue;
       const before = entries;
       try {
         const entry = applyUpsert(ctx, input, true);
@@ -838,9 +858,16 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       }
 
       // (b) 命中永久忽略墓碑（含跨 key 语义指纹 / 高词元重合度）-> 严格 NOOP，绝不复活
-      const matchedTomb = matchesRejectedTombstone(
+      const owned = tombstones.filter(t => t.owner_id === ctx.viewer.user_id);
+      // Bag-of-words overlap can silently reject the opposite order, a
+      // changed number or an exception. Compare ordered decisions here.
+      const localId = ctx.session_id === "mcp:local-history" && feedbackId({ user_id: ctx.viewer.user_id, scope, category, value });
+      const matchedTomb = localId ? owned.find(t => t.scope === scope && t.category === category &&
+        (t.key === key || (t.decision ?? (t.source_value && feedbackId({
+          user_id: ctx.viewer.user_id, scope, category, value: t.source_value,
+        }))) === localId)) : matchesRejectedTombstone(
         { scope, category, key, value, fingerprint, normalized_tokens, meta },
-        tombstones,
+        owned,
       );
       if (matchedTomb) {
         const existingRejected =
@@ -1131,12 +1158,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
         throw new UserProfileError("INVALID_STATE", "此场景已有相同内容、标题或简称，请核对已有偏好。");
       }
     }
-    clearMatchingTombstones({
-      entryId: existing?.entry_id,
-      scope,
-      key,
-      fingerprint,
-    });
+    clearMatchingTombstones({ user_id: ctx.viewer.user_id, entry_id: existing?.entry_id, scope, category, key, value });
 
     const explicitSessions = uniqueStrings([
       ...(existing?.session_ids ?? []),
@@ -1299,14 +1321,10 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
     if (!nextPinned) delete updated.pinned;
     if (promote) {
       delete updated.rejected_at;
-      clearMatchingTombstones({
-        entryId: updated.entry_id,
-        scope: updated.scope,
-        key: updated.key,
-        fingerprint,
-      });
+      clearMatchingTombstones(updated);
     }
 
+    rememberEdit(corrections, target, updated);
     const replaced = promote && target.status === "draft" ? prepareReplacement(updated) : undefined;
     entries = (entries ?? []).filter(e => e.entry_id !== replaced)
       .map((entry) => (entry.entry_id === target.entry_id ? updated : entry));
@@ -1360,14 +1378,9 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
     };
     if (decision === "active") {
       delete updated.rejected_at;
-      clearMatchingTombstones({
-        entryId: updated.entry_id,
-        scope: updated.scope,
-        key: updated.key,
-        fingerprint: updated.fingerprint ?? "",
-      });
+      clearMatchingTombstones(updated);
     } else {
-      tombstones = upsertTombstoneList(tombstones, buildTombstoneFromEntry(updated, timestamp));
+      tombstones = upsertTombstoneList(tombstones, storedRejection(updated, timestamp));
     }
 
     const supersededId = decision === "active" ? prepareReplacement(updated) : undefined;
@@ -1408,7 +1421,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
           updated_at: timestamp,
         };
         if (decision === "rejected") {
-          tombstones = upsertTombstoneList(tombstones, buildTombstoneFromEntry(updated, timestamp));
+          tombstones = upsertTombstoneList(tombstones, storedRejection(updated, timestamp));
         } else {
           delete updated.rejected_at;
           const replaced = prepareReplacement(updated);
@@ -1462,12 +1475,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       value: target.value,
       meta: target.meta,
     });
-    clearMatchingTombstones({
-      entryId: target.entry_id,
-      scope: target.scope,
-      key: target.key,
-      fingerprint: target.fingerprint ?? fingerprint,
-    });
+    clearMatchingTombstones(target);
 
     const restored: UserProfileEntry = {
       ...target,
@@ -1499,18 +1507,13 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
     const timestamp = nowIso();
     if (target.status === "rejected") {
       if (options.purge_tombstone === true) {
-        clearMatchingTombstones({
-          entryId: target.entry_id,
-          scope: target.scope,
-          key: target.key,
-          fingerprint: target.fingerprint ?? "",
-        });
+        clearMatchingTombstones(target);
       }
     } else {
       const shouldSuppress =
         options.suppress !== undefined ? options.suppress : target.origin === "inferred";
       if (shouldSuppress) {
-        tombstones = upsertTombstoneList(tombstones, buildTombstoneFromEntry(target, timestamp));
+        tombstones = upsertTombstoneList(tombstones, storedRejection(target, timestamp));
       }
     }
 
@@ -1552,7 +1555,8 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
   async function listTombstones(ctx: RequestContext): Promise<RejectedProfileTombstone[]> {
     assertProfilePolicy(ctx, "profile.user.read");
     await ensureLoaded();
-    return tombstones.map((t) => ({ ...t, normalized_tokens: [...t.normalized_tokens] }));
+    return tombstones.filter(t => t.owner_id === ctx.viewer.user_id)
+      .map(({owner_id, decision, ...t}) => ({ ...t, normalized_tokens: [...t.normalized_tokens] }));
   }
 
   async function listScenarios(ctx: RequestContext) {
@@ -1928,7 +1932,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       const persistedActiveKeys = persistedEntries.filter(e => e.status === "active").map(e => e.key);
       const persistedRejectedItems = [
         ...persistedEntries.filter(e => e.status === "rejected").map(e => e.key),
-        ...tombstones.slice(-20).map(t => t.key),
+        ...tombstones.filter(t => t.owner_id === ctx.viewer.user_id).slice(-20).map(t => t.key),
       ];
       const digest = utterances.join("\n");
       const avoidParts: string[] = [];

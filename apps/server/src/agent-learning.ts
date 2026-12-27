@@ -2,17 +2,18 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
-import type { RequestContext } from "@savalet/contracts";
+import type { RequestContext, SqliteEmbeddingEndpoint } from "@savalet/contracts";
 import type { LlmGateway } from "@savalet/llm-gateway";
 import { learningClients as clients, historySources, type HistorySource, isHistorySource, isLearningClient as isClient, type LearningClient as Client } from "@savalet/contracts/agent-clients";
 import { evaluatePolicy, type AuditTrail } from "@savalet/policy-core";
 import {
-  externalHistorySuggestions, historyWindow, prepareHistoryDrafts, reviewHistory, type ReviewMemory,
+  behaviorDecision, behaviorProof, externalHistorySuggestions, historyDigest, historyWindow, prepareHistoryDrafts,
+  reviewHistory, type ReviewMemory,
   type ConversationProfileSource, type UpsertProfileInput, type UserProfileService,
 } from "@savalet/profile-user";
 import { historyLocation } from "./agent-history-locations.mjs";
 import { watchHistory } from "./agent-history-watch.ts";
-import { createReviewStore } from "./agent-review-store.ts";
+import { createReviewStore, type BehaviorScope } from "./agent-review-store.ts";
 import { readText, writeAtomic } from "./transfer-snapshot.ts";
 
 export const localSuggestions = externalHistorySuggestions;
@@ -21,7 +22,10 @@ type Changes = Map<Client, string[][] | undefined>;
 const week = 7 * 86400000;
 type Review = { mode: "hybrid" | "deep"; model_id: string; epoch: string };
 type Consent = { location_id?: string; source_epoch?: string; since: number; handled: string[]; review?: Review };
-type Model = { route?: "simple" | "default" | "config"; id: string; host: string; label: string; gateway: LlmGateway };
+type Model = {
+  route?: "simple" | "default" | "config"; id: string; host: string; label: string; gateway: LlmGateway;
+  behaviorEmbedding?: () => SqliteEmbeddingEndpoint | null;
+};
 type ReadStats = { sessions: number; messages: number; limited: boolean; invalid?: true; deferred?: number; distinct_messages?: number };
 type Check = {
   checked: number; created: number; error?: "missing" | "unavailable";
@@ -32,6 +36,7 @@ type Check = {
 type Result = {
   client: Client; sessions?: ConversationProfileSource[]; fingerprint?: string;
   invalidated?: string[]; refusedTurns?: string[]; pendingTurns?: string[];
+  earlierCutoff?: number; database?: string; emptyChats?: string[];
   stats?: ReadStats;
   error?: "missing" | "unavailable"; unchanged?: boolean;
 };
@@ -74,6 +79,7 @@ export function createAgentLearning(options: Options) {
   }
   const consent = new Map<Client, Consent>();
   const fingerprints = new Map<Client, string>();
+  const retryVectors = new Set<Client>();
   // Only names of reviewed clients travel over the supervisor pipe. For a
   // relocated client keep this workbench awake and watch its approved roots.
   const locations = new Map(historySources.map(id => [id, historyLocation(options.home, id, options.locationEnv ?? {})]));
@@ -81,6 +87,45 @@ export function createAgentLearning(options: Options) {
     if (!isHistorySource(client)) return false;
     const location = locations.get(client)!;
     return !location.invalid && consent.get(client)?.location_id === location.id;
+  }
+  // No endpoint, user id or source path is persisted. A new grant, owner,
+  // source or either model makes the old sketches ineligible for reuse.
+  function behaviorId(client: Client, state: Consent) {
+    try {
+      const model = target();
+      if (!state.review || !readable(client) || !model || model.id !== state.review.model_id) return;
+      const endpoint = model.behaviorEmbedding?.();
+      if (!endpoint || endpoint.api_key) return;
+      const viewer = options.context().viewer;
+      if (viewer.role !== "owner") return;
+      return historyDigest(JSON.stringify([client, viewer.user_id, state.location_id, state.source_epoch,
+        state.review.epoch, model.id, endpoint.url, endpoint.model, endpoint.dimensions]));
+    } catch { return; }
+  }
+  function binding(client: Client, state: Consent, data?: Result): BehaviorScope | undefined {
+    const id = behaviorId(client, state);
+    if (!id) return;
+    const scope: BehaviorScope = {
+      id, generations: new Map(), proofs: new Map(), revoked: new Set([...(data?.invalidated ?? []), ...(data?.emptyChats ?? [])]),
+      database: data?.database, before: data?.earlierCutoff,
+    };
+    for (const s of data?.sessions ?? []) {
+      const chat = historyDigest(s.session_id);
+      scope.generations.set(chat, s.history_identity);
+      scope.proofs.set(chat, new Set());
+    }
+    return scope;
+  }
+  let recheckBinding: (() => void) | undefined;
+  // Settings changes can happen while a worker is idle or a result is
+  // waiting to acquire the profile lock. Invalidate both cases immediately.
+  function settingsChanged() {
+    if (!authorized()) return;
+    recheckBinding?.();
+    for (const [client, state] of consent) if (state.review) {
+      try { store.load(client, state.review.epoch, binding(client, state)); }
+      catch { /* rechecked on the next read, even when the transcript is unchanged */ }
+    }
   }
   const readers = () => [...consent.keys()].filter(readable);
   const localWatch = (id: HistorySource) => !options.hostWatch || !!locations.get(id)?.id;
@@ -284,6 +329,12 @@ export function createAgentLearning(options: Options) {
       const data = records.get(client);
       const previous = results.get(client);
       const check: Check = { checked: now, created: 0, ...(previous?.last_added && { last_added: previous.last_added }) };
+      const review = state.review;
+      const scope = review ? binding(client, state, data) : undefined;
+      if (review && (data?.unchanged || !data?.sessions || !data.fingerprint)) {
+        try { store.load(client, review.epoch, scope); }
+        catch { /* never use unreadable state */ }
+      }
       if (data?.unchanged) {
         if (data.fingerprint) fingerprints.set(client, data.fingerprint);
         if (manual || !previous || previous.error) {
@@ -298,21 +349,37 @@ export function createAgentLearning(options: Options) {
         continue;
       }
       try {
-        const review = state.review;
         let memory: ReviewMemory | undefined;
         const fallback = () => localSuggestions(data.sessions!, review ? "review-fallback" : "local").slice(-12);
         let candidates: ReturnType<typeof localSuggestions> = [];
-        const canSend = () => valid() && authorized() && !!review && review.model_id === target()?.id;
+        const authorizedTarget = () => {
+          if (!valid() || !authorized() || !review) return;
+          const current = target();
+          return current?.id === review.model_id ? current : undefined;
+        };
+        let invalidated = false;
+        recheckBinding = () => {
+          if (scope && scope.id !== behaviorId(client, state)) {
+            invalidated = true;
+            controller?.abort();
+          }
+        };
+        const canSend = () => !invalidated && !!authorizedTarget();
         if (review) {
           // Removal does not require a working model. Apply it before
           // coalescing the next batch, including a scan with no new text.
-          const window = historyWindow(data.sessions, review.mode);
+          const window = historyWindow(data.sessions, review.mode, undefined, scope ? row => !!behaviorDecision(row) : undefined);
           const blocked = new Set(data.invalidated);
+          if (scope) {
+            for (const chat of window.invalidated) scope.revoked.add(chat);
+            for (const row of [...window.rows, ...window.localOnly]) scope.proofs.get(row.session)?.add(behaviorProof(row.sample.user));
+          }
+          const cached = store.load(client, review.epoch, scope);
           if ((blocked.size || window.invalidated.length) && valid() && authorized()) {
-            const cached = store.load(client, review.epoch);
             const observations = cached.observations.filter(row => !blocked.has(row.chat) && window.retains(row));
             if (observations.length < cached.observations.length) {
-              store.save(client, review.epoch, { ...cached, observations });
+              cached.observations = observations;
+              store.save(client, review.epoch, cached, scope);
             }
           }
           if (manual || ready.has(client)) {
@@ -320,7 +387,7 @@ export function createAgentLearning(options: Options) {
             clearTimeout(flush.get(client));
             flush.delete(client);
           } else {
-            const seen = new Set(store.load(client, review.epoch).seen);
+            const seen = new Set(cached.seen);
             const fresh = window.rows.filter(r => !seen.has(r.fingerprint));
             const count = fresh.length;
             if (count > 0 && count < 15 && canSend()) {
@@ -331,8 +398,8 @@ export function createAgentLearning(options: Options) {
               scheduleReview(client, correction ? 6000 : 45000);
             }
           }
-          const model = target();
-          if (!model || !canSend()) {
+          const model = authorizedTarget();
+          if (!model) {
             check.model_error = "unavailable";
             candidates = fallback();
           }
@@ -344,11 +411,15 @@ export function createAgentLearning(options: Options) {
             try {
               const result = await reviewHistory(data.sessions, {
                 mode: review.mode, model: model.gateway, signal: request.signal, authorized: canSend,
+                // Recheck the client grant, route and current vector setting at each stage.
+                ...(scope && { behaviorEmbedding: () => authorizedTarget()?.behaviorEmbedding?.() }),
                 // Complete this one-off long-read snapshot in place. Reopening
                 // it automatically would exceed the normal reader's grant.
                 maxBatches: deep ? 16 : 4,
-                memory: store.load(client, review.epoch), now, onUsage: stats => store.add(stats),
+                memory: cached, now, onUsage: stats => store.add(stats),
               });
+              recheckBinding();
+              if (invalidated && valid() && authorized()) store.load(client, review.epoch);
               if (!canSend() || request.signal.aborted) return;
               memory = result.memory;
               check.pending_messages = result.pending;
@@ -360,7 +431,8 @@ export function createAgentLearning(options: Options) {
           }
         } else candidates = fallback();
         if (!valid() || !authorized()) return;
-        const canCommit = memory ? canSend : () => valid() && authorized();
+        const canCommit = memory ? () => canSend() && (!scope || scope.id === behaviorId(client, state)) :
+          () => valid() && authorized();
         check.stats = data.stats ?? {
           sessions: data.sessions.filter(s => s.turns.some(t => t.role === "user" && t.text)).length,
           messages: data.sessions.reduce((n, s) => n + s.turns.filter(t => t.role === "user" && t.text).length, 0),
@@ -371,8 +443,9 @@ export function createAgentLearning(options: Options) {
         const issued = () => state.source_epoch ? store.loadDrafts(client, state.source_epoch) : [];
         const blocked = new Set(data.invalidated);
         const generations = new Map(data.sessions.map(s => [createHash("sha256").update(s.session_id).digest("hex"), s.history_identity]));
-        const sameGeneration = (r: { chat: string; generation?: string }) =>
-          !r.generation || !generations.has(r.chat) || generations.get(r.chat) === r.generation;
+        const sameGeneration = (r: { chat: string; generation?: string; routine?: true }) =>
+          (!r.routine || !!r.generation && (!data.database || data.database === r.generation)) &&
+          (!r.generation || !generations.has(r.chat) || generations.get(r.chat) === r.generation);
         const previousReceipts = issued();
         const receipts = previousReceipts.filter(sameGeneration);
         const proofs = new Set(data.refusedTurns);
@@ -424,7 +497,9 @@ export function createAgentLearning(options: Options) {
             sameGeneration(r) && (!blocked.has(r.chat) || r.generation && pending.has(r.turn)))));
         }
         if (memory && review && canCommit()) {
-          store.save(client, review.epoch, memory);
+          store.save(client, review.epoch, memory, scope);
+          if (memory.pendingBehavior?.length) retryVectors.add(client);
+          else retryVectors.delete(client);
           if (check.created) store.add(undefined, check.created);
         }
         fingerprints.set(client, data.fingerprint);
@@ -433,6 +508,8 @@ export function createAgentLearning(options: Options) {
         if (!valid()) return;
         fingerprints.delete(client);
         results.set(client, { ...check, error: "unavailable" });
+      } finally {
+        recheckBinding = undefined;
       }
     }
   }
@@ -445,7 +522,7 @@ export function createAgentLearning(options: Options) {
     if (manual) for (const [client, state] of consent) {
       if (state.review && (!deep || client === "codex") &&
           (results.get(client)?.model_error === "unavailable" || results.get(client)?.model_error === "invalid" ||
-            results.get(client)?.pending_messages)) fingerprints.delete(client);
+            results.get(client)?.pending_messages || retryVectors.has(client))) fingerprints.delete(client);
     }
     clearTimeout(batch);
     batch = undefined;
@@ -476,13 +553,16 @@ export function createAgentLearning(options: Options) {
   }
   function start() {
     if (stopped) return;
+    for (const [client, state] of consent) if (state.review && !readable(client)) {
+      try { store.load(client, state.review.epoch); } catch { /* location remains disabled */ }
+    }
     options.hostWatch?.(options.enabled() ? readers().filter(id => !localWatch(id)) : []);
     if (!readers().length || !options.enabled() || timer) return;
     if (running) rerun = true;
     else void scan();
   }
   return {
-    start, scan, notify: (id: string) => notify(id),
+    start, scan, settingsChanged, notify: (id: string) => notify(id),
     get blocksSleep() { return this.pending || !!batch || !!dirty.size || !!flush.size || (this.active && readers().some(localWatch)); },
     get usesModel() { return [...consent.values()].some(state => !!state.review); },
     get pending() { return !!running; },

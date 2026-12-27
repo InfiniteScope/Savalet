@@ -108,5 +108,6 @@ pnpm-debug.log*
 *.swp
 .DS_Store
 Thumbs.db
+savalet-bridge.pair
 .vscode/
 .idea/

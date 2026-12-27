@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "id": "meeting-notes",
+  "name": "会议小助手",
+  "version": "1.0.0",
+  "description": "会前列出需要讨论的事项，会后整理决定和待办。",
+  "skills": ["skills/minutes"],
+  "prompts": ["prompts/agenda.md"]
+}

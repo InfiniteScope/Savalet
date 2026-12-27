@@ -20,7 +20,9 @@
 | 召回、对话与工具开销 | [复现命令](../eval/README.md#检索与-work-实测) | [检索实测](../eval/runners/reports/retrieval-2026-12-17.md) · [日常对话与跨端偏好](../eval/runners/reports/conversation-2026-12-18.md) · [Work 文件工具](../eval/runners/reports/work-2026-12-17.md) · [断点恢复与用量对照](../eval/runners/reports/work-recovery-2026-12-19.md) |
 | IPC、路径与索引 | [接口 §10](init/interface-contracts.md#ipc-v1) | [Rust 分派](../crates/savaletd/src/daemon.rs) · [TS 客户端](../packages/contracts/src/http-client.ts) |
 | 鉴权、插件、文件写入 | [接口 §8–9、§13](init/interface-contracts.md) · D012、D016、D028–D030 | [策略](../packages/policy-core/) · [路径](../crates/savalet-security/) · [写入测试](../apps/server/src/workspace-write-policy.test.ts) |
-| 导入技能、连接 MCP、原生插件 SDK | [使用与开发指南](extensions.md) | [服务端](../apps/server/src/extensions/) · [SDK 示例](../packages/plugin-host/examples/sources.ts) |
+| 我的插件、技能、MCP 与官方扩展 | [个人插件入门](plugin-development.md) · [使用与开发指南](extensions.md) | [脚手架](../scripts/plugin.mjs) · [服务端](../apps/server/src/extensions/) · [SDK 示例](../packages/plugin-host/examples/sources.ts) |
+| DSH 与 Pi 兼容 | [连接 DSH 知识库](../examples/dsh-bridge/README.md) · [社区插件实测](plugin-compatibility.md) | [主动检索对照实验](dsh-bridge-evaluation.md) |
+| 工具发现与选择 | [Work 如何选择插件](extensions.md#work-怎么选工具) | [多插件、盲测与真实库对照](tool-selection-evaluation.md) |
 | CLI、MCP、上下文简报 | [接入指南](agent-connections.md) · [历史格式](agent-history-formats.md) · [贡献适配器](agent-history-adapters.md) · [使用示例](../skills/savalet-context/SKILL.md) · [接口 §14](init/interface-contracts.md#agent-interop) | [CLI](../apps/cli/) · [MCP 工具](../apps/mcp-server/src/index.ts) |
 | 终端运行 Work、外部 Agent 互调 | [交互终端与只读管道](cli.md) · [向 Pi 或 OpenCode 发起文本咨询](agent-bridge.md) | [CLI 与 TUI](../apps/cli/src/agent/) · [Pi 只读示例](../apps/cli/examples/pi-read-only.ts) · [外发审批](../apps/server/src/agent-bridge.ts) |
 | 测试、跨模块协作 | [贡献与验证](../CONTRIBUTING.md) · [评测](../eval/README.md) | [根脚本](../package.json) · [Rust 工作区](../Cargo.toml) |

@@ -26,6 +26,8 @@ export type PolicyAction =
   | "agent.delegate"
   | "skill.read"
   | "mcp.read"
+  | "dsh.search"
+  | "plugin.run"
   | "mcp.discover"
   | "extension.manage"
   | "file.delete"
@@ -61,6 +63,8 @@ const KNOWN_ACTIONS: ReadonlySet<PolicyAction> = new Set<PolicyAction>([
   "agent.delegate",
   "skill.read",
   "mcp.read",
+  "dsh.search",
+  "plugin.run",
   "mcp.discover",
   "extension.manage",
   "file.delete",
@@ -363,9 +367,9 @@ export function evaluatePolicy(
     }
     // Local owner HTTP routes create these targets after checking deployment,
     // origin and the request's mode. The model cannot opt itself in.
-    if (action === "skill.read" || action === "mcp.read" || action === "mcp.discover" || action === "extension.manage") {
+    if (action === "skill.read" || action === "mcp.read" || action === "dsh.search" || action === "plugin.run" || action === "mcp.discover" || action === "extension.manage") {
       if (role !== "owner" || !target.owner_only ||
-          (ctx.strict_grounding && (action === "skill.read" || action === "mcp.read"))) {
+          (ctx.strict_grounding && (action === "skill.read" || action === "mcp.read" || action === "dsh.search" || action === "plugin.run"))) {
         return deny("ACTION_FORBIDDEN");
       }
     }
@@ -553,6 +557,7 @@ export function redactText(text: string, options: RedactionOptions = {}): string
   let output = text
     .replace(PRIVATE_KEY_BLOCK, (match) => secretLabel + lineBreaks(match))
     .replace(OPENAI_KEY, secretLabel)
+    .replace(/SVD1\.\d{4,5}\.[\w-]{43}/g, secretLabel)
     .replace(AWS_ACCESS_KEY, secretLabel)
     .replace(BEARER_TOKEN, (_match: string, scheme: string, spacing: string) =>
       `${scheme}${options.preserve_line_breaks ? spacing : " "}${secretLabel}`,

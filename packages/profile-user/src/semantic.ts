@@ -84,7 +84,7 @@ async function responseText(response: Response, limit: number): Promise<string> 
   return Buffer.concat(chunks).toString("utf8");
 }
 
-async function encode(endpoint: SqliteEmbeddingEndpoint, input: string[], fetchImpl: typeof fetch): Promise<Float32Array[]> {
+async function encode(endpoint: SqliteEmbeddingEndpoint, input: string[], fetchImpl: typeof fetch, cancel?: AbortSignal): Promise<Float32Array[]> {
   const url = localEmbeddingUrl(endpoint);
   if (!url || endpoint.dimensions !== undefined && !validDimensions(endpoint.dimensions)) throw new Error("invalid local embedding endpoint");
   const task = tasks.get(endpoint);
@@ -92,7 +92,8 @@ async function encode(endpoint: SqliteEmbeddingEndpoint, input: string[], fetchI
   const deadline = task?.deadline ?? now + Math.min(1500, Math.max(50, endpoint.timeout_ms || 1200));
   if (task) task.deadline = deadline;
   if (deadline <= now) throw new Error("embedding deadline reached");
-  const signal = AbortSignal.timeout(deadline - now);
+  const timeout = AbortSignal.timeout(deadline - now);
+  const signal = cancel ? AbortSignal.any([timeout, cancel]) : timeout;
   const post = (dimensions?: number) => {
     if (Date.now() >= deadline) throw new Error("embedding deadline reached");
     signal.throwIfAborted();
@@ -122,6 +123,19 @@ async function encode(endpoint: SqliteEmbeddingEndpoint, input: string[], fetchI
       !rows.every(row => validEmbedding(row, expected ?? rows[0]?.length))) throw new Error("invalid embedding");
   if (task && requested && expected === undefined) task.nativeDimensions = rows[0]!.length;
   return rows.map(unit);
+}
+
+/** Private history is never inserted into the cache of approved profile entries. */
+export function encodeHistory(endpoint: SqliteEmbeddingEndpoint, input: string[], signal?: AbortSignal,
+    authorized?: () => boolean) {
+  if (!input.length || input.length > MAX_ROWS || input.some(text => !text || text.length > 320)) {
+    throw new Error("invalid history batch");
+  }
+  return encode({ ...endpoint }, input, (url, init) => {
+    // A server may reject dimensions and require a second, native-size POST.
+    if (authorized && !authorized()) throw new Error("embedding permission changed");
+    return fetch(url, init);
+  }, signal);
 }
 
 /** Score approved descriptors against the query and the same neutral baselines

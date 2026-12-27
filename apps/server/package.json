@@ -12,6 +12,7 @@
     "savalet-server": "./src/main.ts"
   },
   "dependencies": {
+    "@jitl/quickjs-singlefile-mjs-release-sync": "0.32.0",
     "@savalet/annotations": "workspace:*",
     "@savalet/app-mcp-server": "workspace:*",
     "@savalet/app-web-console": "workspace:*",
@@ -35,6 +36,7 @@
     "jszip": "^3.10.2",
     "mammoth": "^1.13.0",
     "pdfjs-dist": "^6.5.438",
+    "quickjs-emscripten-core": "0.32.0",
     "smol-toml": "^1.9.1",
     "yaml": "2.8.2"
   },

@@ -4,7 +4,7 @@ import type { ProgrammaticCandidate } from "./knowledge-analyzer.ts";
 import { externalPreference, productRequirement } from "./external-feedback.ts";
 import { externalHistorySuggestions } from "./external-history.ts";
 import { standingReply } from "./conversation-analyzer.ts";
-import { bindDraftEvidence } from "./history-evidence.ts";
+import { bindDraftEvidence, draftEvidence } from "./history-evidence.ts";
 import { withoutEmphasis } from "./preference-emphasis.ts";
 import { readItems } from "./history-legacy.ts";
 import { reviewRevisions } from "./history-revisions.ts";
@@ -12,13 +12,21 @@ import { position } from "./history-segments.ts";
 import { reviewSegment, visibleField } from "./history-segment-rules.ts";
 import { byLanguage, retryTargets, reviewPrompt } from "./history-prompts.ts";
 import { compact, evaluate, reconcile, type Proposal, type ReviewDecision } from "./history-rules.ts";
-import { proofDigest as hash, historyWindow, matchesEvidence, quotedVoice, retractsChoice, reviewable,
+import { behaviorProof, proofDigest as hash, historyDigest, historyWindow, matchesEvidence, quotedVoice, retractsChoice, reviewable,
   reviewBatches, reviewVersion, type HistoryMode, type Observation } from "./history-window.ts";
 import { condition, former, independentStatements, lastingChoice, replacement, temporaryChoice } from "./preference-evidence.ts";
 import { pairedRoutine, routineStatements, statedRoutines } from "./preference-statements.ts";
+import { behaviorGroups, behaviorPrompt, behaviorProposal, captureViews, collectVotes, commonProcedure, corroborated,
+  independent, provisionalTask, reviewParaphrase, sameBehaviorModel, type BehaviorModel, type BehaviorViews } from "./behavior-clusters.ts";
+import { decision, evidenceModel, retainedVotes, type Accumulation } from "./behavior-ledger.ts";
+import { notMyChoice, variant } from "./behavior-variant.ts";
+import { localEmbeddingUrl } from "./semantic.ts";
 
 export interface ReviewMemory {
-  // Hashes only. No transcripts, excerpts, model responses or source paths.
+  // No transcripts, excerpts, model responses or source paths.
+  pendingBehavior?: Array<{ id: string; at: number }>;
+  behavior?: Array<{ chat: string; proof: string; method: string; model: string; sketch: string; at: number;
+    signature?: string; intent?: string; turn?: string; generation?: string; supportOnly?: true }>;
   seen: string[];
   observations: { slot: string; value: string; chat: string; proof: string; at: number }[];
 }
@@ -26,6 +34,8 @@ export interface ReviewStats { requests: number; input_tokens: number; output_to
 export interface ReviewOptions {
   mode: HistoryMode;
   model?: LlmGateway;
+  /** Only supplied for a consented local reviewer with semantic matching enabled. */
+  behaviorEmbedding?: BehaviorModel;
   memory?: ReviewMemory;
   now?: number;
   maxBatches?: number;
@@ -56,6 +66,33 @@ function sameWitnesses(a: Observation[], b: Observation[]) {
   return a.length === b.length && a.every((r, i) => r === b[i]);
 }
 
+// The formation of a recurring observation must not force an explicit
+// choice to wait for two more sessions. If the model missed a complete
+// declaration, require the local parser and the regular rule verifier
+// to independently accept the same single, verbatim user statement.
+function omittedDeclaration(row: Observation, rows: Observation[], initial: Set<string>) {
+  const { user, id } = row.sample;
+  if (!id || row.sample.prior || row.veto || row.adopted || row.qualifier || row.fragment ||
+      row.revision !== undefined || position(row) || !lastingChoice.test(user) ||
+      !/(?:我(?!们)|本人|\b(?:I|my)\b)/iu.test(user) || independentStatements(user).length !== 1 ||
+      temporaryChoice.test(user) || notMyChoice(user) || retractsChoice(user) || !reviewable(user,148)) return;
+  const items = statedRoutines(user);
+  const label = items[0]?.label;
+  if (items.length !== 1 || !label || !matchesEvidence(items[0]!.value, [row], rows, label)) return;
+  // A missing earlier claim may be a deliberate omission after a change
+  // of mind. Only fill gaps at the current end of an unambiguous thread.
+  // Undated chats have no reliable ordering for competing declarations.
+  const index = rows.indexOf(row);
+  if (former.test(user) || replacement.test(user) || rows.some((other,i) => {
+    if (other.session === row.session) return i > index;
+    if (row.datedTurn && other.datedTurn && other.time < row.time) return false;
+    return lastingChoice.test(other.sample.user) || compact(other.sample.user).includes(compact(label));
+  })) return;
+  const p = evaluate({ kind:"habit", topic:label, axis:label, value:user, cite:{[id]:user} },
+    [row], rows, initial);
+  if ("draft" in p && !provisionalTask(p)) return p;
+}
+
 export async function reviewHistory(sessions: readonly ConversationProfileSource[], options: ReviewOptions) {
   const now = options.now ?? Date.now();
   const memory: ReviewMemory = {
@@ -73,12 +110,27 @@ export async function reviewHistory(sessions: readonly ConversationProfileSource
     return finish(externalHistorySuggestions(sessions));
   }
   const seen = new Set(memory.seen);
-  const window = historyWindow(sessions, options.mode, seen);
+  const get = options.behaviorEmbedding;
+  const endpoint = (() => {
+    try {
+      const candidate = options.model && get?.();
+      if (candidate && localEmbeddingUrl(candidate)) return { ...candidate };
+    } catch { /* unavailable on this pass */ }
+  })();
+  const window = historyWindow(sessions, options.mode, seen, endpoint ? row => !!decision(row) : undefined);
   eligible = window.eligible;
   skipped = window.skipped;
   const rows = window.rows;
+  if (endpoint) memory.behavior = retainedVotes(options.memory?.behavior, now, evidenceModel(endpoint),
+    rows, window.invalidated);
+  const waiting = new Map(((memory.behavior && options.memory?.pendingBehavior) ?? [])
+    .slice(-128).filter(p => p.at > now-week && p.at <= now).map(p => [p.id, p]));
+  if (waiting.size) memory.pendingBehavior = [...waiting.values()];
   const edits = reviewRevisions(rows);
   memory.observations = memory.observations.filter(window.retains);
+  // A local shortcut can finish the generation path. It must not shadow
+  // independent witnesses in other chats which only have vector consent.
+  let shortcut: ProgrammaticCandidate[] | undefined;
   // A fully specified conditional or a set of independent routines does
   // not benefit from summarization. Keep exact conditions on the device.
   if (options.mode === "hybrid" && rows.length === 1 && !rows[0]!.sample.prior && !rows[0]!.qualifier) {
@@ -90,40 +142,94 @@ export async function reviewHistory(sessions: readonly ConversationProfileSource
     const changed = statements.length === 1 && former.test(user) && replacement.test(user);
     if ((reply || changed || pairedRoutine(user, statements) || complete && (statements.length > 1 || condition(user))) &&
         new Set(statements.map(s => s.key)).size === statements.length) {
-      if (seen.has(row.fingerprint)) return finish([]);
-      memory.seen = [...seen, row.fingerprint].slice(-4096);
-      return finish(statements.filter(item => !edits.stale(row, item.value) && !row.veto?.(item.label ?? "", "", item.value))
-        .map(item => bindDraftEvidence(item, row)));
+      shortcut = statements.filter(item => !edits.stale(row, item.value) && !row.veto?.(item.label ?? "", "", item.value))
+        .map(item => bindDraftEvidence(item, row));
     }
   }
   // A single unambiguous standing communication preference is already
   // understood locally. Mixed or competing instructions need full context.
-  if (options.mode === "hybrid" && rows.length === 1 && !rows[0]!.sample.prior && !rows[0]!.qualifier &&
+  if (!shortcut && options.mode === "hybrid" && rows.length === 1 && !rows[0]!.sample.prior && !rows[0]!.qualifier &&
       /^(?:以后|今后|每次|平时|一直|我习惯|我通常|I always|I usually|From now on)/i.test(withoutEmphasis(rows[0]!.sample.user))) {
     const user = withoutEmphasis(rows[0]!.sample.user);
     const item = quotedVoice(user, user) ? undefined : externalPreference(user);
     if (item?.category === "communication" && !productRequirement(rows[0]!.sample.user) &&
         ["language_preference", "response_structure", "answer_structure"].includes(item.key)) {
-      if (seen.has(rows[0]!.fingerprint)) return finish([]);
-      memory.seen = [...seen, rows[0]!.fingerprint].slice(-4096);
-      return finish(edits.stale(rows[0]!, item.value) ? [] : [bindDraftEvidence(item, rows[0]!)]);
+      shortcut = edits.stale(rows[0]!, item.value) ? [] : [bindDraftEvidence(item, rows[0]!)];
     }
   }
   const run = rows[0]?.fragment;
-  if (options.mode === "hybrid" && run?.item && rows.length === run.parts.length &&
+  if (!shortcut && options.mode === "hybrid" && run?.item && rows.length === run.parts.length &&
       rows.every((row, i) => row.fragment === run && row.sample.user === run.parts[i])) {
-    if (rows.every(row => seen.has(row.fingerprint))) return finish([]);
-    memory.seen = [...new Set([...seen, ...rows.map(r => r.fingerprint)])].slice(-4096);
-    return finish([bindDraftEvidence(run.item, rows.at(-1)!)]);
+    shortcut = [bindDraftEvidence(run.item, rows.at(-1)!)];
+  }
+  if (shortcut) {
+    if (rows.every(row => seen.has(row.fingerprint))) shortcut = [];
+    for (const row of rows) seen.add(row.fingerprint);
+    memory.seen = [...seen].slice(-4096);
+    if (!window.localOnly.length) return finish(shortcut);
   }
   const limit = Math.max(0, Math.floor(options.maxBatches ?? 4));
   const signals = reviewBatches(rows, seen, limit);
   selected = signals.fresh;
   const groups = byLanguage(signals.batches, limit, seen);
+  // A full, resumable scan would otherwise mark every row seen without
+  // letting the last batch corroborate earlier ones. Keep one normal batch
+  // for the existing continuation. One-off long reads must finish in place.
+  if (limit === 4 && groups.length === limit && get && new Set(rows.map(r => r.session)).size > 1) {
+    try { if (live() && get()) groups.pop(); } catch { /* no local vectors */ }
+  }
   const candidates: Proposal[] = [];
   const cited = new Set<Observation>();
   const fresh = new Set<Observation>();
   const legacy = new Set<Observation>();
+  const initial = new Set(memory.seen);
+  const currentEndpoint = () => {
+    try { return !!get && !!endpoint && live() && sameBehaviorModel(get, endpoint); }
+    catch { return false; }
+  };
+  // Evidence is a separate, local transaction. Plan only the turns in
+  // this scan (not pending batches) plus local-only hybrid observations.
+  // No model response gets to decide whether a choice was observed.
+  let prepared: BehaviorViews | undefined;
+  let staged: Accumulation | undefined;
+  const scheduled = new Set(groups.flat().filter(row => !initial.has(row.fingerprint)));
+  const retry = new Set<Observation>();
+  const tickets = new Map<Observation, string>();
+  if (endpoint && memory.behavior && limit && currentEndpoint()) {
+    const known = new Set(memory.behavior.map(v => v.proof));
+    const recent = (r: Observation) => r.datedTurn && r.time > now - 30 * 86400000 && r.time <= now;
+    const local = window.localOnly.filter(r => recent(r) && !initial.has(r.fingerprint) &&
+      !known.has(behaviorProof(r.sample.user)) && (decision(r) || variant(r)));
+    // A completed generation and a failed or deferred vector lookup have
+    // different cursors. A ticket cannot cause a history read or a model
+    // call. It can only match the identical turn on another authorized scan.
+    const binding = evidenceModel(endpoint);
+    for (const r of [...rows, ...local]) {
+      if (!recent(r) || r.time <= now-week || edits.guarded(r) ||
+          known.has(behaviorProof(r.sample.user)) || !independent(r) || !(decision(r) || variant(r))) continue;
+      const proof = draftEvidence(r);
+      const id = historyDigest(JSON.stringify([binding,r.session,r.time,r.fingerprint,proof?.turn,proof?.generation]));
+      if (waiting.has(id) && initial.has(r.fingerprint)) retry.add(r);
+      if (scheduled.has(r) || retry.has(r) || !r.sample.id) tickets.set(r, id);
+    }
+    const inspecting = new Set([...scheduled, ...local, ...retry]);
+    // An undated batch can be compared in memory, but it cannot vote
+    // across windows. Skip that work if there is no possible group pass.
+    if (retry.size || local.length || [...scheduled].some(recent) || scheduled.size && limit > 1) {
+      const available = [...rows.filter(r => initial.has(r.fingerprint) || scheduled.has(r)), ...local]
+        .filter(r => !edits.guarded(r)).sort((a,b) => a.time - b.time);
+      // An empty map after failure prevents a second network attempt.
+      prepared = new Map();
+      try {
+        prepared = await captureViews(available, inspecting, endpoint, options.signal, currentEndpoint, true);
+        if (currentEndpoint() && prepared.size) {
+          staged = { memory: { ...memory }, now, drafts: [], noGroupPass: groups.length >= limit || !scheduled.size, retry };
+          collectVotes(prepared, staged, endpoint, inspecting);
+        }
+      } catch { staged = undefined; }
+      if (!live()) return finish([]);
+    }
+  }
 
   // A verbatim whole-turn proposal can contain unrelated habits. Only
   // separate them if every clause passes the same evidence checks again.
@@ -237,6 +343,102 @@ export async function reviewHistory(sessions: readonly ConversationProfileSource
   pending = selected - usage.analyzed;
   if (pending && (!error || error === "rejected")) error = "limited";
   if (!live()) return finish([]);
+  // Use the remaining calls without revisiting pending material. Optional
+  // failures do not change the ordinary pass's cursor.
+  const recurring: ProgrammaticCandidate[] = [];
+  if (endpoint) {
+    // Publish only observations whose authorized generation batch really
+    // finished. A failed batch stays retryable without counting twice.
+    if (!currentEndpoint()) delete memory.behavior;
+    else if (staged && prepared) {
+      if (![...scheduled].every(row => fresh.has(row)) || !staged.noGroupPass && usage.requests >= limit) {
+        // A later batch can fail after the first cursor already advanced.
+        // Rebuild locally from the committed prefix without a second POST.
+        const done = new Map([...prepared].filter(([r]) => !scheduled.has(r) || fresh.has(r)));
+        staged = { memory: { ...memory }, now, drafts: [], noGroupPass: true };
+        collectVotes(done, staged, endpoint, new Set([...done.keys()].filter(r => !initial.has(r.fingerprint) || retry.has(r))));
+      }
+      memory.behavior = staged.memory.behavior;
+      recurring.push(...staged.drafts);
+    }
+    if (!memory.behavior) delete memory.pendingBehavior;
+    else if (limit) {
+      for (const [row,id] of tickets) {
+        if (prepared?.has(row)) waiting.delete(id);
+        else if (fresh.has(row) || !row.sample.id) waiting.set(id,{id,at:row.time});
+      }
+      if (waiting.size) memory.pendingBehavior = [...waiting.values()].slice(-128);
+      else delete memory.pendingBehavior;
+    }
+    for (let i = candidates.length - 1; i >= 0; i--) {
+      if (provisionalTask(candidates[i]!)) candidates.splice(i,1);
+    }
+    if (currentEndpoint() && (!error || error === "rejected" || error === "limited")) {
+      for (const row of fresh) {
+        if (legacy.has(row) || cited.has(row) || edits.guarded(row)) continue;
+        const declaration = omittedDeclaration(row, rows, initial);
+        if (declaration) candidates.push(declaration);
+      }
+    }
+  }
+  if (get && endpoint && options.model && (!error || error === "rejected" || error === "limited") && fresh.size && usage.requests < limit) {
+    // A first pass can propose two incompatible versions of one idea and
+    // later discard both. Only surviving decisions own their witnesses.
+    const accepted = edits.current(reconcile(edits.current(candidates).map(p => ({...p,draft:{...p.draft}})), rows));
+    const claimed = new Set(accepted.flatMap(p => p.rows));
+    const available = rows.filter(r => (initial.has(r.fingerprint) || fresh.has(r)) &&
+      !claimed.has(r) && !edits.guarded(r));
+    const recovered: Proposal[] = [];
+    try {
+      if (live() && sameBehaviorModel(get, endpoint)) {
+        const groups = await behaviorGroups(available, fresh, endpoint, Math.min(2, limit - usage.requests), options.signal,
+          currentEndpoint, prepared);
+        const keep = (proposal?: Proposal) => {
+          if (proposal && ![...candidates, ...recovered].some(p => p.draft.key === proposal.draft.key ||
+              compact(p.draft.value) === compact(proposal.draft.value))) recovered.push(proposal);
+        };
+        const ask = async (prompt: ReturnType<typeof behaviorPrompt>) => {
+          if (!live() || !sameBehaviorModel(get, endpoint) || usage.requests >= limit) return;
+          const cost = { requests: 1, input_tokens: 0, output_tokens: 0, analyzed: 0 };
+          usage.requests++;
+          try {
+            const answer = await options.model!.generate(prompt, {
+              model_tier: "fast", max_steps: 0, max_input_tokens: 2400, max_output_tokens: 196, timeout_ms: 15000,
+            }, { temperature: 0, disable_thinking: true, ...(options.signal ? { signal: options.signal } : {}) });
+            usage.input_tokens += cost.input_tokens = answer.usage.input_tokens;
+            usage.output_tokens += cost.output_tokens = answer.usage.output_tokens;
+            if (!answer.output_truncated && live() && sameBehaviorModel(get, endpoint)) return answer.text;
+          } finally { options.onUsage?.(cost); }
+        };
+        for (const group of groups) {
+          if (!live() || !sameBehaviorModel(get, endpoint)) break;
+          // With independent, unambiguous proof a second generation cannot
+          // improve the wording and should not consume the user's budget.
+          const proven = corroborated(group, rows, initial);
+          if (proven) { keep(proven); continue; }
+          const response = await ask(behaviorPrompt(group));
+          if (response === undefined) break;
+          const direct = behaviorProposal(response, group, rows, initial) ?? commonProcedure(group, rows, initial);
+          if (direct) { keep(direct); continue; }
+          // Never take a reserved call away from a different group.
+          if (groups.length === 1 && usage.requests < limit) {
+            const verify = reviewParaphrase(response,group,rows);
+            if (verify) {
+              const answer = await ask(verify.prompt);
+              if (answer !== undefined) keep(verify.check(answer));
+            }
+          }
+        }
+        if (live() && sameBehaviorModel(get, endpoint)) {
+          candidates.push(...recovered);
+        } else delete memory.behavior;
+      }
+    } catch {
+      // Local vector and generation services may stop during an incremental scan.
+      // Do not send private history to another provider or discard earlier work.
+    }
+    if (!live()) return finish([]);
+  }
   const kept = edits.current(reconcile(edits.current(candidates), rows));
   for (const p of kept) {
     if (p.legacyWording) continue;
@@ -247,7 +449,7 @@ export async function reviewHistory(sessions: readonly ConversationProfileSource
     memory.observations = [...memory.observations.filter(v => v.slot !== slot ||
       !p.changed && !proofs.some(f => f.chat === v.chat && f.proof === v.proof)), ...proofs].slice(-160);
   }
-  const drafts = kept.map(p => p.draft);
+  const drafts = shortcut ?? kept.map(p => p.draft);
   // A local declaration can fill an omission only for a fresh, unclaimed
   // witness. Never resurrect a rejected / superseded proposal or reach
   // into another batch, a pending turn, or a previously reviewed thread.
@@ -287,6 +489,17 @@ export async function reviewHistory(sessions: readonly ConversationProfileSource
         }
       }
     }
+  }
+  if (endpoint && !currentEndpoint()) {
+    delete memory.behavior;
+    delete memory.pendingBehavior;
+    recurring.length = 0;
+  }
+  for (const entry of recurring) {
+    const witness = staged?.origins?.get(entry);
+    if (witness && (retry.has(witness) || kept.some(p => p.rows.includes(witness)))) continue;
+    if (!drafts.some(d => d.key === entry.key || d.label === entry.label ||
+        compact(d.value) === compact(entry.value))) drafts.push(entry);
   }
   return finish(drafts);
 }

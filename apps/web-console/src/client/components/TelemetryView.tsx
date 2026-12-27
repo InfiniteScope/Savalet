@@ -41,6 +41,8 @@ const DONUT_RADIUS = 50;
 const DONUT_CIRCUMFERENCE = 2 * Math.PI * DONUT_RADIUS;
 
 const TOOL_LABELS: Record<string, [string, string]> = {
+  "plugin.run": ["运行插件工具", "Run plugin tool"],
+  "dsh.search": ["检索 DSH 知识库", "Search DSH knowledge"],
   savalet_brief: ["知识摘要", "Brief"],
   savalet_get_user_profile: ["用户画像", "Profile"],
   savalet_search_evidence: ["证据检索", "Evidence search"],

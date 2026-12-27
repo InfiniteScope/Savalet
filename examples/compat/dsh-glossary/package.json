@@ -1,0 +1,11 @@
+{
+  "name": "dsh-glossary",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./index.js",
+  "keywords": ["dsh-plugin"],
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": "*"
+  }
+}

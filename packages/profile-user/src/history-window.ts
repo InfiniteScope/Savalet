@@ -27,6 +27,7 @@ export type HistorySnippet = {
 };
 export type Observation = {
   sample: HistorySnippet; fingerprint: string; session: string; time: number; signal: boolean;
+  datedTurn?: boolean;
   // Local sentence boundaries only. The wire sample and cursor keep
   // their original whitespace normalization.
   multiline?: string;
@@ -53,7 +54,7 @@ function prose(text: string) {
 }
 const reference = /这样|那个|这个|刚才|前面|一版|上面|第一|第二|前者|后者|改成|别再|太.{1,6}了|\b(?:that|this|either|former|latter|second|first|instead|too|keep|same)\b/i;
 export function historyWindow(sessions: readonly ConversationProfileSource[], mode: Exclude<HistoryMode, "local">,
-    reviewed?: ReadonlySet<string>) {
+    reviewed?: ReadonlySet<string>, optionalSignal?: (row: Observation) => boolean) {
   const rows: Observation[] = [];
   const hidden = new Set<Observation>();
   const timed = new WeakSet<Observation>();
@@ -153,7 +154,7 @@ export function historyWindow(sessions: readonly ConversationProfileSource[], mo
             !fragment && !qualifier && revisionContext(user, predecessor.sample.user)) last.signal = true;
       }
       const time = Date.parse(turn.created_at ?? "") || 0;
-      if (time) timed.add(last);
+      if (time) { timed.add(last); last.datedTurn = true; }
       located.push({ row: last, index, time });
       rows.push(bindDraftEvidence(last, turn));
     }
@@ -209,7 +210,7 @@ export function historyWindow(sessions: readonly ConversationProfileSource[], mo
   }
   let ordinal = 0;
   const selected = unique.filter(row => {
-    if (mode === "hybrid" && !row.signal) return false;
+    if (mode === "hybrid" && !row.signal && !optionalSignal?.(row)) return false;
     row.sample.id = "m" + (++ordinal);
     return !!row.sample.user;
   });
@@ -224,11 +225,18 @@ export function historyWindow(sessions: readonly ConversationProfileSource[], mo
   }
   const retains = (entry: {chat: string; proof: string}) =>
     !blocked.has(entry.chat) || unchanged.has(entry.chat + entry.proof);
-  return { rows: selected, skipped, eligible: unique.filter(r => r.sample.user).length, invalidated: [...blocked], retains };
+  // Additional hybrid observations have no message IDs. They may only be
+  // considered by the explicitly enabled local vector pass, never by a
+  // generation batch, its citations, or the generation cursor.
+  const localOnly = optionalSignal && mode === "hybrid"
+    ? unique.filter(row => !row.sample.id && row.datedTurn && !blocked.has(row.session))
+    : [];
+  return { rows: selected, localOnly, skipped, eligible: unique.filter(r => r.sample.user).length, invalidated: [...blocked], retains };
 }
 
-export const proofDigest = (text: string) =>
-  historyDigest(text.normalize("NFKC").toLowerCase().replace(/[\p{P}\s]/gu, "")).slice(0, 20);
+export const behaviorProof = (text: string) =>
+  historyDigest(text.normalize("NFKC").toLowerCase().replace(/[\p{P}\s]/gu, ""));
+export const proofDigest = (text: string) => behaviorProof(text).slice(0, 20);
 
 // Resolve *one* explicit selection of an ordered, labelled alternative.
 // No match on a missing, ambiguous, negated or malformed ordinal. In

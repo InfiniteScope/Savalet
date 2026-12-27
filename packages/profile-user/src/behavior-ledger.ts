@@ -1,0 +1,215 @@
+import type { SqliteEmbeddingEndpoint } from "@savalet/contracts";
+import type { ReviewMemory } from "./history-review.ts";
+import type { ProgrammaticCandidate } from "./knowledge-analyzer.ts";
+import { behaviorProof, historyDigest, reviewable, type Observation } from "./history-window.ts";
+import { operation } from "./preference-action.ts";
+import { condition, quotedVoice, retractsChoice, temporaryChoice } from "./preference-evidence.ts";
+import { situational } from "./preference-frame.ts";
+import { classifyScenarioDomain } from "./domains.ts";
+import { bindRoutineEvidence, draftEvidence } from "./history-evidence.ts";
+import { notMyChoice, sharedChoice, standalone, variant } from "./behavior-variant.ts";
+
+type Vote = NonNullable<ReviewMemory["behavior"]>[number];
+type Stamp = { method: string; label: string; subject: string; choice: string; english: boolean };
+export type Accumulation = {
+  memory: ReviewMemory; now: number; drafts: ProgrammaticCandidate[];
+  origins?: Map<ProgrammaticCandidate, Observation>;
+  noGroupPass?: boolean;
+  retry?: Set<Observation>;
+};
+const month = 30 * 86400000;
+const segmenter = new Intl.Segmenter("zh",{granularity:"word"});
+const hex = /^[\da-f]{64}$/;
+const valid = (v: Vote, now: number) => !!v && [v.chat,v.proof,v.method,v.model,v.sketch].every(s =>
+  typeof s === "string" && hex.test(s)) && Number.isSafeInteger(v.at) && v.at > now-month && v.at <= now;
+
+export function evidenceModel(endpoint: SqliteEmbeddingEndpoint) {
+  return historyDigest(JSON.stringify(["choice-v5",endpoint.model,endpoint.url,endpoint.dimensions]));
+}
+
+export function retainedVotes(votes: ReviewMemory["behavior"], now: number, model: string,
+    rows: Observation[], invalid: string[]) {
+  // Cannot reconstruct a previous statement from a digest to prove that a
+  // withdrawal is unrelated. Prefer losing weak evidence over reviving it.
+  if (invalid.length || rows.some(r => r.veto || r.revision !== undefined || retractsChoice(r.sample.user))) return;
+  if (!Array.isArray(votes)) return [];
+  const kept = votes.slice(-128).filter(v => valid(v, now) && v.model === model &&
+    (v.signature === undefined && v.intent === undefined ||
+      typeof v.signature === "string" && hex.test(v.signature) && typeof v.intent === "string" && hex.test(v.intent)));
+  return kept;
+}
+
+// Only a self-contained, optional method with a stable activity can survive
+// losing the source wording. A request's topic, a copied template or a
+// narrow condition is not an independent choice of how to work.
+const marker = /^(?:先|优先|按|使用|采用|用|依照|保留|附上|只列|只用|不要|避免|每.{0,6}(?:附|加|列|标)|以.{1,12}(?:为|开头|结尾))|\b(?:first|before|instead of|by|using|use|without|include|keep|sort|group|start with|avoid|only)\b/i;
+const scoped = /(?:针对|面向|给(?:你|他|她)|适用|仅限|对于|如果|假如|除非|只在|要求|规定|临时|不得不|指示|(?:换|再)一(?:个|种)|上次|还是|刚刚|那样|这次|那个|同样|原来|试试)|\b(?:for|when|only if|unless|provided|requires?|asked|mandatory|must|again|retry|another|that|this time|previous|same|trial)\b/i;
+export function decision(row: Observation): Stamp | undefined {
+  const text = row.sample.user;
+  if (!row.datedTurn || !row.time || !standalone(row) || row.qualifier || row.veto || row.fragment || row.adopted ||
+      row.revision !== undefined || !reviewable(text,240) || condition(text) || situational(text) ||
+      notMyChoice(text) || quotedVoice(text, text) || temporaryChoice.test(text) || scoped.test(text) ||
+      retractsChoice(text) || /[?？]/u.test(text)) return;
+  const match = /^([^，,;；。.!！:：]{3,54})(?:[，,;；。:：]|\.\s+)\s*(.{4,96}?)\s*[。.!！]?$/u.exec(text.trim());
+  if (!match) return;
+  const head = match[1]!.trim().replace(/^(?:请你?|可以|帮我|麻烦你?|给我|please\s+)/i,"");
+  const action = operation(head.toLowerCase());
+  if (!action || action.index !== 0 || !action.object || action.word.length < 2) return;
+  const choice = match[2]!.replace(/^(?:请你?|麻烦你?|please\s+)/i,"").trim();
+  if (!marker.test(choice) || /(?:我喜欢|偏好|下次|总是|一律|必须|同上|这个|这里|这份|它|指令|密码|\b(?:it|them|always|these|those|prefer|instructions?)\b)/i.test(choice) ||
+      !reviewable(choice,96)) return;
+  const english = !/\p{Script=Han}/u.test(text);
+  const label = action.word;
+  // Require the same action as well as the same independently chosen method.
+  // Subject-specific details are never stitched together from old chats.
+  // Activity / procedure / object suffix. The suffix can narrow a label
+  // only when all witnesses have it. No raw label is persisted.
+  const tail = [...segmenter.segment(action.object)].at(-1)?.segment;
+  const subject = tail && /^(?:[a-z]{3,20}|\p{Script=Han}{2,8})$/iu.test(tail) ? tail : undefined;
+  const activity = historyDigest(JSON.stringify([action.family,label,english])).slice(0,24);
+  const procedure = choice.normalize("NFKC").replace(/\s+/g," ").trim();
+  const method = activity + historyDigest(procedure).slice(0,24) + historyDigest(subject ?? "").slice(0,16);
+  return { method, label, subject: subject ?? "", choice, english };
+}
+
+// This is a similarity sketch, not anonymization. It is scoped, short lived
+// and never supplied as source text to the model. Similarity alone
+// cannot authorize a proposal.
+function sketch(whole: Float32Array) {
+  const bytes = Buffer.alloc(32);
+  for (let i = 0; i < 256; i++) {
+    const n = Math.floor(i * whole.length / 256);
+    if (whole[n]! > 0) bytes[i >> 3] = bytes[i >> 3]! | (1 << (i % 8));
+  }
+  return bytes.toString("hex");
+}
+function distance(a: string,b: string) {
+  let distance = 0;
+  for (let i=0; i<a.length; i++) {
+    let diff = parseInt(a[i]!,16) ^ parseInt(b[i]!,16);
+    while (diff) { diff &= diff-1; distance++; }
+  }
+  return distance;
+}
+
+const near = (a: string, b: string, limit = 90) => distance(a,b) <= limit;
+
+function compatible(group: Vote[]) {
+  if (group.some(v => v.signature!.slice(0,8) !== group[0]!.signature!.slice(0,8))) return false;
+  const common = sharedChoice(group.map(v => v.signature!));
+  // A fragment without a recoverable scope can help with paraphrases
+  // only if it shares a content word with the stated method. Never infer
+  // the scope of an utterance from topical similarity alone.
+  if (!common && group.some(v => v.supportOnly)) return false;
+  return group.every((a,i) => group.slice(i+1).every(b => {
+    if (a.chat === b.chat || a.proof === b.proof) return false;
+    const activity = distance(a.sketch,b.sketch);
+    const method = distance(a.intent!,b.intent!);
+    if (common >= 2) return activity <= 90 && method <= 86;
+    // Paraphrases need not share two literal nouns. Require agreement
+    // on both views for every pair and reject collapsed embeddings:
+    // if all views are the same they offer no independent support.
+    if (a.intent === a.sketch || b.intent === b.sketch ||
+        (activity === 0 && method === 0 && a.signature !== b.signature)) return false;
+    return common ? activity <= 74 && method <= 60 : activity <= 66 && method <= 48;
+  }));
+}
+
+export function accumulate(state: Accumulation, endpoint: SqliteEmbeddingEndpoint,
+    rows: Observation[], vectors: Float32Array[], fresh: Set<Observation>) {
+  const model = evidenceModel(endpoint);
+  // A withdrawal or an edit invalidates this scan as well as the old votes.
+  if (!state.memory.behavior) return;
+  let votes = [...state.memory.behavior];
+  const supports = new Map<ProgrammaticCandidate, Vote[]>();
+  // A turn in the vector batch isn't necessarily available to the reviewer.
+  // Local-only observations have no prompt ID, even in the current window.
+  const visible = new Set(state.noGroupPass ? [] :
+    rows.filter(row => row.sample.id && !state.retry?.has(row)).map(row => behaviorProof(row.sample.user)));
+  for (const [i, row] of rows.entries()) {
+    if (!fresh.has(row)) continue;
+    const stamp = decision(row);
+    const alt = variant(row);
+    if ((!stamp && !alt) || row.time <= state.now-month || row.time > state.now) continue;
+    const proof = behaviorProof(row.sample.user);
+    const method = stamp?.method ?? historyDigest("variant|" + proof);
+    const source = draftEvidence(row);
+    const vote: Vote = { chat: row.session, proof, method, at: row.time, model,
+      ...(source?.generation && source.chat === row.session && source.at === row.time &&
+        { turn: source.turn, generation: source.generation }),
+      sketch: sketch(vectors[2*i]!), ...(alt && { signature: alt.signature, intent: sketch(vectors[2*i+1]!) }),
+      ...(alt?.supportOnly && !stamp && { supportOnly: true }) };
+    const same = (v: Vote) => v.method.startsWith(method.slice(0,48));
+    const conflict = (v: Vote) => !vote.supportOnly && !same(v) &&
+      (v.method.startsWith(method.slice(0,24)) && near(vote.sketch,v.sketch) &&
+        !(v.signature && vote.signature && compatible([vote,v])) ||
+        !!vote.signature && !!v.signature && !v.signature.startsWith(vote.signature.slice(0,8)) &&
+        near(vote.sketch,v.sketch,78) && near(vote.intent!,v.intent!,86));
+    if (votes.some(v => !v.supportOnly && conflict(v) && v.at >= vote.at)) continue;
+    const invalid = new Set(votes.filter(conflict));
+    if (invalid.size) {
+      votes = votes.filter(v => !invalid.has(v));
+      state.drafts = state.drafts.filter(d => !supports.get(d)?.some(v => invalid.has(v)));
+    }
+    if (votes.some(v => v.proof === proof || v.chat === row.session && same(v))) continue;
+    const witnesses = [vote];
+    for (const entry of votes) if (same(entry) && entry.model === model && entry.at <= vote.at &&
+        witnesses.every(v => v.proof !== entry.proof && v.chat !== entry.chat && near(v.sketch,entry.sketch))) {
+      witnesses.push(entry);
+    }
+    votes.push(vote);
+    if (vote.supportOnly) continue;
+    // Current-window groups are adjudicated with full quotes instead.
+    if (witnesses.length < 3 && alt) {
+      // Try the closest procedures first. Check every pair in the
+      // resulting group, never just A→B→C.
+      const support = [vote];
+      const neighbours = votes.filter(v => v.signature && v.at <= vote.at && compatible([vote,v]))
+        .map(v => ({ v, cost: distance(v.sketch, vote.sketch) + distance(v.intent!, vote.intent!) }))
+        .sort((a,b) => Number(!!a.v.supportOnly)-Number(!!b.v.supportOnly) || a.cost - b.cost || b.v.at - a.v.at);
+      for (const { v } of neighbours) {
+        if (compatible([...support,v])) support.push(v);
+        if (support.length === 5) break;
+      }
+      if (support.length >= 3 && support.filter(w => !w.supportOnly).length >= 2 && support.some(w => !visible.has(w.proof))) {
+        const earliest = support.reduce((first,v) => v.at < first.at ? v : first);
+        const key = "routine_variant_" + historyDigest(earliest.proof).slice(0,40);
+        if (state.drafts.some(d => d.key === key)) continue;
+        state.drafts.push(bindRoutineEvidence({
+          key, label: alt.label, scope: classifyScenarioDomain(alt.label), category: "workflow" as const,
+          value: alt.english ? alt.label + ": " + alt.choice : alt.label + "，" + alt.choice + "。",
+          excerpt: alt.english ? "Similar choices across chats. Check this recent example and its scope." :
+            "多段对话有相似选择。这里只列最近一次的做法，请核对适用范围。",
+          observation_count: support.length, confidence: .55, source_session_id: "dialogue_extraction",
+        }, support));
+        (state.origins ??= new Map()).set(state.drafts.at(-1)!, row);
+        supports.set(state.drafts.at(-1)!, support);
+      }
+      continue;
+    }
+    if (!stamp || witnesses.length < 3 || witnesses.every(w => visible.has(w.proof))) continue;
+    const { choice, english, subject } = stamp;
+    const label = subject && witnesses.every(w => w.method === stamp.method)
+      ? stamp.label + (english ? " " : "") + subject : stamp.label;
+    const key = "routine_behavior_" + stamp.method.slice(0,40);
+    if (state.drafts.some(d => d.key === key)) continue;
+    const n = witnesses.length;
+    state.drafts.push(bindRoutineEvidence({
+      key, label, scope: classifyScenarioDomain(label), category: "workflow" as const,
+      value: english ? "When asked to " + label + ", " + choice + "." : label + "时，" + choice + "。",
+      excerpt: english ? "Inferred from " + n + " separate chats in 30 days. Check the scope." :
+        "近 30 天内 " + n + " 段独立对话采用相同做法，请核对适用范围",
+      observation_count: n, confidence: .65, source_session_id: "dialogue_extraction",
+    }, witnesses));
+    (state.origins ??= new Map()).set(state.drafts.at(-1)!, row);
+    supports.set(state.drafts.at(-1)!, witnesses);
+  }
+  // Extra context can be plentiful. It must not displace the procedures
+  // a user actually chose, even if it is newer than those decisions.
+  const ordered = votes.sort((a,b) => a.at-b.at);
+  const grounded = ordered.filter(v => !v.supportOnly).slice(-128);
+  const space = Math.min(48,128-grounded.length);
+  state.memory.behavior = space
+    ? [...grounded,...ordered.filter(v=>v.supportOnly).slice(-space)].sort((a,b)=>a.at-b.at)
+    : grounded;
+}

@@ -14,9 +14,11 @@ test("desktop Node bundles keep the terminal lean and resolve workers from scrip
   const files = Object.keys(outputs);
   const cli = "runtime/apps/cli/src/main.mjs";
   const offline = "runtime/apps/cli/src/index.mjs";
+  const worker = "runtime/scripts/compat-worker.mjs";
+  assert.equal(outputs[worker].entryPoint, "apps/server/src/extensions/compat-worker.mjs");
   assert.ok(outputs[offline].inputs["apps/cli/src/index.ts"]);
   assert.ok(outputs[cli].imports.some(i => i.path === offline && i.kind === "dynamic-import"));
-  for (const input of ["apps/server/src/agent-learning.ts", "apps/server/src/doc-parser.ts",
+  for (const input of ["apps/server/src/agent-learning.ts", "apps/server/src/doc-parser.ts", "apps/server/src/extensions/compat.ts",
     "apps/server/src/offline-translation.ts", "apps/server/src/local-extract.mjs", "apps/web-console/src/assets.ts"]) {
     const owners = files.filter(path => outputs[path].inputs[input]);
     assert.equal(owners.length, 1, input);
@@ -35,6 +37,10 @@ test("desktop Node bundles keep the terminal lean and resolve workers from scrip
     seen.add(path);
   }
   visit(cli);
+  assert.ok(!seen.has(worker));
+  for (const path of seen) {
+    assert.ok(!Object.keys(outputs[path].inputs).some(name => name.includes("quickjs")), path);
+  }
   for (const name of ["command", "tui"]) {
     const entry = files.find(path => outputs[path].entryPoint === `apps/cli/src/agent/${name}.ts`);
     assert.ok(entry && !seen.has(entry), name + " must be lazy");

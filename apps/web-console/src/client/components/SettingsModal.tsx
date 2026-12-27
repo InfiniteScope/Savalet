@@ -42,7 +42,7 @@ import {
   StorageSettingsPanel,
 } from "./HarnessSettingsPanels.tsx";
 import { DesktopPreferences, type DesktopController } from "./DesktopShell.tsx";
-import { PluginsSettingsPanel } from "./PluginsSettingsPanel.tsx";
+import { PluginsSettingsPanel, pluginPageFor, type PluginPage } from "./PluginsSettingsPanel.tsx";
 import { LogsPanel } from "./LogsPanel.tsx";
 import { ModelConfigPanel, type ModelConfigSubTab } from "./ModelConfigPanel.tsx";
 import type { GuideTarget } from "../lib/handbook.ts";
@@ -410,6 +410,7 @@ export function SettingsModal({
     }
   }
   const [interopView, setInteropView] = useState<InteropView>("local");
+  const [pluginPage, setPluginPage] = useState<PluginPage>("official");
   const [searchQuery, setSearchQuery] = useState("");
   const [showCategories, setShowCategories] = useState(false);
   const [focusHit, setFocusHit] = useState<{ tab: SettingsTab; id: string } | null>(null);
@@ -441,6 +442,7 @@ export function SettingsModal({
   useEffect(() => {
     if (!open) {
       setSearchQuery("");
+      setPluginPage("official");
       return;
     }
     const previous = document.activeElement;
@@ -457,7 +459,7 @@ export function SettingsModal({
     if (activeTab === "models") {
       bodyRef.current?.querySelector(".v2-mc-subtab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
-  }, [activeTab, modelSubTab, open]);
+  }, [activeTab, modelSubTab, pluginPage, open]);
 
   useEffect(() => {
     if (!open || !bodyRef.current || showCategories) return;
@@ -609,6 +611,7 @@ export function SettingsModal({
   function navigate(tab: SettingsTab, hit?: SettingTarget) {
     const go = () => selectTab(tab, hit);
     if (tab !== resolvedTab) leavePanel(go);
+    else if (hit?.tab === "plugins" && pluginPageFor(hit.id) !== pluginPage) leavePanel(go);
     else if (hit?.tab === "models" && hit.id !== modelSubTab) leavePanel(go, true);
     else go();
   }
@@ -620,6 +623,7 @@ export function SettingsModal({
     setReturnToHelp(false);
     if (hit?.tab === "models") setModelSubTab(hit.id);
     if (hit?.tab === "interop") setInteropView(hit.id);
+    if (tab === "plugins" && (hit || tab !== resolvedTab)) setPluginPage(pluginPageFor(hit?.id));
     setFocusHit(hit ? { tab, id: tab === "models" ? "modelTab" : hit.id } : null);
     onTabChange(tab);
     requestAnimationFrame(() => {
@@ -651,6 +655,7 @@ export function SettingsModal({
     setFocusHit(null);
     if (target === "recall" || target === "models") setModelSubTab(target === "recall" ? "recall" : "llm");
     if (target === "interop") setInteropView(local ? "local" : "pack");
+    if (target === "plugins") setPluginPage("official");
     dialogRef.current?.focus({ preventScroll: true });
     onHelpAction(target);
   }
@@ -689,7 +694,7 @@ export function SettingsModal({
           showSearch();
         } else if (event.key === "Tab") {
           const nodes = [...event.currentTarget.querySelectorAll<HTMLElement>(
-            'button:enabled, input:enabled, select:enabled, textarea:enabled, a[href], [tabindex="0"]',
+            'button:enabled, input:enabled, select:enabled, textarea:enabled, summary, a[href], [tabindex="0"]',
           )].filter(el => el.tabIndex >= 0 && !el.closest("[inert]") && el.getClientRects().length);
           const first = nodes[0];
           const last = nodes.at(-1);
@@ -837,7 +842,9 @@ export function SettingsModal({
             </button>}
             <div className="v2-modal-header-text">
               <h3 id="settings-modal-heading">{t(language, activeMeta.headingKey)}</h3>
-              <p className="v2-modal-subtitle">{t(language, activeMeta.subtitleKey)}</p>
+              <p className="v2-modal-subtitle">{resolvedTab === "plugins" && !local
+                ? (en ? "Manage built-in plugins and review their permissions." : "管理官方插件，展开查看权限。")
+                : t(language, activeMeta.subtitleKey)}</p>
             </div>
             <button
               type="button"
@@ -1199,6 +1206,7 @@ export function SettingsModal({
 
             {resolvedTab === "plugins" && canManage ? (
               <PluginsSettingsPanel language={language} local={local} onPluginsChanged={onPluginsChanged}
+                page={pluginPage} onPageChange={next => leavePanel(() => { setPluginPage(next); setFocusHit(null); })}
                 onPluginExample={onPluginExample} onOpenTerminal={onOpenTerminal} />
             ) : null}
 

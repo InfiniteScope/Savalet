@@ -12,6 +12,7 @@ import type {
   RouteDecision,
   RouteKind,
   TraceStep,
+  ToolResult,
 } from "@savalet/contracts";
 import { evaluatePolicy, type PolicyAction } from "@savalet/policy-core";
 import { declinesTaskProfile } from "@savalet/profile-user";
@@ -33,6 +34,7 @@ import {
   deniedAnswer,
   enableTraceStreaming,
   sanitizeReasoning,
+  traceStep,
   uniqueStrings,
 } from "./shared.ts";
 import type { OrchestratorDeps, RouteHandler, RouteOutcome } from "./types.ts";
@@ -113,6 +115,26 @@ async function dispatchRoute(
     return handleUserProfileDirectQuery(ctx, deps);
   }
   return ROUTE_HANDLERS[decision.route](ctx, deps, decision, meter, start);
+}
+
+// A user-selected tool is a closed turn. Its output must never enter a
+// planner, become a write request or be rendered as a live Markdown link.
+async function runPluginCommand(ctx: RequestContext, deps: OrchestratorDeps): Promise<RouteOutcome> {
+  const tool_name = "plugin.run";
+  const call_id = "requested_plugin";
+  const result = await traceStep<ToolResult>(deps, {
+    tool_name, call_id, summary: "本轮指定的工具",
+    status: value => value.status,
+    result_summary: value => value.status === "success" ? "已返回文本" : "工具未能完成",
+  }, () => deps.tools!.invoke(ctx, { tool_name, call_id, arguments: {} }));
+  const { text, reason_code } = result.content;
+  if (result.status !== "success" || typeof text !== "string") {
+    return { text: "本地插件未返回结果。请在「我的插件」中检查授权并重新试用。", evidence_ids: [],
+      content_version: "none", warnings: [typeof reason_code === "string" ? reason_code : "COMPAT_FAILED"] };
+  }
+  const fence = "~".repeat(1 + Math.max(2, ...(text.match(/~+/g) ?? []).map(run => run.length)));
+  return { text: fence + "text\n" + text + "\n" + fence + (result.truncated ? "\n\n仅显示部分结果。" : ""),
+    evidence_ids: [], content_version: "none", warnings: [] };
 }
 
 /**
@@ -208,13 +230,30 @@ export async function handleRequest(
   const arithmetic = exactIntegerReply(ctx);
   const delegation = deps.agentDelegation && interactionMode === "work" && !ctx.strict_grounding &&
     ctx.viewer.role === "owner" && deps.tools?.has("agent.delegate");
-  const directText = delegation ? undefined : capability ?? arithmetic;
+  const directText = delegation || deps.requestedSkill || deps.requestedPlugin ? undefined : capability ?? arithmetic;
   const fileTask = ctx.viewer.role === "owner" ? namedFileTask(ctx.message) : undefined;
   let decision: RouteDecision;
   let dialogue: DialogueMode | undefined;
   try {
-    if (delegation) {
+    if (deps.requestedPlugin) {
+      if (interactionMode !== "work" || ctx.viewer.role !== "owner" || ctx.strict_grounding || deps.agentDelegation ||
+          deps.requestedSkill || !deps.tools?.has("plugin.run")) {
+        return { ...deniedAnswer("ACTION_FORBIDDEN", "DIRECT_QUERY", meter, start, deps),
+          warnings: ["PLUGIN_UNAVAILABLE"], interaction_mode: interactionMode };
+      }
+      decision = { route: "DIRECT_QUERY", planner: "rule", reason: "仅执行用户指定的本地插件工具",
+        needs_web: false, budget: budgetForRoute("DIRECT_QUERY") };
+    } else if (delegation) {
       decision = { route: "AGENT_LOOP", planner: "rule", reason: "本轮可提议向外部 Agent 发送纯文本",
+        needs_web: false, budget: budgetForRoute("AGENT_LOOP") };
+    } else if (deps.requestedSkill) {
+      if (interactionMode !== "work" || ctx.viewer.role !== "owner" || ctx.strict_grounding ||
+          !deps.tools?.has("skill.read") || declinesLocalLookup(ctx.message) || webOnlyClause(ctx)) {
+        return { ...deniedAnswer("ACTION_FORBIDDEN", "AGENT_LOOP", meter, start, deps),
+          text: "当前权限或检索范围不允许读取指定资源。请检查 Work 模式、插件授权和本轮要求。",
+          warnings: ["SKILL_UNAVAILABLE"], interaction_mode: interactionMode };
+      }
+      decision = { route: "AGENT_LOOP", planner: "rule", reason: "按用户指定先读取已授权的技能或提示词",
         needs_web: false, budget: budgetForRoute("AGENT_LOOP") };
     } else if (directText !== undefined) {
       decision = { route: "DIRECT_QUERY", planner: "rule", reason: arithmetic !== undefined ? "直接计算整数结果" : "查询当前会话联网权限",
@@ -302,7 +341,7 @@ export async function handleRequest(
   });
 
   const isUserProfileQuery =
-    decision.route === "DIRECT_QUERY" && detectUserProfileIntent(ctx.message);
+    !deps.requestedPlugin && decision.route === "DIRECT_QUERY" && detectUserProfileIntent(ctx.message);
   const entryAction = isUserProfileQuery ? "profile.user.read" : ENTRY_ACTIONS[decision.route];
   const entryDecision = evaluatePolicy(ctx, entryAction, {});
   deps.audit?.record(ctx, entryAction, {}, entryDecision);
@@ -316,6 +355,7 @@ export async function handleRequest(
   try {
     const outcome: RouteOutcome = deps.signal?.aborted
       ? { text: "本次请求已取消。", evidence_ids: [], content_version: "none", warnings: ["ABORTED"] }
+      : deps.requestedPlugin ? await runPluginCommand(ctx, traceDeps)
       : directText !== undefined
         ? { text: directText, evidence_ids: [], content_version: "none", warnings: [] }
         : await dispatchRoute(ctx, traceDeps, decision, meter, start, dialogue);
@@ -325,7 +365,8 @@ export async function handleRequest(
       !deps.signal?.aborted &&
       ctx.viewer.role === "owner" &&
       ownerHarness?.auto_extract_profile_drafts !== false &&
-      decision.route !== "DIRECT_QUERY" &&
+      !deps.requestedPlugin && decision.route !== "DIRECT_QUERY" &&
+      !traceSteps.some(step => step.tool_name === "dsh.search") &&
       !declinesTaskProfile(ctx.message) &&
       !isExplicitRememberMessage(ctx.message) &&
       deps.userProfile?.extractImplicitDrafts

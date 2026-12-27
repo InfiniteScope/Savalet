@@ -10,6 +10,12 @@ const names = { ...HISTORY_SOURCES, ...PROMPT_HOOKS };
 type Source = AgentLearningStatus["clients"][number];
 type SetMode = Extract<LearningAction, { action: "set_mode" }>;
 
+function retentionNotice(en: boolean) {
+  return en
+    ? "With local embedding matching, Smart and Deep keep up to 128 behavior summaries per client on this device for up to 30 days. They contain no original messages. Turning off the source clears them. This does not extend access to chat history."
+    : "同时使用本机向量匹配和智能或深度模式时，每个客户端在本机最多保留 128 条行为摘要，最长 30 天。摘要不含对话原文，关闭该来源即清除。不会扩大历史记录的读取范围。";
+}
+
 function ModePicker({ client, item, en, status, operation, apply }: {
   client: HistorySource; item: Source; en: boolean; status: AgentLearningStatus;
   operation?: LearningAction; apply: (action: SetMode) => Promise<AgentLearningStatus | undefined>;
@@ -87,7 +93,7 @@ function ModePicker({ client, item, en, status, operation, apply }: {
       title={tr(`允许 ${name} 使用${labels[confirm]}模式？`, `Enable ${labels[confirm]} for ${name}?`)}
       explanation={tr(
         `${selection}范围包括${scope}。Savalet 会自动将脱敏后的用户发言和必要的相邻上下文发送给归纳模型 ${model.label}（${model.host}）。片段仍可能含私人信息。服务可能在远程运行并按用量计费。切回仅本机或关闭此来源可停止后续发送。`,
-        `${selection} For ${scope}, Savalet will automatically send sanitized user messages and necessary adjacent context to ${model.label} at ${model.host}. Excerpts may still contain private information. The provider may be remote and charge for usage. Choose Local or disable this source to stop sending.`)}
+        `${selection} For ${scope}, Savalet will automatically send sanitized user messages and necessary adjacent context to ${model.label} at ${model.host}. Excerpts may still contain private information. The provider may be remote and charge for usage. Choose Local or disable this source to stop sending.`) + " " + retentionNotice(en)}
       cancel={tr("取消", "Cancel")} confirm={tr("允许并开启", "Allow and enable")}
       onCancel={() => setGrant(undefined)} onConfirm={() => void save(grant)} />}
   </div>;
@@ -233,7 +239,7 @@ export function AgentLearning({ en, launch, onReviewSuggestions }: {
         ? (en ? "Turn off learning here and remove the hook in your client to stop the program from launching."
           : "在这里关闭开关可停止学习。移除客户端的 Hook 可避免继续启动程序。")
         : (en ? "Only approved logs are watched. Replies help confirm your choices. Long or unsupported logs may be skipped. Smart filters on device. Deep sends more excerpts."
-          : "只跟踪已授权的记录，用上一条回复核对你的选择。过长或不支持的记录可能跳过。智能模式先在本机筛选，深度模式发送更多片段。")}</SettingHelp>
+          : "只跟踪已授权的记录，用上一条回复核对你的选择。过长或不支持的记录可能跳过。智能模式先在本机筛选，深度模式发送更多片段。") + " " + retentionNotice(en)}</SettingHelp>
     </p>
     {status && !status.available && <p className="agent-learning-alert">{en ? "Enable automatic profile suggestions under Security first." : "请先在「安全与权限」中开启「自动归纳用户画像建议」。"}</p>}
     {!hooks && status?.available && <div className="agent-learning-history">

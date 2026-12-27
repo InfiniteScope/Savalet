@@ -11,6 +11,8 @@ import { createChatFeedbackStore, type ChatFeedbackItem } from "./feedback-store
 import { createHarnessSettingsStore } from "./harness-settings.ts";
 import { createSessionStore } from "./sessions.ts";
 import { createWorkJournal } from "./work-journal.ts";
+import { ExtensionStore } from "./extensions/store.ts";
+import { Discovery } from "./discovery.ts";
 
 const windows = process.platform === "win32";
 function fixture(t: TestContext) {
@@ -35,6 +37,53 @@ function fixture(t: TestContext) {
   });
   return { root, fault };
 }
+
+test("a locked discovery store does not publish an unsaved change", t => {
+  const { root, fault } = fixture(t);
+  const file = join(root, "discovery.json");
+  const open = () => new Discovery({
+    enabled: false, timeout_ms: 4000, max_response_bytes: 524288, block_private_networks: true,
+  }, file);
+  const discovery = open();
+  discovery.update({ action: "translation_mode", mode: "llm" });
+  fault.target = basename(file);
+  const change = () => discovery.update({ action: "translation_mode", mode: "local" });
+  assert.throws(change, { code: "EPERM" });
+  assert.equal(discovery.translationMode, "llm");
+  assert.equal(open().translationMode, "llm");
+  fault.attempts = 0;
+  fault.once = true;
+  if (!windows) fault.target = "";
+  assert.ok(change());
+  assert.equal(open().translationMode, "local");
+});
+
+test("plugin grants are revoked only once the new state survives a file lock", async t => {
+  const { root, fault } = fixture(t);
+  const store = new ExtensionStore(root);
+  const { preview } = await store.manage({
+    action: "preview_vendor", folder: "quick", files: { "prompts/notes.md": "Write a note." },
+  });
+  const id = preview!.id;
+  await store.manage({ action: "grant", id, confirm: true });
+  const item = store.current()[0]!;
+  const signal = store.signalFor(item);
+  const disable = () => store.manage({ action: "toggle", id, enabled: false });
+  fault.target = "extensions.json";
+  await assert.rejects(disable(), { code: "EPERM" });
+  assert.equal(fault.attempts, windows ? 3 : 1);
+  assert.equal(signal.aborted, false);
+  assert.equal(store.active(item), true);
+  assert.deepEqual(new ExtensionStore(root).current(), [item]);
+  assert.deepEqual(readdirSync(root), [fault.target]);
+  fault.target = windows ? fault.target : "";
+  fault.attempts = 0;
+  fault.once = true;
+  await disable();
+  if (windows) assert.equal(fault.attempts, 2);
+  assert.equal(signal.aborted, true);
+  assert.deepEqual(new ExtensionStore(root).current(), []);
+});
 
 test("model settings retry a brief Windows lock and keep the previous selection if replacement fails", async t => {
   const { root, fault } = fixture(t);

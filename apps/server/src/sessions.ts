@@ -54,6 +54,8 @@ const BASE_PROMPT_OVERHEAD_TOKENS = 2_400;
 export interface PersistedMessage {
   file_receipt?: FileReceipt;
   exclude_from_profile?: boolean;
+  /** Shown in local history only. Exclude from both projection and compaction. */
+  exclude_from_context?: boolean;
   id: string;
   role: "user" | "assistant";
   text: string;
@@ -207,6 +209,7 @@ export interface SessionStore {
       partition_id?: string | null;
       route_reason?: string;
       exclude_from_profile?: boolean;
+      exclude_from_context?: boolean;
     },
   ): { session: PersistedSession; stats: SessionContextStats; assistant_message_id: string };
   settleApproval(
@@ -579,10 +582,10 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
         ? session.checkpoints[session.checkpoints.length - 1]
         : undefined;
     const startIdx = latestCheckpoint ? latestCheckpoint.covered_until_index + 1 : 0;
-    const tailPersisted = session.messages.slice(Math.max(0, startIdx));
+    const tailPersisted = session.messages.slice(Math.max(0, startIdx)).filter(m => !m.exclude_from_context);
     const recentMessages = tailPersisted.map(messageToHistoryTurn);
 
-    let activeTokens = session.messages.length > 0 || latestCheckpoint ? BASE_PROMPT_OVERHEAD_TOKENS : 0;
+    let activeTokens = tailPersisted.length > 0 || latestCheckpoint ? BASE_PROMPT_OVERHEAD_TOKENS : 0;
     if (latestCheckpoint?.summary) {
       activeTokens += estimateTokens(latestCheckpoint.summary) + 40;
     }
@@ -831,7 +834,8 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
       const assistantAt = clock().toISOString();
       const isFirstUserMessage = !session.messages.some((m) => m.role === "user");
       if (isFirstUserMessage && (session.title === "新对话" || session.title.trim().length === 0)) {
-        session.title = deriveTitleFromMessage(exchange.user_message);
+        session.title = deriveTitleFromMessage(exchange.exclude_from_context
+          ? exchange.user_message.split(/\s+/u, 2).join(" ") : exchange.user_message);
       }
       if (exchange.partition_id !== undefined) {
         session.partition_id =
@@ -840,11 +844,14 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
             : null;
       }
 
+      const visibility = exchange.exclude_from_context
+        ? { exclude_from_context: true, exclude_from_profile: true }
+        : exchange.exclude_from_profile ? { exclude_from_profile: true } : {};
       const userMsg: PersistedMessage = {
         id: generateId("msg_u"),
         role: "user",
         text: exchange.user_message,
-        ...(exchange.exclude_from_profile ? { exclude_from_profile: true } : {}),
+        ...visibility,
         created_at: exchange.user_created_at,
       };
       const evidenceRefs = buildCompactEvidenceRefs(exchange.answer.evidences);
@@ -852,7 +859,7 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
         id: generateId("msg_a"),
         role: "assistant",
         text: exchange.answer.text,
-        ...(exchange.exclude_from_profile ? { exclude_from_profile: true } : {}),
+        ...visibility,
         created_at: assistantAt,
         route: exchange.answer.route,
         ...(exchange.route_reason ? { route_reason: exchange.route_reason } : {}),
@@ -928,7 +935,7 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
       const latestCheckpoint = beforeProjection.stats.latest_checkpoint;
       const prevCovered = latestCheckpoint ? latestCheckpoint.covered_until_index : -1;
       const tailStart = prevCovered + 1;
-      const activeMessages = session.messages.slice(tailStart);
+      const activeMessages = session.messages.slice(tailStart).filter(m => !m.exclude_from_context);
 
       if (compactOptions.mode === "auto" && !compactOptions.force && !beforeProjection.stats.needs_compaction) {
         return {
@@ -996,7 +1003,9 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
       }
 
       const toArchive = activeMessages.slice(0, keepFromRelative);
-      const newCoveredUntilIndex = tailStart + toArchive.length - 1;
+      // Checkpoint offsets refer to the persisted list, including local-only
+      // pairs interleaved with the turns visible to the summarizer.
+      const newCoveredUntilIndex = session.messages.indexOf(toArchive.at(-1)!, tailStart);
       const previousSummary = latestCheckpoint?.summary ?? "";
 
       let summaryText = "";

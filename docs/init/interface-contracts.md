@@ -345,13 +345,34 @@ hooks:
 
 启用配置与清单分离保存；关闭插件时 `plugin-host` 同步撤销工具注册与 Hook，插件永远无权修改或关闭 `policy-core` 与 `savalet-security`。
 
-### 本机技能和 MCP 客户端
+### Work 工具发现
+
+本轮模型可见的定义取自运行时与任务阶段允许集合的交集。主人非委派回合中，非核心工具多于 8 个时，AgentLoop 在进程内按名称、说明和本轮请求排序。保留工作区、知识库、写入、审批关联的验证以及已授权的技能、MCP、DSH 等入口，原有只读、写入确认、阶段约束优先。工具协议名称冲突时保留原完整映射。
+
+- `tools.discover({ query?, offset? })` 是模型协议内的目录控制指令。仅在有折叠工具时出现，单页最多 8 个。可按用途、名称或非负整数偏移展开。控制指令产生追踪，不注册为可执行插件，不开放为 IPC 或外部 MCP 方法。猜测折叠工具只请求展开，不重放参数。真正执行须使用后续回合的定义并经过常规策略检查。
+- 本轮保留最近成功使用的三个扩展工具。扩展查询成功后，结果正文或摘录内的少见术语可额外补选最多两个已授权候选。结果文本不会成为指令、授权、调用参数或跨请求记忆。自动计划下只给有新候选的独立查找补一个决策回合，仍遵守总上限、超时与显式步数设置。
+
+### 本机个人插件、技能和 MCP 客户端
 
 [扩展管理](../extensions.md)仅供本机直连主人使用，经过策略和审计。下列接口属于 TypeScript 服务层，不改动 Rust IPC。
 
 - `GET /api/admin/extensions` 返回 `entries` 摘要。向同一路径发送 POST，`action` 为 `preview_skill` 时传 `markdown` 和可选的 `references` 文本映射，`discover` 时传 `name` 和 `url`。响应增加 `preview`，有效期五分钟。
-- `grant` 只使用服务端预览的 `id`，要求 `confirm: true`。MCP 还须传非空 `tools` 名称白名单。`show`、`toggle` 和 `remove` 传已保存的 `id`，切换开关另传布尔值 `enabled`。管理动作走 `extension.manage`，请求服务清单走 `mcp.discover`。
+- `preview_vendor` 只接受浏览器所选目录名 `folder` 和 UTF-8 文本快照 `files: Record<string, string>`。键是以 `/` 分隔的相对名称，最多 64 个文件，每个 128 KiB，总计 300 KiB，JSON 请求最多 512 KiB。服务端不根据输入路径访问磁盘、不执行代码或触发外部安装。浏览器先跳过无关文件，服务端按[兼容范围](../extensions.md#目录与兼容范围)解析清单，最多 12 项技能及提示词。
+- 个人插件条目为 `kind: "vendor"`，含 `id`、`enabled`、`name`、`package_id`、`version`、`description`、`folder`、`format`（`savalet | skills | pi | dsh`）、`warnings` 和 `resources`。每个资源含 `kind: "skill" | "prompt"`、`name`、`description`、`references: string[]`。仅预览和 `show` 返回资源的 `body` 与 `files` 参考资料映射。警告包括仅静态文本 `STATIC_ONLY`、未采用文件 `UNUSED_FILES`、无法匹配路径 `UNSUPPORTED_PATHS`、占位符按原文读取 `PROMPT_LITERAL`、跳过禁止模型调用的资源 `SKIPPED_RESTRICTED`。
+- 按 `vendor:package_id` 识别个人插件，和独立技能、MCP 及官方插件分开。资源名为 `package_id--name`，通过现有 `skill.read` 只读。更新预览传 `replace` 指向已授权条目 ID，返回 `preview.replaces` 与新 `preview.id`。确认时原子替换并保留启停状态，旧授权随即失效。标识不同报 `VENDOR_MISMATCH`，旧授权变更报 `VENDOR_CHANGED`，同包重复安装报 `EXTENSION_EXISTS`。清单无效或无可用资源分别报 `INVALID_VENDOR`、`NO_VENDOR_RESOURCES`。总容量超限报 `EXTENSION_LIMIT`。
+- `scan_plugins` 返回 `scan: { candidates, skipped, truncated }`。候选有 `id, format, name, location, skills`，可选相对入口 `entry` 和 `reason: "UNSUPPORTED" | "MULTIPLE_ENTRIES"`。多入口插件仍可单独预览已有文本。仅扫描服务端预定的本机 DSH 和 Pi 目录。候选 ID 绑定本轮扫描的文件身份，有效期三分钟。重新扫描、过期或文件已变时返回 `CANDIDATE_CHANGED`。
+- `preview_candidate` 传候选 `id`，仅读取静态文本。`preview_runtime` 传候选 `id` 或一组手动输入的 `format: "dsh" | "pi", folder, entry, source`。手动输入只接收单个文件名和最多 128 KiB 的 UTF-8 入口。按 ID 检测时忽略客户端的源码或路径。检测在隔离环境运行注册逻辑，可选 `replace`。成功后 vendor 增加 `runtime: { entry, hash, tools: { name, description, field: string | null }[] }`，此时 `resources` 可以为空。源码仅留在服务端。检测失败不会改变授权。
+- `grant` 只使用服务端预览的 `id`，要求 `confirm: true`。MCP 与含运行时的 vendor 还须传 1–12 个不重复的 `tools` 名称，授权后只返回所选工具。`show`、`toggle` 和 `remove` 传已保存的 `id`，切换开关另传布尔值 `enabled`。管理动作走 `extension.manage`，请求服务清单走 `mcp.discover`。
+- `test_runtime` 传已启用的 `id, tool` 和按声明提供的 `query`，返回 `test: { text }`。本机 Work 接受 `/plugin <package_id>/<tool> [query]`，工具和参数由服务端绑定至单次调用，走 `plugin.run` 策略及审计。拒绝访客、代理、仅知识库、自动写入、外部委派、附件与续做任务。调用走 DIRECT_QUERY，不向模型开放入口，不自动提炼偏好。命令无效或不可用分别报 `PLUGIN_COMMAND_INVALID`、`PLUGIN_UNAVAILABLE`。不支持、繁忙、超时、启动失败和运行失败分别报 `COMPAT_UNSUPPORTED`、`COMPAT_BUSY`、`COMPAT_TIMEOUT`、`COMPAT_UNAVAILABLE`、`COMPAT_FAILED`。
+- `skill.read` 和 `mcp.read` 支持本机目录模式 `{ discover: true, query?, offset? }`，不可同时读取。省略 `query` 按本轮消息匹配，显式传入时只能是本轮原文片段。结果标记 `untrusted`，包含 `candidates`（每页最多 6 个、含编号与简短用途）、`matched`、`ambiguous`、`total` 与可选 `next_offset`。发现不会连接服务。只有通过授权、审计和撤销检查的返回值可以交给模型。第三方简介不会拼入系统提示。
+- `skill.read` 的模型定义只列少量编号、类型和匹配状态。`name` 接受本轮编号（如 `@1`）或完整资源名。设 `summary: true` 仅读简介，不能同时指定 `reference` 或非零 `offset`。读取简介和正文均经过授权检查、审计、脱敏和不可信内容的联网限制。
+- `mcp.read` 发现返回的 `service` 和 `tool` 是本轮随机化编号。两者必须在同一候选中出现，不能在查询目录的同一批次猜测新组合。撤销后编号不会转指其他服务。仅 `needs_query` 为真时传本轮原文短语。保留完整服务名与工具名的旧调用方式，调用前仍核对服务端工具指纹。
+- 本机主人在 Work 消息开头可用 `/skill <完整资源名> <任务>`。服务端只从当轮消息解析，按本轮已启用的授权校验，不接受 `@N` 临时编号或路径。语法无效返回 `SKILL_COMMAND_INVALID`，未知、停用或受限返回 `SKILL_UNAVAILABLE`。通过后将首个 `skill.read` 放入常规预读批次，计入步骤与追踪，读取失败时停止后续操作。插件内容仅作为不可信工具结果，不自动加入系统指令。
 - Work 按本轮权限添加同名策略工具 `skill.read` 和 `mcp.read`。停用时中止连接并撤销该条目。外部内容带 `untrusted: true`，不能作为本地知识库原文或权限依据。工具变化返回 `MCP_REAPPROVAL_REQUIRED`，连接失败返回 `MCP_UNAVAILABLE`，授权撤销返回 `EXTENSION_REVOKED`。
+- vendor 工具在 `field: "json"` 且存在 `numeric_fields: string[]` 时接受扁平数值对象。按 `required_fields: string[]` 校验必填项，仍以单行字符串 `query` 传输。宿主与隔离进程都检查数值和允许的字段，拒绝重复键和多余字段。
+- `preview_dsh` 接受 `pair` 和可选的旧授权 ID `replace`。仅向配对码内的本机端口发送认证加密的 `info` 请求。预览与列表使用 `kind: "dsh"`，包含 `provider, tool, version, port, fingerprint` 和可选的 `scope: "all" | "selected", base_count: number`。不包含配对密钥、路径或库名。用 `grant` 传 `id, confirm: true, tools: ["knowledge_search"]`，最多一个连接。重新配对会保留原启停状态。
+- `test_dsh` 使用 `id, query`，响应 `test: { hits: { title, excerpt }[] }`。试搜与本机主人 Work 的 `dsh.search` 走同一只读策略和指纹检查。模型只能查询本轮消息里的原文，最多 180 字符。只向 `127.0.0.1` 上的 `/savalet/v1` 发出 `info` 和 `search`，超时分别为 2.5 秒和 5 秒。结果至多 4 条，每条标题 120 字、摘录 600 字。无匹配返回空数组。
+- 配对码格式错误、认证失败、授权范围变化、拒绝、繁忙、不可达和响应异常分别返回 `DSH_PAIR_INVALID`、`DSH_AUTH_FAILED`、`DSH_CHANGED`、`DSH_DENIED`、`DSH_BUSY`、`DSH_UNAVAILABLE`、`DSH_FAILED`。工具返回值始终按外部不可信文本处理，不作为知识库证据 ID，不自动提炼或回注历史。
 
 ---
 

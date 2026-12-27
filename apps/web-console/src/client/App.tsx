@@ -67,6 +67,8 @@ import {
   uploadAttachment,
 } from "./lib/api.ts";
 import type { ChatRequestBody } from "./lib/api.ts";
+import { vendorMessage } from "./lib/vendor-plugin.ts";
+import { dshMessage } from "./lib/dsh-bridge.ts";
 import {
   applyFontScale,
   FONT_KEY,
@@ -319,6 +321,10 @@ function describeError(error: unknown, fallback: string, en = false): string {
   if (error instanceof ApiError) {
     if (error.code === "WORK_TASK_CONFLICT") return en ? "Progress or workspace changed. Check the task and files." : "进度或工作区已变更，请重新核对任务和文件。";
     if (error.code === "WORK_TASK_FORBIDDEN") return en ? "Current permissions prevent resuming this task." : "当前权限无法继续此任务。";
+    if (error.code === "SKILL_COMMAND_INVALID") return en ? "Use /skill followed by the resource ID and your task." : "请在 /skill 后填写资源标识和任务，两者用空格分隔。";
+    if (error.code === "PLUGIN_COMMAND_INVALID" || error.code === "PLUGIN_UNAVAILABLE" || error.code.startsWith("COMPAT_")) return vendorMessage(error.code, en);
+    if (error.code.startsWith("DSH_")) return dshMessage(error.code, en);
+    if (error.code === "SKILL_UNAVAILABLE") return en ? "Resource unavailable. Check that it’s enabled and use local Work with knowledge-only and auto-write off." : "资源不可用。请检查标识和插件开关，在本机 Work 关闭「仅知识库」和「自动写入」后重试。";
     if (error.code === "ATTACHMENT_UNAVAILABLE") return en ? "Attachment unavailable. Upload it again in a new task." : "附件不可用，请重新上传并发起新任务。";
     if (error.detail) return error.detail;
     if (error.code === "AUTH_REQUIRED") return "需要主人权限才能执行此操作，请先完成鉴权。";
@@ -3959,6 +3965,7 @@ export function App() {
                                     <div className="v2-prose">
                                       <Markdown
                                         source={message.text}
+                                        en={language === "en"}
                                         onCitation={handleCitationClick}
                                         selectedEvidenceId={selectedEvidenceId}
                                       />

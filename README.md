@@ -39,6 +39,8 @@ Savalet 取自法语 <em>savoir</em>（知识）和 <em>valet</em>（贴身管�
 - **[跨端接入](docs/agent-connections.md)**　通过 MCP 或 CLI 让 Codex、OpenCode 等客户端查询偏好或检索资料，也可导出 Markdown 简报。
 - **[发现与翻译](docs/discovery.md)**　浏览 arXiv、Hacker News 和技术博客，用本机语言包或大模型翻译标题和摘要，保存带出处的笔记。
 - **桌面工作台**　在 Chat 中查询资料，在 Work 中预览文件变更。悬浮窗和终端等官方插件可单独安装、停用或卸载。
+- **个人插件**　在「设置 → 插件 → 我的插件」导入技能与提示模板，或扫描本机 DSH 和 Pi 扩展，逐个授权[受支持的单文件工具](docs/extensions.md#复用-dsh-和-pi-工具)。可以从[会议纪要示例](examples/vendor/meeting-notes)开始，按[开发指南](docs/plugin-development.md)在独立目录中制作和分享插件。
+- **DSH 知识库**　安装[只读桥接插件](examples/dsh-bridge/README.md)并授权后，Work 可以按问题检索 DSH 的资料。无需再导入文档或重建索引。可查阅[社区插件兼容实测](docs/plugin-compatibility.md)。
 - **[独立运行](docs/core.md)**　只需检索、偏好查询和简报时，可单独运行 Rust 核心服务 `savaletd`。工作台支持按需启动，空闲时自动退出。
 
 **数据与权限**　索引、画像和对话历史保存在本机。偏好建议经确认后生效。云端模型和远程解析服务会收到处理所需的内容，外部 Agent 按自身配置处理查询结果。写入文件需要目录授权，默认逐次确认。

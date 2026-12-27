@@ -1,5 +1,6 @@
-import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync, renameSync, writeFileSync, mkdirSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, mkdirSync } from "node:fs";
+import { writeLocalState } from "./local-state.ts";
 import { dirname } from "node:path";
 import { DOMParser } from "@xmldom/xmldom";
 import type { DiscoveryMark, DiscoveryPaper, DiscoverySource, DiscoveryState, UserProfileEntry } from "@savalet/contracts";
@@ -238,9 +239,7 @@ export class Discovery {
   private commit(next: Store) {
     if (this.file) {
       mkdirSync(dirname(this.file), { recursive: true });
-      const tmp = this.file + "." + randomUUID() + ".tmp";
-      writeFileSync(tmp, JSON.stringify(next), { mode: 0o600, flag: "wx" });
-      renameSync(tmp, this.file);
+      writeLocalState(this.file, JSON.stringify(next));
     }
     this.state = next;
   }

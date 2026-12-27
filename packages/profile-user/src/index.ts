@@ -322,4 +322,6 @@ export {
 
 export { isLesson, matchesLesson, parseLesson, projectStatement } from "./lessons.ts";
 export { reviewHistory, type ReviewMemory, type ReviewStats } from "./history-review.ts";
+export { behaviorProof } from "./history-window.ts";
+export { decision as behaviorDecision } from "./behavior-ledger.ts";
 export { historyWindow, type HistoryMode, historyDigest } from "./history-window.ts";

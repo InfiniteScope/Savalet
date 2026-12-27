@@ -52,10 +52,23 @@ const english = {
   implicit: /\b(?:save|store|retain|remember|memorize|learn|log|record|archive|share|keep|upload|send|collect|track|remembering|storing|saving)(?: (?:it|this|that|anywhere|permanently|please|at all))*$/i,
   artifact: /\b(?:e?mails?|e-mails?|files?|documents?|reports?|drafts?|products?|projects?|code|credentials?|passwords?|spreadsheets?|attachments?|contracts?|presentations?|articles?|pictures?|photos?|invoices?|templates?|charts?|tables?|books?|forms?|designs?|captions?|headings?|titles?|example|scripts?|images?|pages?|versions?|changes?|settings?|checkpoints?|workbooks?|databases?|client['’]s|customer['’]s)\b/i,
 };
+// A task noun can describe a personal choice ("我比较商品时…的偏好"),
+// not a request to edit a product record. Require a direct instruction
+// and an owned preference or a concrete procedure, not just "忘掉 X".
+function refusesPersonalChoice(line) {
+  const request = /^(?:请你?|麻烦你?|希望你|务必)?(?:忘掉|忘记|遗忘|我?(?:不需要|不希望|不要|不用|不必|无需|别|勿)你?(?:再)?(?:记住|记下|记录))([^,;]{2,180})$/.exec(line);
+  if (!request) return false;
+  const object = request[1].replace(/(?:了|吧|啊|哦|谢谢)$/, "");
+  if (/(?:客户|他人|别人|对方|用户|朋友|同事|他|她)的(?:偏好|习惯|喜好)|密码|口令|账号/.test(object)) return false;
+  if (/^(?:我|本人).{0,150}的(?:偏好|习惯|喜好)$/.test(object)) return true;
+  return /^(?:我|本人)?[^,;]{1,64}(?:的时候|时)(?:要|会|通常)?先.{1,36}(?:再|然后).{1,36}$/.test(object);
+}
+
 function refuses(line, rule) {
   if (/^[>“「"']/.test(line)) return false;
   const speaker = rule.speaker.exec(line);
   if (speaker && !rule.deny.test(line.slice(0, speaker.index))) return false;
+  if (rule === chinese && refusesPersonalChoice(line)) return true;
   const userSource = rule.source.test(line);
   const task = rule.artifact.test(line) || rule.business.test(line) || rule.work.test(line);
   const withheld = rule.deny.test(line) || rule.withdraw.test(line);

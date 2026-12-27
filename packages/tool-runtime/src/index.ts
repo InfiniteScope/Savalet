@@ -1,5 +1,6 @@
 import { documentFailure, hasDocumentText, readDocumentPage } from "./document-read.ts";
 export { documentFailure, hasDocumentText, readDocumentPage } from "./document-read.ts";
+export { ToolIndex, rankTools, type ToolLabel, type ToolMatch } from "./tool-ranking.ts";
 export { textPage, tailPage } from "@savalet/contracts";
 import {
   formatOutlineMarkdown,

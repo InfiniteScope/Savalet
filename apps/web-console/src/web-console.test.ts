@@ -315,6 +315,14 @@ test("CLI starter preview narrows brief by partition and carries the selected Ag
   }
 });
 
+test("the local history help and model consent explain the on-device evidence limit", () => {
+  const source = clientSource("components/AgentLearning.tsx");
+  assert.match(source, /128 条行为摘要，最长 30 天。摘要不含对话原文，关闭该来源即清除/);
+  assert.match(source, /128 behavior summaries per client[^.]*30 days/);
+  assert.match(source, /explanation=.*?[\s\S]*?retentionNotice\(en\)/);
+  assert.match(source, /retentionNotice\(en\)\}<\/SettingHelp>/);
+});
+
 test("official plugin settings and mission control are wired into the existing owner console", () => {
   const settings = clientSource("components/SettingsModal.tsx");
   const plugins = clientSource("components/PluginsSettingsPanel.tsx");

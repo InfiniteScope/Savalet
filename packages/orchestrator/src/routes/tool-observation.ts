@@ -88,6 +88,15 @@ export function formatToolObservation(call: ToolCall, rawResult: ToolResult, com
     next_cursor: result.next_cursor,
   };
   const content = compactObservationContent(call.tool_name, result.content);
+  if ((call.tool_name === "skill.read" || call.tool_name === "mcp.read") &&
+      result.status === "success" && Array.isArray(content.candidates)) {
+    // Fixed advice only. Labels and snippets stay inside the untrusted result.
+    content.hint = (content.matched === 0
+      ? "没有匹配依据，不要默认选首项。"
+      : content.ambiguous ? "有多个相近候选，按用户意图核对用途，无法区分时请先询问。" : "") +
+      (call.tool_name === "skill.read" ? "选定后传 name 阅读。" : "选定后传 service 和 tool，仅 needs_query 时附用户原词 query。") +
+      (content.next_offset === undefined ? "" : "翻页保留 discover 和原 query，offset 取 next_offset。");
+  }
   const limit = MAX_AGENT_OBSERVATION_CHARS;
   const label = `工具 ${meta.tool_name} 返回：`;
   const full = JSON.stringify({ ...meta, content });
@@ -147,6 +156,14 @@ export function confirmedWrite(name: string, result: ToolResult): string | undef
 
 export function describeToolResult(name: string, result?: ToolResult): string {
   if (!result) return "调用已停止";
+  if (name === "dsh.search") {
+    if (result.status === "success" && Array.isArray(result.content.hits)) return "DSH · " + result.content.hits.length + " 条片段";
+    const reason = result.content.reason_code;
+    if (reason === "DSH_CHANGED" || reason === "DSH_AUTH_FAILED") return "DSH 连接已变化，请重新配对";
+    if (reason === "DSH_DENIED" || reason === "EXTENSION_REVOKED") return "DSH 检索未获授权";
+    if (reason === "INVALID_ARGUMENTS") return "请从本轮消息摘取检索词";
+    return "DSH 暂时无法检索";
+  }
   if (name === "skill.read" || name === "mcp.read") {
     const reason = result.content.reason_code;
     if (reason === "EXTENSION_REVOKED") return "扩展已停用或授权已撤销";
@@ -154,6 +171,13 @@ export function describeToolResult(name: string, result?: ToolResult): string {
     if (reason === "MCP_UNAVAILABLE") return "本机 MCP 服务不可用或未返回文本";
     if (reason === "INVALID_ARGUMENTS") return name === "skill.read"
       ? "请核对技能名称、参考资料和阅读位置" : "请核对已授权的工具和本轮查询词";
+    if (result.status === "success" && Array.isArray(result.content.candidates)) {
+      const label = name === "skill.read" ? "技能" : "MCP 工具";
+      if (!result.content.candidates.length) return "本页没有候选";
+      if (result.content.matched === 0) return label + "暂无明确匹配";
+      return "已查看 " + result.content.candidates.length + " 个" + label + "候选" +
+        (result.content.ambiguous ? "，有多个相近选项" : "");
+    }
     if (result.status === "success") return name === "skill.read"
       ? "已读取技能资料" : Array.isArray(result.content.tools) ? "已查看授权工具" : "已查询本机服务";
   }

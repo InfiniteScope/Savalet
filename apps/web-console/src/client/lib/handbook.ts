@@ -142,7 +142,7 @@ export function guideTopics({ language, local, desktop }: GuideEnvironment): Gui
     ], tags: "arXiv hacker news HN RSS 博客 订阅 论文 收藏 离线翻译 语言包 摘要 入库 feed papers translation",
   });
   chapters.push({
-    id: "plugins", label: t("官方插件", "Plugins"),
+    id: "plugins", label: t("插件", "Plugins"),
     title: t("用到什么，再打开什么", "Choose the tools you need"),
     summary: desktop
       ? t("想让知侍写笔记、打开终端或留在桌面上？在官方插件里查看权限，按需开启或卸载。",
@@ -157,7 +157,13 @@ export function guideTopics({ language, local, desktop }: GuideEnvironment): Gui
         "Insert an example into Work and review the task and workspace before sending. Save any active work before disabling a plugin."),
       t("不常用的插件可以停用或卸载。需要时在同一页面装回，再选择是否启用。",
         "Disable or uninstall unused plugins. Reinstall them on the same page, then choose whether to enable them."),
-    ], tags: "工具 卸载 装回 恢复 插件 Pi work tool plugin reinstall",
+      ...(local ? [t("在「我的插件」导入目录或扫描本机的 DSH、Pi 插件。核对技能与提示词后再授权。更新时重新选择来源。",
+        "In My plugins, import a folder or scan local DSH and Pi plugins. Review skills and prompts before granting access. Choose the source again to update."),
+        t("只想查询 DSH 的知识库？在 DSH 安装 examples/dsh-bridge，再从「我的插件 → 连接 DSH」配对。授权后，Work 可按需检索并将匹配片段交给当前模型。",
+          "For DSH knowledge search, install examples/dsh-bridge in DSH and pair it in My plugins → Connect DSH. Once authorized, Work may send matching excerpts to the current model."),
+        t("单文件工具需先隔离检测，逐项勾选后授权。打开已启用的插件可试运行，或复制 /plugin 指令到 Work。",
+          "Check single-file tools in isolation and approve the tools you select. Open an enabled plugin to test it or copy its /plugin command into Work.")] : []),
+    ], tags: "工具 卸载 装回 恢复 插件 work tool plugin reinstall" + (local ? " Pi DSH vendor" : ""),
   });
   if (desktop) chapters.push({
     id: "desktop", label: t("桌面与后台", "Desktop"),

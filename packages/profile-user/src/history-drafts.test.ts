@@ -6,6 +6,8 @@ import { test, type TestContext } from "node:test";
 import type { RequestContext, UserProfileEntry } from "@savalet/contracts";
 import { createUserProfileService, externalHistorySuggestions, prepareHistoryDrafts,
   type ConversationProfileSource, type UpsertProfileInput } from "./index.ts";
+import { accumulate, type Accumulation } from "./behavior-ledger.ts";
+import { historyDigest, historyWindow } from "./history-window.ts";
 
 const owner: RequestContext = {
   request_id: "r", session_id: "mcp:local-history", message: "", received_at: "2026-01-01T01:00:00Z",
@@ -116,6 +118,60 @@ test("a pending withdrawal cannot undo a concurrent edit, approval or permanent 
     assert.deepEqual(await profile.listEntries(owner), [expected]);
     assert.equal(batch.withdrawn.size, 0);
     assert.equal(refusal.withdrawn.size, 0);
+  }
+});
+
+test("a verified refusal by any original witness retires only the unchanged cross-chat draft", async t => {
+  const start = Date.UTC(2026, 1, 1);
+  for (const [kind, messages] of [
+    ["behavior", ["整理茶叶订单，按交付日期分组。","整理木材订单，按交付日期分组。","整理文具订单，按交付日期分组。"]],
+    ["variant", ["请设计秋季活动单，单独列出交通费用。","帮我编制冬季活动单，附上单独的交通费用。","制作春季活动单，分别列明交通费用。"]],
+  ] as const) {
+    const state: Accumulation = { memory: { behavior: [], observations: [], seen: [] }, now: start, drafts: [] };
+    const proofs = messages.map((text, i) => {
+      const session_id = "test-" + i;
+      const generation = historyDigest("generation-" + i);
+      state.now = start + i * 9 * 86400000;
+      const { rows } = historyWindow([{ session_id, title: "", history_identity: generation,
+        turns: [{ role: "user", created_at: new Date(state.now).toISOString(), text }] }], "deep");
+      const vector = new Float32Array([1,0]);
+      accumulate(state, { model: "demo", url: "http://localhost:11434/v1/embeddings", dimensions: 2 },
+        rows, [vector, vector], new Set(rows));
+      state.memory = JSON.parse(JSON.stringify(state.memory));
+      return historyDigest(JSON.stringify([historyDigest(session_id), generation, state.now, text]));
+    });
+    const [item] = state.drafts;
+    assert.ok(item?.key.startsWith("routine_" + kind + "_"));
+    assert.ok(item);
+    for (const action of [0, 1, 2, "edit", "active", "pin", "rejected"] as const) {
+      const { profile, draft: other, submit } = await fixture(t);
+      const input: UpsertProfileInput = { ...item, user_id: "u", origin: "inferred", source_session_id: "agent:codex" };
+      const first = prepareHistoryDrafts("codex", [], [], () => true);
+      first.track(input, item, "a".repeat(64));
+      const [draft] = await submit(owner, [input], () => true, first);
+      assert.ok(draft);
+      const receipts = first.receipts([]);
+      assert.deepEqual(new Set(receipts.map(r => r.turn)), new Set(proofs));
+      assert.ok(receipts.every(r => r.routine && r.at === Date.parse(draft.created_at)));
+      const proof = new Set([proofs[typeof action === "number" ? action : 0]!]);
+      const batch = prepareHistoryDrafts("codex", [], receipts, () => true, proof);
+      if (typeof action !== "number") {
+        if (action === "pin") await profile.updateEntry!(owner, draft.entry_id, { pinned: true });
+        else if (action === "edit") await profile.updateEntry!(owner, draft.entry_id, { label: "已编辑" });
+        else await profile.reviewDraft(owner, draft.entry_id, action);
+      }
+      const before = await profile.listEntries(owner);
+      for (const invalid of [
+        prepareHistoryDrafts("codex", [], receipts, () => false, proof),
+        prepareHistoryDrafts("opencode", [], receipts, () => true, proof),
+        prepareHistoryDrafts("codex", [], receipts.map(({ generation, ...r }) => r), () => true, proof),
+        prepareHistoryDrafts("codex", [], receipts, () => true, new Set(["other"])),
+      ]) await submit(owner, [], () => true, invalid);
+      assert.deepEqual(await profile.listEntries(owner), before);
+      await submit(owner, [], () => true, batch);
+      assert.deepEqual(await profile.listEntries(owner), typeof action === "number" ? [other] : before);
+      assert.equal(batch.receipts(receipts).length, typeof action === "number" ? 0 : 3);
+    }
   }
 });
 

@@ -1341,19 +1341,79 @@ export async function updateSessionSettings(
 }
 
 interface ExtensionBase { id: string; enabled: boolean; name: string }
-export type LocalExtension = ExtensionBase & (
+export type StandaloneExtension = ExtensionBase & (
   | { kind: "skill"; description: string; references: string[]; body?: string; files?: Record<string, string> }
   | { kind: "mcp"; url: string; readers: Array<{ name: string; description: string; field: string | null }> }
 );
+export interface VendorTool {
+  name: string;
+  description: string;
+  field: string | null;
+  numeric_fields?: string[];
+  required_fields?: string[];
+}
+export interface VendorPlugin extends ExtensionBase {
+  kind: "vendor";
+  package_id: string;
+  folder: string;
+  version: string;
+  format: "savalet" | "pi" | "dsh" | "skills";
+  description: string;
+  resources: Array<{
+    kind: "skill" | "prompt"; name: string; description: string; references: string[];
+    body?: string; files?: Record<string, string>;
+  }>;
+  warnings: string[];
+  replaces?: string;
+  runtime?: {
+    entry: string;
+    hash: string;
+    tools: VendorTool[];
+  };
+}
+export interface VendorScan {
+  candidates: Array<{
+    id: string;
+    format: "dsh" | "pi";
+    name: string;
+    location: string;
+    skills: boolean;
+    entry?: string;
+    reason?: string;
+  }>;
+  skipped: number;
+  truncated: boolean;
+}
+export interface DshConnection extends ExtensionBase {
+  kind: "dsh";
+  name: "DSH";
+  provider: "dsh-knowledge";
+  scope?: "all" | "selected";
+  base_count?: number;
+  version: string;
+  tool: "knowledge_search";
+  port: number;
+  fingerprint: string;
+  replaces?: string;
+}
+export type DshHit = { title: string; excerpt: string };
+export type LocalExtension = StandaloneExtension | VendorPlugin | DshConnection;
 export type ExtensionAction =
+  | { action: "preview_dsh"; pair: string; replace?: string }
+  | { action: "test_dsh"; id: string; query: string }
+  | { action: "scan_plugins" }
+  | { action: "preview_candidate" | "preview_runtime"; id: string; replace?: string }
+  | { action: "preview_runtime"; format: "dsh" | "pi"; folder: string; entry: string; source: string; replace?: string }
+  | { action: "test_runtime"; id: string; tool: string; query?: string }
+  | { action: "preview_vendor"; folder: string; files: Record<string, string>; replace?: string }
   | { action: "preview_skill"; markdown: string; references: Record<string, string> }
   | { action: "discover"; name: string; url: string }
-  | { action: "grant"; id: string; confirm: true; tools: string[] }
+  | { action: "grant"; id: string; confirm: true; tools?: string[] }
   | { action: "show" | "remove"; id: string }
   | { action: "toggle"; id: string; enabled: boolean };
 
 export function localExtensions(action?: ExtensionAction, signal?: AbortSignal):
-    Promise<{ entries: LocalExtension[]; preview?: LocalExtension }> {
+    Promise<{ entries: LocalExtension[]; preview?: LocalExtension; scan?: VendorScan; test?: { text: string } | { hits: DshHit[] } }> {
   return requestJson("/api/admin/extensions", action ? { method: "POST", body: JSON.stringify(action), signal } : { signal });
 }
 

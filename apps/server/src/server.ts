@@ -76,6 +76,7 @@ import {
   exactScalarPatch,
   matchesFileLimit,
   handleRequest,
+  isExplicitRememberMessage,
   planWork,
   literalTargets,
   rootTargets,
@@ -187,7 +188,7 @@ import {
 } from "./plugin-settings.ts";
 import { ExtensionStore } from "./extensions/store.ts";
 import { ExtensionError } from "./extensions/mcp.ts";
-import { withExtensions } from "./extensions/tools.ts";
+import { pluginCommand, skillCommand, withExtensions } from "./extensions/tools.ts";
 import { KnowledgeOrgError, createKnowledgeOrgStore } from "./knowledge-org.ts";
 import { createChatFeedbackStore, isChatFeedbackReason, type ChatFeedbackItem } from "./feedback-store.ts";
 import {
@@ -263,7 +264,7 @@ import {
 } from "./agent-installer.ts";
 import { createOutlineService } from "./outline-service.ts";
 import { collectStorageOverview, pruneOldLogFiles } from "./storage-stats.ts";
-import { rerankEvidences } from "./rerank.ts";
+import { isLoopbackUrl, rerankEvidences } from "./rerank.ts";
 
 /**
  * 统一 HTTP + SSE 网关。
@@ -1237,7 +1238,8 @@ export async function createSavaletServer(
     data_dir: resolvedDataDir, storage_path: options.chat_feedback_path, now: clock,
   });
   const isIsolatedTestDataDir = isNodeTest && !insideTestDirectory(resolvedDataDir, sysTmp);
-  const extensions = deployment.mode === "local" && !isIsolatedTestDataDir ? new ExtensionStore(resolvedDataDir) : undefined;
+  const extensions = deployment.mode === "local" && !isIsolatedTestDataDir
+    ? new ExtensionStore(resolvedDataDir, { home: options.agent_home_dir, env }) : undefined;
   const offline = deployment.mode === "local" && !isIsolatedTestDataDir
     ? new OfflineTranslation(resolvedDataDir, config.web_tools) : undefined;
   let discovery: Discovery | undefined;
@@ -1708,6 +1710,17 @@ export async function createSavaletServer(
     ...(await createDefaultAppServices(config, options.ipc, serviceLlm, cwd, env)),
     ...(options.services ?? {}),
   };
+  // A loopback service can also offer explicitly cloud-backed model tags.
+  // Never switch the approved review model or reuse its credentials for embeddings.
+  function localHistoryModel(url: URL, model: string) {
+    return isLoopbackUrl(url.href) && !url.search && !url.hash &&
+      !/(?:^|[-:./_])cloud(?:$|[-:./_])/i.test(model.trim());
+  }
+  function behaviorEmbedding() {
+    if (!ragSettings.resolveRetrieval().preference_embedding_enabled) return null;
+    const endpoint = profileEmbeddingEndpoint(modelRegistry.getActiveEmbeddingTarget());
+    return endpoint && localHistoryModel(new URL(endpoint.url), endpoint.model) ? endpoint : null;
+  }
   const agentLearning = deployment.mode === "local" && config.local_admin.enabled && !isIsolatedTestDataDir &&
     (!isNodeTest || options.agent_home_dir) && services.profile_user
     ? createAgentLearning({
@@ -1731,7 +1744,8 @@ export async function createSavaletServer(
           if (url.username || url.password || !["http:", "https:"].includes(url.protocol)) return;
           const id = createHash("sha256").update(JSON.stringify([target?.protocol ?? "openai", base, label])).digest("hex");
           const gateway = target ? createSingleTargetGateway(target) : createLlmGateway(config, env);
-          if (gateway) return { id, label, host: url.host, gateway, route };
+          if (gateway) return { id, label, host: url.host, gateway, route,
+            ...(localHistoryModel(url, label) && { behaviorEmbedding }) };
         },
         dataDir: resolvedDataDir, home: options.agent_home_dir ?? homedir(), now,
         enabled: isAutoProfileSyncEnabled, context: () => ownerContext({}, ""),
@@ -2220,8 +2234,8 @@ export async function createSavaletServer(
       sendFailure(res, body.status, body.error ?? "INVALID_BODY");
       return;
     }
-    const message = readMessage(body.value.message, owner ? 64_000 : 4000);
-    if (!message) {
+    const originalMessage = readMessage(body.value.message, owner ? 64_000 : 4000);
+    if (!originalMessage) {
       sendFailure(res, 400, "INVALID_MESSAGE");
       return;
     }
@@ -2292,12 +2306,6 @@ export async function createSavaletServer(
       }
     }
 
-    // 文字只允许收紧本轮权限。即使模型忽略要求或沿用上一轮工具，也不得执行或提出写入。
-    const intent = planWork(message);
-    const readOnlyForScope = owner && interactionMode==="work" && permissionMode!=="read_only" && intent.clarifyScope;
-    if (owner && (intent.restriction === "read_only" || (intent.limits && !intent.change))) permissionMode = "read_only";
-    if (permissionMode === "auto_write" && intent.limits?.manual) permissionMode = "controlled_write";
-
     // 检索严谨度：默认跟随 Harness 安全设置（主人与公开访客默认自然对话，仅在开启「仅限知识库内回答」时启用硬门禁）。
     // 主人可按轮次自由切换；公开访客仅允许单向收紧至 true，不得放宽站点默认开启的严格门禁。
     let strictGrounding = activeHarness.safety.default_strict_grounding;
@@ -2312,6 +2320,34 @@ export async function createSavaletServer(
         strictGrounding = true;
       }
     }
+
+    // Reject a bad /skill before opening or compacting a session. Only the
+    // task belongs to intent detection, never the resource prefix.
+    const allowedStore = owner && interactionMode === "work" && !strictGrounding &&
+      permissionMode !== "auto_write" && body.value.agent_bridge === undefined && isLocalExtensionRequest(req)
+      ? extensions : undefined;
+    const requestedPlugin = pluginCommand(originalMessage, allowedStore);
+    if (requestedPlugin.error) return sendFailure(res, 400, requestedPlugin.error);
+    const command = requestedPlugin.command;
+    if (command) {
+      if (body.value.work_task_id !== undefined || Array.isArray(body.value.attachment_ids) && body.value.attachment_ids.length) {
+        return sendFailure(res, 400, "PLUGIN_COMMAND_INVALID");
+      }
+      permissionMode = "read_only";
+    }
+    const requestedSkill = skillCommand(originalMessage, allowedStore);
+    if (requestedSkill.error) return sendFailure(res, 400, requestedSkill.error);
+    // A memory command has its own direct-write route. Stripping the skill
+    // prefix must never turn a resource read into a profile mutation.
+    if (requestedSkill.task && isExplicitRememberMessage(requestedSkill.task)) {
+      return sendFailure(res, 400, "INVALID_ARGUMENTS", { detail: "请分开发送 /skill 和「记住」指令。本次未读取资源或保存偏好。" });
+    }
+    const message = requestedSkill.task ?? originalMessage;
+    // 文字只允许收紧本轮权限。即使模型忽略要求或沿用上一轮工具，也不得执行或提出写入。
+    const intent = planWork(message);
+    const readOnlyForScope = owner && interactionMode==="work" && permissionMode!=="read_only" && intent.clarifyScope;
+    if (owner && (intent.restriction === "read_only" || (intent.limits && !intent.change))) permissionMode = "read_only";
+    if (permissionMode === "auto_write" && intent.limits?.manual) permissionMode = "controlled_write";
 
     // 身份只能由服务端构造；客户端 JSON 中的 viewer/role/visible_scopes 一律忽略。
     const ctx = owner
@@ -2442,7 +2478,7 @@ export async function createSavaletServer(
 
     // 主人多轮会话投影与检查点自动压缩（访客绝不读写主人持久化会话）。
     let autoCompaction: { checkpoint: CompactionCheckpoint; stats: SessionContextStats } | undefined;
-    if (owner && !delegation) {
+    if (owner && !delegation && !command) {
       try {
         await sessionStore.ensureSession(ctx.session_id, {
           ...(requestedPartitionId ? { partition_id: requestedPartitionId } : {}),
@@ -2484,7 +2520,7 @@ export async function createSavaletServer(
     }
 
     // 插件 Hook 只贡献提示文字，不改变身份、作用域或权限判定。
-    if (!delegation) try {
+    if (!delegation && !command) try {
       const hookResult = await runtime.plugin_host.dispatchHook(
         "context.assemble",
         ctx,
@@ -2541,7 +2577,7 @@ export async function createSavaletServer(
     }
     // Intent hints can miss a request. A write still needs a journal before
     // the first mutation, even when we didn't pre-plan the turn as an edit.
-    const startWork = () => work.begin(ctx, {
+    const startWork = () => work.begin(requestedSkill.name ? { ...ctx, message: originalMessage } : ctx, {
       engineering: intent.engineering, required: intent.requiresRun, addTests: intent.addTests,
       // Expected outputs can block a premature completion even if the user
       // permits additional files, or named them in separate instructions.
@@ -2572,8 +2608,14 @@ export async function createSavaletServer(
     const effectiveTools = delegation ? capturing : followUp ? new FileFollowUpRuntime(permittedTools, followUp)
       : extensions && owner && interactionMode === "work" && permissionMode !== "auto_write" &&
         isLocalExtensionRequest(req)
-        ? withExtensions(permittedTools, extensions, ctx, activeAudit, message, turnAbort.signal)
+        ? withExtensions(permittedTools, extensions, ctx, activeAudit, message, turnAbort.signal, command)
         : permittedTools;
+    if (command && (!allowedStore?.active(command.grant) || !effectiveTools.has("plugin.run"))) {
+      return sendFailure(res, 400, "PLUGIN_UNAVAILABLE");
+    }
+    if (requestedSkill.stillAllowed && !requestedSkill.stillAllowed(effectiveTools)) {
+      return sendFailure(res, 400, "SKILL_UNAVAILABLE");
+    }
     const activeBaseLlm =
       options.llm ?? (modelRegistry.getRoutingSummary().configured ? dynamicLlm : baseDeps.llm);
     let effectiveLlm: LlmGateway | undefined = activeBaseLlm;
@@ -2772,6 +2814,8 @@ export async function createSavaletServer(
         ? profileEmbeddingEndpoint(modelRegistry.getActiveEmbeddingTarget()) : null,
       ...(activeRerankExecutor ? { rerank: activeRerankExecutor } : {}),
       tools: effectiveTools,
+      ...(requestedSkill.name && { requestedSkill: requestedSkill.name }),
+      ...(command && { requestedPlugin: true }),
       signal: turnAbort.signal,
       ...(stream
         ? {
@@ -2988,11 +3032,14 @@ export async function createSavaletServer(
       try {
         const recordedMessage =
           resolvedAttachments.length > 0
-            ? `[已附加文件：${resolvedAttachments.map((a) => a.file_name).join("、")}]\n${message}`
-            : message;
+            ? `[已附加文件：${resolvedAttachments.map((a) => a.file_name).join("、")}]\n${originalMessage}`
+            : originalMessage;
+        // A grant covers this Work turn, not future automatic context or profile learning.
+        const externalLookup = answer.trace?.some(step => step.tool_name === "dsh.search");
         const recorded = await sessionStore.recordExchange(ctx.session_id, {
           user_message: recordedMessage,
-          exclude_from_profile: !learnFromExchange,
+          exclude_from_profile: !learnFromExchange || !!externalLookup,
+          ...((command || externalLookup) && { exclude_from_context: true }),
           user_created_at: ctx.received_at,
           answer,
           partition_id: selectedPartition?.id ?? null,
@@ -4103,18 +4150,22 @@ export async function createSavaletServer(
       if (req.method !== "GET" && req.method !== "POST") return sendMethodNotAllowed(res, "GET, POST");
       let input: Record<string, unknown> = {};
       if (req.method === "POST") {
-        const body = await readJsonBody(req, 360 * 1024);
+        const body = await readJsonBody(req, 512 * 1024);
         if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
         input = body.value;
       }
       const ctx = ownerContext({}, "");
-      const action = input.action === "discover" ? "mcp.discover" : "extension.manage";
+      const action = input.action === "discover" ? "mcp.discover" : input.action === "test_dsh" ? "dsh.search" :
+        input.action === "test_runtime" ? "plugin.run" : "extension.manage";
       const target = { owner_only: true, ...(typeof input.action === "string" ? { action: input.action } : {}),
         ...(typeof input.id === "string" && /^[\da-f-]{36}$/.test(input.id) ? { entry_id: input.id } : {}) };
       const decision = evaluatePolicy(ctx, action, target);
       activeAudit.record(ctx, action, target, decision);
       if (!decision.allowed) return sendFailure(res, 403, "ACTION_FORBIDDEN");
-      if (action === "mcp.discover" && !rateLimiter.check("extension:discover", now()).allowed) {
+      if ((action === "mcp.discover" || action === "plugin.run" || action === "dsh.search" ||
+          input.action === "preview_dsh" || input.action === "scan_plugins" ||
+          input.action === "preview_runtime" || input.action === "preview_candidate") &&
+          !rateLimiter.check("extension:" + String(input.action), now()).allowed) {
         return sendFailure(res, 429, "RATE_LIMITED");
       }
       const controller = new AbortController();
@@ -7030,6 +7081,7 @@ export async function createSavaletServer(
           ...(typeof body.value.favorite === "boolean" ? { favorite: body.value.favorite } : {}),
           ...(typeof body.value.test_token === "string" ? { test_token: body.value.test_token } : {}),
         });
+        agentLearning?.settingsChanged();
         emitLog("info", "model_llm_saved", `已验证并保存模型 ${saved.display_name} (${saved.protocol})`, {
           id: saved.id,
           provider: saved.provider_name,
@@ -7098,6 +7150,7 @@ export async function createSavaletServer(
           sendFailure(res, 404, "MODEL_NOT_FOUND");
           return;
         }
+        agentLearning?.settingsChanged();
         emitLog("info", "model_llm_deleted", `已移除模型 ${modelIdParam}`, { id: modelIdParam });
         sendJson(res, 200, { deleted: true, id: modelIdParam, registry: modelRegistry.getSnapshot() });
         return;
@@ -7127,6 +7180,7 @@ export async function createSavaletServer(
             ? { default_model_id: body.value.default_model_id }
             : {}),
         });
+        agentLearning?.settingsChanged();
         sendJson(res, 200, { routing, registry: modelRegistry.getSnapshot() });
       } catch (err) {
         if (err instanceof ModelRegistryError) {
@@ -7224,6 +7278,7 @@ export async function createSavaletServer(
           ...(typeof body.value.dimensions === "number" ? { dimensions: body.value.dimensions } : {}),
           ...(typeof body.value.test_token === "string" ? { test_token: body.value.test_token } : {}),
         });
+        agentLearning?.settingsChanged();
         const embedding = embeddingRuntime(saved);
         // Older or separately launched daemons may not support rebinding. Only
         // report a live switch after an exact acknowledgement from the data plane.
@@ -8029,6 +8084,7 @@ export async function createSavaletServer(
       }
       if (req.method === "DELETE") {
         const settings = ragSettings.reset();
+        agentLearning?.settingsChanged();
         const indexSynced = await syncIndexConfigure();
         emitLog("info", "rag_settings_reset", "已重置全局 RAG 检索与分块设置为默认值", {
           index_synced: indexSynced,
@@ -8060,6 +8116,7 @@ export async function createSavaletServer(
           ? { document_parser: body.value.document_parser as Record<string, unknown> }
           : {}),
       });
+      agentLearning?.settingsChanged();
       const indexSynced = await syncIndexConfigure();
       emitLog("info", "rag_settings_updated", "已更新全局 RAG 检索与分块设置", {
         top_k: settings.retrieval.top_k,

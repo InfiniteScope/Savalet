@@ -13,6 +13,11 @@ and a per-target Rust dependency inventory with license texts in `Rust.txt`.
 The original notices of each component apply. The inventory excludes tools used
 only for building, and does not describe separately installed system libraries.
 
+- The optional local plugin runner uses [QuickJS](https://bellard.org/quickjs/)
+  compiled to WebAssembly and [quickjs-emscripten](https://github.com/justjake/quickjs-emscripten).
+  The desktop inventory includes the binding and single-file runtime notices.
+  User-imported plugins retain their own licenses.
+
 - Tauri and many Rust dependencies offer Apache-2.0 or MIT. The application
   retains the available upstream notices. The unmodified MPL-2.0
   [option-ext 0.2.0](https://crates.io/crates/option-ext/0.2.0) source and

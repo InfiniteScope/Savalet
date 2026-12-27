@@ -11,6 +11,7 @@ import { useEffect, useRef, useState } from "react";
 import { CheckIcon, CloseIcon, RecentClockIcon, BulbIcon, ChevronDownIcon, ChevronRightIcon } from "./icons.tsx";
 import { SyntaxCode } from "./SyntaxCode.tsx";
 import type { TraceStep, TraceStepStatus } from "../lib/types.ts";
+import { dshSearchSummary } from "../lib/dsh-bridge.ts";
 
 function formatSeconds(value: number | null): string | null {
   if (value === null || !Number.isFinite(value) || value < 0) return null;
@@ -31,6 +32,11 @@ const STATUS_LABEL: Record<TraceStepStatus, string> = {
   cancelled: "已取消",
 };
 
+const STATUS_LABEL_EN: Record<TraceStepStatus, string> = {
+  running: "Running", success: "Done", denied: "Denied", failed: "Failed",
+  pending_approval: "Needs approval", cancelled: "Cancelled",
+};
+
 const STATUS_CLASS: Record<TraceStepStatus, string> = {
   running: "tool-status-running",
   success: "tool-status-success",
@@ -40,26 +46,26 @@ const STATUS_CLASS: Record<TraceStepStatus, string> = {
   cancelled: "tool-status-cancelled",
 };
 
-function StatusMark({ status }: { status: TraceStepStatus }) {
+function StatusMark({ status, label }: { status: TraceStepStatus; label: string }) {
   if (status === "running") {
-    return <span className="tool-spinner" aria-label="运行中" />;
+    return <span className="tool-spinner" aria-label={label} />;
   }
   if (status === "success") {
     return (
-      <span className="tool-status-mark tool-status-success" aria-label="完成">
+      <span className="tool-status-mark tool-status-success" aria-label={label}>
         <CheckIcon width={14} height={14}/>
       </span>
     );
   }
   if (status === "pending_approval") {
     return (
-      <span className="tool-status-mark tool-status-pending" aria-label="待确认">
+      <span className="tool-status-mark tool-status-pending" aria-label={label}>
         <RecentClockIcon width={14} height={14}/>
       </span>
     );
   }
   return (
-    <span className={`tool-status-mark ${STATUS_CLASS[status]}`} aria-label={STATUS_LABEL[status]}>
+    <span className={`tool-status-mark ${STATUS_CLASS[status]}`} aria-label={label}>
       <CloseIcon width={14} height={14}/>
     </span>
   );
@@ -157,16 +163,28 @@ function ThinkingBlock({
 
 function ToolStepRow({
   step,
+  en,
   defaultExpanded = false,
 }: {
   step: TraceStep;
+  en: boolean;
   defaultExpanded?: boolean;
 }) {
   const [open, setOpen] = useState(defaultExpanded);
   const duration =
     typeof step.duration_ms === "number" ? `${Math.round(step.duration_ms)}ms` : "";
-  const rightText = step.result_summary ?? "";
-  const target = step.summary?.replace(/^(?:rel_path|query|name_contains):\s*/, "");
+  const localTool = step.tool_name === "plugin.run";
+  const dshSearch = step.tool_name === "dsh.search";
+  const profile = step.tool_name === "userProfile" && en;
+  const label = profile ? "Read relevant preferences" : dshSearch ? (en ? "Search DSH knowledge" : "检索 DSH 知识库") :
+    localTool ? (en ? "Run plugin tool" : "运行插件工具") : step.label || step.tool_name;
+  const status = (en ? STATUS_LABEL_EN : STATUS_LABEL)[step.status];
+  const rightText = dshSearch && en ? dshSearchSummary(step.result_summary ?? "") :
+    profile ? (step.result_summary ?? "").replace(/^本轮选用 (\d+) 条偏好$/, (_, count) =>
+      count === "1" ? "1 preference selected" : count + " preferences selected") :
+    localTool && en && step.result_summary ?
+    (step.status === "success" ? "Text returned" : status) : step.result_summary ?? "";
+  const target = localTool || dshSearch || profile ? "" : step.summary?.replace(/^(?:rel_path|query|name_contains):\s*/, "");
   const preview = step.preview ?? "";
   const hasBody = preview.length > 0 || (step.result_summary?.length ?? 0) > 0;
 
@@ -178,8 +196,8 @@ function ToolStepRow({
         aria-expanded={open}
         onClick={() => setOpen((current) => !current)}
       >
-        <StatusMark status={step.status} />
-        <span className="tool-step-name">{step.label || step.tool_name}</span>
+        <StatusMark status={step.status} label={status} />
+        <span className="tool-step-name">{label}</span>
         {target ? <span className="tool-step-summary" title={target}>· {target}</span> : null}
         <span className="tool-step-right">
           {rightText ? <span className="tool-step-result">{rightText}</span> : null}
@@ -194,13 +212,13 @@ function ToolStepRow({
               lang={preview.trimStart().startsWith("{") ? "json" : /^@@|^--- /m.test(preview) ? "diff"
                 : (step.summary ?? "").match(/\.([a-z0-9]+)\b/i)?.[1] ?? ""} /></pre>
           ) : hasBody ? (
-            <p className="tool-step-preview-text">{step.result_summary}</p>
+            <p className="tool-step-preview-text">{rightText}</p>
           ) : (
-            <p className="tool-step-preview-text muted">该步骤没有可展开的预览摘要。</p>
+            <p className="tool-step-preview-text muted">{en ? "No preview for this step." : "该步骤没有可展开的预览摘要。"}</p>
           )}
           <p className="tool-step-foot">
             <span>{step.tool_name}</span>
-            <span>{STATUS_LABEL[step.status]}</span>
+            <span>{status}</span>
             {duration ? <span>{duration}</span> : null}
           </p>
         </div>
@@ -257,7 +275,7 @@ export function TraceTimeline({
           </button>
           {open && <ol className="trace-timeline" aria-label={en ? "Tool history" : "工具调用轨迹"}>
             {trace.map((step) => (
-              <ToolStepRow key={step.call_id} step={step} defaultExpanded={defaultExpanded} />
+              <ToolStepRow key={step.call_id} step={step} en={en} defaultExpanded={defaultExpanded} />
             ))}
           </ol>}
         </div>

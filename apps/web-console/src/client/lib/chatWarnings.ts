@@ -1,4 +1,6 @@
 import { writeFailureLabel } from "./writeFailure.ts";
+import { vendorMessage } from "./vendor-plugin.ts";
+import { dshMessage } from "./dsh-bridge.ts";
 import type { TraceStep } from "./types.ts";
 
 const LABELS: Record<string, [string, string]> = {
@@ -75,6 +77,8 @@ export function chatWarnings(warnings: string[], trace: TraceStep[] = [], en = f
     const terminal = key === "APPROVAL_REQUIRED" && trace.some(step =>
       step.tool_name === "agent.delegate" && step.status === "pending_approval");
     const label = terminal ? (en ? "Review and approve /delegate in the original terminal only" : "请本人回原终端核对并审批 /delegate")
+      : key.startsWith("COMPAT_") || key === "PLUGIN_UNAVAILABLE" || key === "PLUGIN_COMMAND_INVALID" ? vendorMessage(key, en)
+      : key.startsWith("DSH_") ? dshMessage(key, en)
       : file !== code ? file : Object.hasOwn(LABELS, key) ? LABELS[key][en ? 1 : 0] : code;
     if (shown.has(label)) continue;
     shown.add(label);

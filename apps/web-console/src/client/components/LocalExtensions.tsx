@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
-import { ApiError, localExtensions, type ExtensionAction, type LocalExtension } from "../lib/api.ts";
+import { ApiError, localExtensions, type ExtensionAction, type StandaloneExtension } from "../lib/api.ts";
 import { BookIcon, ChevronDownIcon, ShieldIcon, WrenchIcon } from "./icons.tsx";
 
 const errors: Record<string, [string, string]> = {
+  MANUAL_ONLY: ["此技能仅允许手动调用，不能授权给模型。", "This skill does not allow model access."],
   INVALID_SKILL: ["请选择有效的 SKILL.md，开头需要 name 和 description。", "Choose a SKILL.md with name and description in its frontmatter."],
   INVALID_MCP_URL: ["请输入 http://127.0.0.1:端口/mcp，端口范围为 1024 到 65535。", "Use http://127.0.0.1:port/mcp and a port from 1024 to 65535."],
   INVALID_EXTENSION: ["请检查名称和文件。单个文件限 128 KiB，可附最多 12 份不同名的 md 或 txt 资料。", "Check names and files. Each file can be up to 128 KiB. Attach up to 12 distinct md or txt references."],
@@ -30,9 +31,9 @@ async function importSkill(main: File, files: File[]): Promise<ExtensionAction> 
 
 export function LocalExtensions({ en }: { en: boolean }) {
   const tr = (zh: string, english: string) => en ? english : zh;
-  const [items, setItems] = useState<LocalExtension[]>([]);
+  const [items, setItems] = useState<StandaloneExtension[]>([]);
   const [form, setForm] = useState<"skill" | "mcp" | "view" | "">("");
-  const [preview, setPreview] = useState<LocalExtension>();
+  const [preview, setPreview] = useState<StandaloneExtension>();
   const [selected, setSelected] = useState<string[]>([]);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [skill, setSkill] = useState<File>();
@@ -40,6 +41,7 @@ export function LocalExtensions({ en }: { en: boolean }) {
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
   const [busy, setBusy] = useState(true);
+  const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [reload, setReload] = useState(0);
 
@@ -47,7 +49,7 @@ export function LocalExtensions({ en }: { en: boolean }) {
     const request = new AbortController();
     setBusy(true);
     setError("");
-    localExtensions(undefined, request.signal).then(data => setItems(data.entries), err => {
+    localExtensions(undefined, request.signal).then(data => setItems(data.entries.filter(item => item.kind === "skill" || item.kind === "mcp")), err => {
       if (!request.signal.aborted) setError(err instanceof ApiError ? err.code : "FAILED");
     }).finally(() => { if (!request.signal.aborted) setBusy(false); });
     return () => request.abort();
@@ -63,15 +65,16 @@ export function LocalExtensions({ en }: { en: boolean }) {
     setError("");
     try {
       const action = await input;
+      setSaving(action.action === "toggle" || action.action === "grant" || action.action === "remove");
       const data = await localExtensions(action);
-      setItems(data.entries);
-      if (data.preview) {
+      setItems(data.entries.filter(item => item.kind === "skill" || item.kind === "mcp"));
+      if (data.preview?.kind === "skill" || data.preview?.kind === "mcp") {
         setPreview(data.preview);
         if (action.action === "show") setForm("view");
       } else reset();
     } catch (err) {
       setError(err instanceof ApiError ? err.code : err instanceof Error ? err.message : "FAILED");
-    } finally { setBusy(false); }
+    } finally { setBusy(false); setSaving(false); }
   }
   const readonly = form === "view";
   const confirm = preview && !readonly && (preview.kind === "skill" || selected.length > 0);
@@ -79,7 +82,8 @@ export function LocalExtensions({ en }: { en: boolean }) {
     {readonly ? tr("收起", "Close") : tr("取消", "Cancel")}
   </button>;
 
-  return <section className="v2-plug-group" aria-busy={busy} data-setting="extensions">
+  return <section className="v2-plug-group" aria-busy={busy} data-setting="extensions"
+    data-settings-draft={saving ? "saving" : skill || references.length || name || url ? "extensions" : undefined}>
     <div className="v2-plug-group-head">
       <h3>{tr("技能与 MCP", "Skills and MCP")}</h3>
       {!form && <div className="v2-plug-actions">

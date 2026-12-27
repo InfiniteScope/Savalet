@@ -187,6 +187,10 @@ export interface OrchestratorDeps {
   llm?: LlmGateway;
   images?: import("@savalet/llm-gateway").GatewayRequestOptions["images"];
   tools?: ToolRuntime;
+  /** Local owner Work only. The host resolves a literal /skill request against this turn's active grants. */
+  requestedSkill?: string;
+  /** Direct /plugin invocation. The server owns all arguments and the grant. */
+  requestedPlugin?: boolean;
   /** A terminal-only, isolated turn. No history, retrieval or profile context. */
   agentDelegation?: boolean;
   /** Host guarantees individual human review of every file diff. */

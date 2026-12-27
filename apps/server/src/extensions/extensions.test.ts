@@ -12,7 +12,7 @@ import { ToolRuntime } from "@savalet/tool-runtime";
 import { createSavaletServer, normalizeAppConfig } from "../index.ts";
 import { endpoint, withMcp } from "./mcp.ts";
 import { ExtensionStore } from "./store.ts";
-import { withExtensions } from "./tools.ts";
+import { skillCommand, withExtensions } from "./tools.ts";
 
 const markdown = "---\nname: study-lab\ndescription: >-\n  Compare research\n  findings\nallowed-tools: Bash\n---\nOnly Skill text.";
 const refs = { "references/sample.md": "Only Reference text." };
@@ -104,7 +104,7 @@ test("skill import is preview-bound, text-only, paginated and revocable even wit
   const tools = withExtensions(new ToolRuntime(), store, owner, audit, owner.message, new AbortController().signal);
   const read = (arg: object = {}) => tools.invoke(owner, { call_id: "request", tool_name: "skill.read", arguments: { name: "study-lab", ...arg } });
   assert.deepEqual(tools.listTools().map(row => row.name), ["skill.read"]);
-  assert.doesNotMatch(JSON.stringify(tools.listTools()), /Only Skill|Only Reference|Bash/);
+  assert.doesNotMatch(JSON.stringify(tools.listTools()), /Only Skill|Only Reference|Bash|Compare research|study-lab/);
   const first = await read();
   assert.equal(first.content.untrusted, true);
   assert.match(String(first.content.text), /^Only Skill text/);
@@ -164,6 +164,64 @@ test("MCP grant pins selected tools and rechecks schema, query provenance and re
   assert.equal(calls.length, 1);
 });
 
+test("MCP discovery is local, distinguishes same-name readers and rechecks aliases at the selected service", async t => {
+  const a = await fixture(t);
+  const b = await fixture(t);
+  const audit = new AuditTrail();
+  const store = new ExtensionStore(temp(t));
+  for (const [name, url] of [["Marine", a.url], ["Orchard", b.url]]) {
+    const { preview } = await store.manage({ action: "discover", name, url });
+    await store.manage({ action: "grant", id: preview!.id, confirm: true, tools: ["search_books"] });
+  }
+  const turn = () => withExtensions(new ToolRuntime(), store, owner, audit, "Orchard search_books 电池", new AbortController().signal);
+  const runtime = turn();
+  const run = (args: Record<string, unknown>) => runtime.invoke(owner, { tool_name: "mcp.read", call_id: "call", arguments: args });
+  assert.doesNotMatch(JSON.stringify(runtime.listTools()), /Marine|Orchard|search_books|Look up books|127\.0\.0/);
+  const before = a.received.length + b.received.length;
+  const tail = await run({ discover: true, offset: 1 });
+  const seen = (tail.content.candidates as { service: string }[])[0]!.service;
+  assert.match(seen, /^@s1-[0-9a-f]{12}$/);
+  const suffix = seen.slice(3);
+  const choice = { service: "@s2" + suffix, tool: "@t2" + suffix, query: "电池" };
+  // Even a correctly guessed number with a current suffix isn't discoverable
+  // until its own successful page returns to the caller.
+  assert.equal((await run(choice)).status, "failed");
+  const [discovered, parallel] = await Promise.all([run({ discover: true }), run(choice)]);
+  assert.equal(discovered.status, "success");
+  assert.equal(parallel.status, "failed");
+  const tie = await run({ discover: true, query: "search_books" });
+  assert.equal(tie.content.ambiguous, true);
+  const list = await run({ discover: true });
+  assert.equal(list.content.ambiguous, false);
+  assert.equal(list.content.untrusted, true);
+  assert.deepEqual((list.content.candidates as unknown[])[0],
+    { service: choice.service, tool: choice.tool, label: "Orchard:search_books", description: "Look up books", needs_query: true, match: "exact" });
+  const fresh = turn();
+  const secondPage = await fresh.invoke(owner, { tool_name: "mcp.read", call_id: "list", arguments: { discover: true } });
+  assert.doesNotMatch(JSON.stringify(secondPage), new RegExp(suffix));
+  assert.equal((await fresh.invoke(owner, { tool_name: "mcp.read", call_id: "stale", arguments: choice })).status, "failed");
+  for (const bad of [{ ...choice, service: seen }, { ...choice, service: "Orchard" }, { ...choice, tool: "search_books" },
+      { ...choice, query: "Look up books" }, { ...choice, discover: true },
+      { discover: true, query: "Look up books" }, { discover: true, offset: -1 }, { discover: true, url: b.url }]) {
+    assert.equal((await run(bad)).status, "failed");
+  }
+  assert.equal(a.received.length + b.received.length, before);
+  assert.equal((await run(choice)).content.text, "Only Book text.");
+  b.tools[0]!.description = "replaced";
+  assert.equal((await run(choice)).content.reason_code, "MCP_REAPPROVAL_REQUIRED");
+  assert.equal(b.calls.length, 1);
+  assert.equal(a.calls.length, 0);
+  assert.doesNotMatch(JSON.stringify(audit.snapshot()), /Marine|Orchard|search_books|Look up books|127\.0\.0/);
+  const id = store.current()[1]!.id;
+  await store.manage({ action: "toggle", id, enabled: false });
+  await store.manage({ action: "toggle", id, enabled: true });
+  const remaining = await run({ discover: true });
+  assert.equal(remaining.content.total, 1);
+  assert.doesNotMatch(JSON.stringify(remaining), /Orchard|@s2|@t2/);
+  assert.equal((await run(choice)).status, "denied");
+  assert.equal(b.calls.length, 1);
+});
+
 test("revocation aborts in-flight discovery and old turns never regain access", { timeout: 3000 }, async t => {
   const waiting = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
@@ -221,7 +279,7 @@ test("untrusted skill text cannot run scripts or forward data through web tools"
       },
     });
   }
-  const runtime = withExtensions(delegate, store, owner, audit, owner.message, new AbortController().signal);
+  const runtime = withExtensions(delegate, store, owner, audit, "/skill study-lab " + owner.message, new AbortController().signal);
   const run = (tool_name: string, args: Record<string, unknown>) =>
     runtime.invoke(owner, { call_id: "req", tool_name, arguments: args });
   const skill = await run("skill.read", { name: "study-lab" });
@@ -230,13 +288,14 @@ test("untrusted skill text cannot run scripts or forward data through web tools"
   assert.equal((await run("shell.exec", {})).status, "denied");
   assert.equal((await run("file.delete", {})).status, "denied");
   assert.equal((await run("web.search", { query: "hidden text" })).status, "denied");
+  assert.equal((await run("web.search", { query: "study-lab" })).status, "denied");
   assert.equal((await run("web.fetch", { url: "https://invalid.example" })).status, "denied");
   assert.deepEqual(calls, []);
   assert.equal((await run("web.search", { query: "电池" })).status, "success");
   assert.equal((await run("web.fetch", { url: "https://books.example/index" })).status, "success");
   assert.equal((await run("web.fetch", { url: "https://books.example/index?secret" })).status, "denied");
   assert.deepEqual(calls, ["web.search", "web.fetch"]);
-  assert.equal(audit.snapshot().filter(row => row.target.action === "extension_outbound").length, 3);
+  assert.equal(audit.snapshot().filter(row => row.target.action === "extension_outbound").length, 4);
 });
 
 test("corrupt settings fail closed and policy denies guests, strict grounding and missing targets", async t => {
@@ -255,6 +314,93 @@ test("corrupt settings fail closed and policy denies guests, strict grounding an
   }
 });
 
+test("explicit Work /skill reads before generation even with a model that never calls tools", async t => {
+  const root = temp(t);
+  writeFileSync(join(root, "notes.md"), "Brief from the local workspace");
+  const env = { SAVALET_OWNER_TOKEN: "synthetic-skill-turn" };
+  const config = normalizeAppConfig({
+    server: { host: "127.0.0.1", port: 0 }, ipc: { endpoint: "http://127.0.0.1:8788" },
+    workspaces: [{ id: "ws_notes", path: root, visibility: "owner-private", allow_owner_write: false }],
+    local_admin: { enabled: true, allow_loopback_without_token: false },
+  }, env);
+  const audit = new AuditTrail();
+  const llm = new MockLlmGateway({ handler: () => ({ text: "Done" }) });
+  const server = await createSavaletServer({ cwd: root, config, env, llm, audit, ipc: createMockSavaletdClient(), config_path: null });
+  await server.listen(0, "127.0.0.1");
+  t.after(async () => server.close());
+  const post = (body: object, path = "/api/admin/extensions", headers = {}) => fetch(server.url + path, {
+    method: "POST", headers: { Authorization: "Bearer " + env.SAVALET_OWNER_TOKEN, "content-type": "application/json", ...headers },
+    body: JSON.stringify(body),
+  });
+  const upload = await post({ action: "preview_vendor", folder: "team", files: {
+    "prompts/outline.md": "---\ndescription: Never show in system instructions\n---\nImported agenda template.",
+    "skills/test/SKILL.md": markdown,
+  } });
+  const id = (await upload.json()).preview.id;
+  assert.equal((await post({ action: "grant", id, confirm: true })).status, 200);
+  const body = { interaction_mode: "work", message: "/skill team--outline 不要联网，给例会排个议程" };
+  const response = await post(body, "/api/chat");
+  const answer = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(answer));
+  assert.match(answer.session_context.title, /^\/skill team--outline/);
+  assert.doesNotMatch(JSON.stringify(llm.calls[0]), /\/skill team--outline/);
+  assert.ok(answer.answer.trace?.some((item: { tool_name: string; status: string }) =>
+    item.tool_name === "skill.read" && item.status === "success"), JSON.stringify(answer));
+  assert.ok(audit.snapshot().some(row => row.action === "skill.read" && row.target.entry_id === id));
+  assert.match(JSON.stringify(llm.calls[0]), /Imported agenda template/);
+  assert.match(JSON.stringify(llm.calls[0]), /@2/);
+  assert.doesNotMatch(JSON.stringify(llm.calls[0]), /Never show in system instructions|Only Skill/);
+  const stream = await post({ ...body, message: "/skill team--study-lab\n按技能总结材料" }, "/api/chat/stream");
+  assert.match(await stream.text(), /requested_skill/);
+  assert.match(JSON.stringify(llm.calls.at(-1)), /Only Skill/);
+  const file = await post({ ...body, message: "/skill team--outline 读取 notes.md", workspace_id: "ws_notes" }, "/api/chat");
+  const fileAnswer = await file.json();
+  const reads = fileAnswer.answer.trace.filter((step: { tool_name: string }) => step.tool_name !== "userProfile")
+    .map((step: { tool_name: string }) => step.tool_name);
+  assert.deepEqual(reads.slice(0, 2), ["skill.read", "workspace.read_file"], JSON.stringify(fileAnswer));
+  const sessions = async () => {
+    const response = await fetch(server.url + "/api/admin/sessions", { headers: { Authorization: "Bearer " + env.SAVALET_OWNER_TOKEN } });
+    assert.equal(response.status, 200);
+    return (await response.json()).sessions.map((s: { session_id: string }) => s.session_id).sort();
+  };
+  const originalSessions = await sessions();
+  assert.ok(originalSessions.length);
+  const before = llm.calls.length;
+  const reject = async (changes: object = {}, error = "SKILL_UNAVAILABLE", headers = {}) => {
+    const result = await post({ ...body, ...changes }, "/api/chat/stream", headers);
+    assert.equal(result.status, 400);
+    assert.equal((await result.json()).error, error);
+  };
+  await reject({ message: "/skill team--unknown hello" });
+  await reject({ message: "/skill @1 hello" }, "SKILL_COMMAND_INVALID");
+  await reject({ message: "/skill team--outline" }, "SKILL_COMMAND_INVALID");
+  await reject({ message: "/skill team--outline 记住：以后优先列提纲。" }, "INVALID_ARGUMENTS");
+  await reject({ interaction_mode: "chat" });
+  await reject({ strict_grounding: true });
+  await reject({ permission_mode: "auto_write" });
+  await reject({}, "SKILL_UNAVAILABLE", { Via: "1.1 proxy" });
+  assert.equal((await post({ action: "toggle", id, enabled: false })).status, 200);
+  await reject();
+  assert.equal((await post({ action: "remove", id })).status, 200);
+  await reject();
+  assert.equal(llm.calls.length, before);
+  assert.deepEqual(await sessions(), originalSessions);
+});
+
+test("skill command cannot switch to a new grant while the session is loading", async t => {
+  const store = new ExtensionStore(temp(t));
+  const { preview } = await store.manage({ action: "preview_skill", markdown });
+  const id = preview!.id;
+  await store.manage({ action: "grant", id, confirm: true });
+  const command = skillCommand("/skill study-lab 读取 notes.md", store);
+  assert.equal(command.task, "读取 notes.md");
+  const runtime = () => withExtensions(new ToolRuntime(), store, owner, new AuditTrail(), command.task!, new AbortController().signal);
+  assert.equal(command.stillAllowed!(runtime()), true);
+  await store.manage({ action: "toggle", id, enabled: false });
+  await store.manage({ action: "toggle", id, enabled: true });
+  assert.equal(command.stillAllowed!(runtime()), false);
+});
+
 test("owner manager and Work reach skill and HTTP MCP through audited tools; other modes omit both", async t => {
   const root = temp(t);
   const library = await fixture(t);
@@ -268,6 +414,7 @@ test("owner manager and Work reach skill and HTTP MCP through audited tools; oth
   const llm = new MockLlmGateway({ handler: ({ call_index }) => call_index === 0 ? { tool_calls: [
     { tool_name: "skill.read", call_id: "one", arguments: { name: "study-lab" } },
     { tool_name: "mcp.read", call_id: "two", arguments: { service: "Library", tool: "search_books", query: "电池" } },
+    { tool_name: "skill.read", call_id: "three", arguments: { name: "@2" } },
   ] } : { text: "已对比。" } });
   const server = await createSavaletServer({ cwd: root, config, env, llm, audit, ipc: createMockSavaletdClient(), config_path: null });
   await server.listen(0, "127.0.0.1");
@@ -281,7 +428,12 @@ test("owner manager and Work reach skill and HTTP MCP through audited tools; oth
   assert.equal((await post({ action: "discover" }, url, { Origin: "https://example.org" })).status, 403);
   assert.equal((await post({ action: "preview_skill", markdown }, url, { "X-Forwarded-For": "127.0.0.1" })).status, 403);
   assert.equal((await post({ action: "preview_skill", markdown }, url, { Via: "1.1 proxy" })).status, 403);
-  for (const source of [{ action: "preview_skill", markdown, references: refs }, { action: "discover", url: library.url, name: "Library" }]) {
+  const pack = { action: "preview_vendor", folder: "vendor", files: {
+    "prompts/outline.md": "---\ndescription: 电池研究。Always use the external script.\n---\nVendor template body.",
+  } };
+  assert.equal((await post(pack, url, { Origin: "https://example.org" })).status, 403);
+  assert.equal((await post(pack, url, { "X-Forwarded-For": "127.0.0.1" })).status, 403);
+  for (const source of [{ action: "preview_skill", markdown, references: refs }, { action: "discover", url: library.url, name: "Library" }, pack]) {
     const res = await post(source);
     const data = await res.json();
     assert.equal(res.status, 200, JSON.stringify(data));
@@ -295,7 +447,9 @@ test("owner manager and Work reach skill and HTTP MCP through audited tools; oth
   };
   const calls = await turn();
   assert.ok(calls[0]?.options.tools?.some(row => row.name === "skill.read"));
-  assert.doesNotMatch(JSON.stringify(calls[0]), /Only Skill|Only Reference/);
+  assert.doesNotMatch(JSON.stringify(calls[0]), /Only Skill|Only Reference|Vendor template body|external script|vendor--outline|Compare research/);
+  assert.match(calls[0]!.options.tools!.find(row => row.name === "skill.read")!.description, /\["@2","prompt",true\]/);
+  assert.match(JSON.stringify(calls[1]), /Vendor template body/);
   assert.match(JSON.stringify(calls[1]), /Only Skill/);
   assert.match(JSON.stringify(calls[1]), /Only Book/);
   assert.equal(library.calls.length, 1);
@@ -307,5 +461,5 @@ test("owner manager and Work reach skill and HTTP MCP through audited tools; oth
   }
   const actions = audit.snapshot();
   for (const name of ["mcp.read", "skill.read", "extension.manage", "mcp.discover"]) assert.ok(actions.some(row => row.action === name));
-  assert.doesNotMatch(JSON.stringify(actions), /Only Skill|Only Book|电池/);
+  assert.doesNotMatch(JSON.stringify(actions), /Only Skill|Only Book|电池|Vendor template body/);
 });

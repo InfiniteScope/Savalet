@@ -2,14 +2,18 @@ import type { UserProfileEntry } from "@savalet/contracts";
 import { isHistorySource, type HistorySource } from "@savalet/contracts/agent-clients";
 import type { ConversationProfileSource, ConversationProfileTurn, UpsertProfileInput } from "./index.ts";
 import type { WithdrawalVeto } from "./preference-withdrawal.ts";
-import { chatDigest, digest, draftEvidence } from "./history-evidence.ts";
+import { chatDigest, digest, draftEvidence, routineEvidence } from "./history-evidence.ts";
 import { activityFrame, currentConversations } from "./preference-frame.ts";
 import { activityChoices } from "./activity-choices.ts";
 
 /** Opaque device-local receipts. Do not include them in the profile,
  * prompts, portable snapshots, audit records or learning status. */
-export type DraftReceipt = { chat: string; turn: string; at: number; id: string; state: string; generation?: string };
+export type DraftReceipt = { chat: string; turn: string; at: number; id: string; state: string; generation?: string; routine?: true };
 const batches = new WeakSet<object>();
+
+export function isHistoryRoutine(item: { key?: string; observation_count?: number }) {
+  return (item.observation_count ?? 0) >= 3 && /^routine_(?:behavior|variant)_[a-f0-9]{40}$/.test(item.key ?? "");
+}
 
 export function isHistoryDraftBatch(value: object) {
   return batches.has(value);
@@ -122,21 +126,37 @@ export function prepareHistoryDrafts(client: HistorySource, sessions: readonly C
     }
   }
   const refused = (r: DraftReceipt) => !!r.generation && refusedTurns.has(r.turn);
-  const pending = new Map(issued.filter(r => refused(r) || events.has(r.turn)).map(r => [r.state, r]));
-  const turnByState = new Map(issued.map(r => [r.state, r.turn]));
-  const reconsider = new Set([...pending.values()].map(r => r.id));
+  const pending = issued.filter(r => refused(r) || events.has(r.turn));
+  const turnByState = new Map(issued.filter(r => !r.routine).map(r => [r.state, r.turn]));
+  const reconsider = new Set(pending.map(r => r.id));
   const withdrawn = new Set<string>();
+  const retiredStates = new Set<string>();
   const add = new Map<UpsertProfileInput, Omit<DraftReceipt, "state">>();
+  const routines = new Map<UpsertProfileInput, Omit<DraftReceipt, "state">[]>();
   const created: DraftReceipt[] = [];
   const batch = Object.freeze({
     source, reconsider, withdrawn,
     track(input: UpsertProfileInput, item: object, id: string) {
+      const witnesses = routineEvidence(item);
+      if (witnesses && isHistoryRoutine(input)) {
+        routines.set(input, witnesses.map(w => ({ ...w, id, routine: true })));
+        return;
+      }
       const evidence = draftEvidence(item);
       if (evidence && (input.observation_count ?? 1) === 1) add.set(input, { ...evidence, id });
     },
     // Both callbacks run under the profile mutation lock. Only an actual
     // insertion gets a receipt. Re-scanning an older draft cannot claim it.
     inserted(input: UpsertProfileInput, entry: UserProfileEntry) {
+      const witnesses = routines.get(input);
+      if (witnesses && isHistoryRoutine(entry)) {
+        const state = stamp(entry);
+        // Receipts belong to the newly issued draft, not to the oldest
+        // vote. A receipt alone can never prove a refusal.
+        const at = Date.parse(entry.created_at);
+        for (const witness of witnesses) created.push({ ...witness, state, at });
+        return;
+      }
       const receipt = add.get(input);
       if (receipt) {
         const state = stamp(entry);
@@ -165,18 +185,21 @@ export function prepareHistoryDrafts(client: HistorySource, sessions: readonly C
       return covered(parts, peers);
     },
     withdraw(entry: UserProfileEntry) {
-      const receipt = pending.get(stamp(entry));
+      const state = stamp(entry);
+      const receipt = pending.find(r => {
+        if (r.state !== state || (r.routine ? !r.generation || !isHistoryRoutine(entry) : entry.observation_count !== 1)) return false;
+        if (refused(r)) return true;
+        const { activity, field, method } = statement(entry, fields.get(r.turn));
+        return events.get(r.turn)?.some(test => test(activity, field, method));
+      });
       if (!receipt) return false;
-      if (!refused(receipt)) {
-        const { activity, field, method } = statement(entry, fields.get(receipt.turn));
-        if (!events.get(receipt.turn)?.some(test => test(activity, field, method))) return false;
-      }
       if (!authorize(entry.scope)) return false;
       withdrawn.add(receipt.id);
+      retiredStates.add(state);
       return true;
     },
     receipts(previous: readonly DraftReceipt[]) {
-      return [...previous.filter(r => !withdrawn.has(r.id) || !pending.has(r.state)), ...created].slice(-128);
+      return [...previous.filter(r => !retiredStates.has(r.state)), ...created].slice(-128);
     },
   });
   batches.add(batch);

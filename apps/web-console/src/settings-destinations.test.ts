@@ -12,6 +12,8 @@ test("common tasks resolve to the actual setting without requiring a tab name", 
     ["一键接入", "interop", "local"],
     ["系统终端", "plugins", "harness-dock"],
     ["脚本验证", "plugins", "desktop-verifier"],
+    ["官方插件", "plugins", "official"],
+    ["导入插件", "plugins", "vendor"],
     ["手动下载", "about", "updates"],
     ["GitHub Releases", "about", "updates"],
     ["下载链接", "about", "updates"],
@@ -28,7 +30,7 @@ test("common tasks resolve to the actual setting without requiring a tab name", 
 });
 
 test("remote, local and desktop search only offer relevant actions", () => {
-  for (const [query, id] of [["MCP", "local"], ["restore", "transfer"], ["annotation", "autoAnnotate"], ["skills", "extensions"]]) {
+  for (const [query, id] of [["MCP", "local"], ["restore", "transfer"], ["annotation", "autoAnnotate"], ["skills", "extensions"], ["vendor", "vendor"]]) {
     assert.ok(!settingsDestinations(query, "en", true, false, false).some(hit => hit.id === id));
     assert.ok(settingsDestinations(query, "en", true, false, true).some(hit => hit.id === id));
   }

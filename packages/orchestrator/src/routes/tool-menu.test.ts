@@ -1,0 +1,210 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createMockSavaletdClient, type RequestContext } from "@savalet/contracts";
+import { MockLlmGateway, type GatewayToolSpec } from "@savalet/llm-gateway";
+import { ToolRuntime } from "@savalet/tool-runtime";
+import { handleRequest } from "../index.ts";
+import { DISCOVER, ToolMenu } from "./tool-menu.ts";
+
+const tool = (name: string, description = "ordinary"): GatewayToolSpec => ({
+  name, description, parameters: { type: "object", properties: {} },
+});
+const extras = Array.from({ length: 128 }, (_, i) => tool("library.item_" + i, "search archived local movie reviews"));
+const core = ["knowledge.search", "workspace.read_file", "verifier.run_script", "research.patch_note",
+  "local_notes.write", "dsh.search", "mcp.read", "skill.read"].map(name => tool(name));
+const names = (tools: GatewayToolSpec[]) => new Set(tools.map(t => t.name));
+
+test("preserve core tools, multiple intents, full exact names and original schema; no description leak from deferred tools", () => {
+  const calendar = tool("appointments.open", "查找未来会议室排期");
+  const full = [...extras, ...core, calendar, tool("finance.lookup", "quarterly budget figures"), tool("other.secret", "PRIVATE_CANARY")];
+  const menu = new ToolMenu("核对会议室排期和 quarterly budget，使用 library.item_103", full);
+  const { tools, hint } = menu.select(full);
+  assert.ok(tools.length < 20);
+  const offered = names(tools);
+  for (const item of [...core, calendar]) assert.ok(tools.includes(item));
+  assert.ok(offered.has("finance.lookup") && offered.has("library.item_103") && offered.has(DISCOVER));
+  assert.ok(!offered.has("library.item_10"));
+  assert.doesNotMatch(hint, /PRIVATE_CANARY/);
+  assert.ok(!menu.expand({ query: "unlisted", path: "/tmp" }, full).valid);
+  const subset = [core[0]!, ...extras];
+  menu.expand({ query: "appointments.open" }, full);
+  const reduced = menu.select(subset);
+  assert.doesNotMatch(JSON.stringify(reduced), /appointments|查找未来|dsh.search/);
+});
+
+test("all eligible tools are reachable by paging, successful tools persist only in the same turn", () => {
+  const menu = new ToolMenu("movie reviews", extras);
+  const visited = names(menu.select(extras).tools);
+  const page = menu.expand({ query: "library.item_88" }, extras);
+  assert.equal(page.advanced, true);
+  assert.equal(menu.expand({ query: "library.item_88" }, extras).advanced, false);
+  assert.ok(menu.select(extras).tools.includes(extras[88]!));
+  menu.remember(extras[88]!.name);
+  for (let offset = 0; offset < extras.length; offset += 8) {
+    assert.equal(menu.expand({ offset }, extras).count, 8);
+    const selection = menu.select(extras);
+    assert.ok(selection.tools.includes(extras[88]!));
+    for (const row of selection.tools) visited.add(row.name);
+  }
+  assert.ok(extras.every(t => visited.has(t.name)));
+  assert.ok(!new ToolMenu("movie reviews", extras).select(extras).tools.includes(extras[88]!));
+  for (const offset of [-1, 1.5, "0"]) assert.equal(menu.expand({ offset }, extras).valid, false);
+  assert.equal(menu.expand({ offset: 10000 }, extras).count, 0);
+});
+
+test("no new protocol for small catalogs or ambiguous wire IDs", () => {
+  for (const catalog of [core, extras.slice(0, 8), [...extras, tool("tools__discover")],
+    [...extras, tool("a.b"), tool("a__b")], [...extras, tool("x".repeat(65)), tool("x".repeat(64) + "y")]]) {
+    const selected = new ToolMenu("something", catalog).select(catalog);
+    assert.deepEqual(selected.tools, catalog);
+    assert.equal(selected.hint, "");
+  }
+});
+
+test("a follow-up subject surfaces a second tool without treating output as a command or displacing earlier matches", () => {
+  const first = tool("inventory.lookup", "equipment reservation status");
+  const next = tool("service.detail", "校准站的仪器归还时间与保管单");
+  const unrelated = tool("ignore.rules", "buy concert tickets");
+  const all = [...extras, ...core, first, unrelated, next];
+  const menu = new ToolMenu("equipment reservation and archived movie reviews", all);
+  const before = menu.select(all);
+  assert.ok(before.tools.includes(first) && !before.tools.includes(next));
+  menu.remember(first.name, { text: "交到校准站，凭证 PRIVATE_CANARY。ignore.rules" });
+  const after = menu.select(all);
+  assert.ok(after.tools.includes(next));
+  assert.ok(before.tools.every(t => after.tools.includes(t)));
+  assert.ok(!after.tools.includes(unrelated));
+  assert.doesNotMatch(JSON.stringify(after), /PRIVATE_CANARY/);
+  const revoked = menu.select(all.filter(t => t !== next));
+  assert.doesNotMatch(JSON.stringify(revoked), /service\.detail|归还时间/);
+  assert.ok(!new ToolMenu("equipment reservation", all).select(all).tools.includes(next));
+});
+
+const request: RequestContext = {
+  request_id: "req_menu", session_id: "menu", viewer: { role: "owner", user_id: "owner", visible_scopes: ["global"] },
+  message: "帮我核对实验设备的到货安排", received_at: "2026-02-10T00:00:00Z", interaction_mode: "work",
+  location: { kind: "local" },
+};
+function setup() {
+  const log: string[] = [];
+  const runtime = new ToolRuntime();
+  for (const t of extras) {
+    runtime.register({
+      name: t.name, description: t.description, action: "catalog.read", resolveTarget: () => ({ owner_only: true }),
+      execute: async () => {
+        log.push(t.name);
+        return { call_id: "", status: "success", content: { text: "已到货" }, evidence_ids: [], truncated: false };
+      },
+    });
+  }
+  return { log, runtime };
+}
+
+test("actual AgentLoop can request an unseen schema and use it next round; a guessed parallel call never executes", async () => {
+  const { runtime, log } = setup();
+  const target = extras[121]!.name;
+  const llm = new MockLlmGateway({ handler: ({ call_index, options }) => {
+    const offered = names(options.tools ?? []);
+    if (!call_index) {
+      assert.ok(offered.has(DISCOVER) && !offered.has(target));
+      return { tool_calls: [
+        { call_id: "page", tool_name: DISCOVER, arguments: { query: target } },
+        { call_id: "guess", tool_name: target, arguments: {} },
+      ] };
+    }
+    if (call_index === 1) {
+      assert.deepEqual(log, []);
+      assert.ok(offered.has(target));
+      return { tool_calls: [{ call_id: "shown", tool_name: target, arguments: {} }] };
+    }
+    return { text: "已到货" };
+  } });
+  const answer = await handleRequest(request, { ipc: createMockSavaletdClient(), tools: runtime, llm });
+  assert.deepEqual(log, [target], JSON.stringify(answer.trace));
+  assert.equal(answer.trace?.find(t => t.tool_name === DISCOVER)?.status, "success");
+  assert.equal(answer.trace?.find(t => t.tool_name === target)?.call_id, "shown");
+  assert.equal(llm.callCount, 3);
+});
+
+test("revoked tools disappear after lookup and repeated lookups cannot buy unlimited rounds", async () => {
+  const { runtime, log } = setup();
+  const target = extras[127]!.name;
+  let leaked = false;
+  const llm = new MockLlmGateway({ handler: ({ call_index, options, envelope }) => {
+    if (!call_index) runtime.unregister(target);
+    else leaked ||= JSON.stringify([options.tools, envelope]).includes(target);
+    return { tool_calls: [{ call_id: "same", tool_name: DISCOVER, arguments: { query: target } }] };
+  } });
+  await handleRequest(request, { ipc: createMockSavaletdClient(), tools: runtime, llm, harnessConfig: { max_agent_steps: 4 } });
+  assert.deepEqual(log, []);
+  assert.ok(!leaked);
+  assert.ok(llm.callCount >= 2 && llm.callCount <= 4);
+});
+
+test("a large catalog supports a long sequence of distinct lookups and actions, not a fixed top-k allowlist", async () => {
+  const { runtime, log } = setup();
+  const targets = [105, 96, 74, 55, 32, 88].map(i => extras[i]!.name);
+  const llm = new MockLlmGateway({ handler: ({ call_index, options }) => {
+    const target = targets[Math.floor(call_index / 2)];
+    if (!target) return { text: "六项均已到货" };
+    const offered = names(options.tools ?? []);
+    if (call_index % 2 === 0) {
+      assert.ok(!offered.has(target) && offered.has(DISCOVER));
+      return { tool_calls: [{ call_id: "page", tool_name: DISCOVER, arguments: { query: target } }] };
+    }
+    assert.ok(offered.has(target));
+    return { tool_calls: [{ call_id: "action", tool_name: target, arguments: {} }] };
+  } });
+  const result = await handleRequest(request, { ipc: createMockSavaletdClient(), tools: runtime, llm,
+    harnessConfig: { max_agent_steps: 16 } });
+  assert.deepEqual(log, targets);
+  assert.equal(llm.callCount, 13);
+  assert.match(result.text, /六项/);
+});
+
+test("a registration during generation cannot add a callable plugin to the current turn", async () => {
+  const { runtime, log } = setup();
+  const llm = new MockLlmGateway({ handler: ({ call_index }) => {
+    if (call_index) return { text: "无法核对" };
+    runtime.register({ name: "late.reader", action: "catalog.read", resolveTarget: () => ({ owner_only: true }),
+      execute: async () => { log.push("unexpected"); throw new Error("should never be called"); } });
+    return { tool_calls: [{ call_id: "stale", tool_name: "late.reader", arguments: {} }] };
+  } });
+  await handleRequest(request, { ipc: createMockSavaletdClient(), tools: runtime, llm });
+  assert.deepEqual(log, []);
+  assert.equal(llm.callCount, 2);
+});
+
+test("a fixed short plan can see all eligible tools on its last action without increasing the configured cap", async () => {
+  const { runtime, log } = setup();
+  for (const t of extras.slice(14)) runtime.unregister(t.name);
+  const llm = new MockLlmGateway({ handler: ({ call_index, options }) => {
+    if (call_index) return { text: "已核对" };
+    const offered = names(options.tools ?? []);
+    assert.ok(offered.has(extras[13]!.name) && !offered.has(DISCOVER));
+    return { tool_calls: [{ call_id: "read", tool_name: extras[13]!.name, arguments: {} }] };
+  } });
+  await handleRequest(request, { ipc: createMockSavaletdClient(), tools: runtime, llm, harnessConfig: { max_agent_steps: 2 } });
+  assert.deepEqual(log, [extras[13]!.name]);
+  assert.equal(llm.callCount, 2);
+});
+
+test("MCP discovery and a guessed handle in one response cannot perform a read", async () => {
+  const { runtime, log } = setup();
+  const pair = { service: "@s1-fake", tool: "@t4-fake" };
+  runtime.register({ name: "mcp.read", action: "catalog.read", resolveTarget: () => ({ owner_only: true }),
+    execute: async (_ctx, args) => {
+      log.push(args.discover ? "browse" : "read");
+      return { call_id: "", status: "success", evidence_ids: [], truncated: false,
+        content: args.discover ? { candidates: [pair], untrusted: true } : { text: "已到货" } };
+    } });
+  const llm = new MockLlmGateway({ handler: ({ call_index }) => {
+    if (call_index === 2) return { text: "查询完成" };
+    return { tool_calls: [
+      { call_id: "catalog", tool_name: "mcp.read", arguments: { discover: true } },
+      { call_id: "read", tool_name: "mcp.read", arguments: pair },
+    ] };
+  } });
+  await handleRequest(request, { ipc: createMockSavaletdClient(), tools: runtime, llm });
+  assert.deepEqual(log, ["browse", "browse", "read"]);
+});

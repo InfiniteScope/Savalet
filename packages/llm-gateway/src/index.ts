@@ -88,7 +88,7 @@ export interface GatewayRequestOptions {
   tool_choice?: "auto" | "none";
   temperature?: number;
   reasoning_effort?: ReasoningEffort;
-  /** Only for bounded extraction requests on the official DeepSeek API. */
+  /** Only for bounded extraction on endpoints supporting an explicit opt-out. */
   disable_thinking?: boolean;
   signal?: AbortSignal;
   /** 传入后启用真实 SSE 流式输出，逐块回调思考过程与正文。 */
@@ -1029,6 +1029,12 @@ export class OpenAiCompatibleGateway implements LlmGateway {
     const effort = options.reasoning_effort;
     if (options.disable_thinking && new URL(this.endpoint).origin === "https://api.deepseek.com") {
       requestBody.thinking = { type: "disabled" };
+    } else if (options.disable_thinking && /^(?:library\/)?qwen3(?::|$)/i.test(model) &&
+        /^(?:localhost|127\.0\.0\.1|\[::1\])$/.test(new URL(this.endpoint).hostname)) {
+      // Local Ollama can consume the entire extraction budget on reasoning
+      // before it starts the JSON. A prompt suffix alone isn't sufficient.
+      requestBody.reasoning_effort = "none";
+      requestBody.response_format = { type: "json_object" };
     } else if (effort && effort !== "auto" && this.config.model_capabilities?.[model]?.reasoning === true) {
       requestBody.reasoning_effort = effort;
     }

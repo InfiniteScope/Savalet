@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { fetchAdminPlugins, patchAdminPlugin } from "../lib/api.ts";
 import { pluginGuide } from "../lib/plugin-guide.ts";
 import { LocalExtensions } from "./LocalExtensions.tsx";
+import { VendorPlugins } from "./VendorPlugins.tsx";
 import type { UiLanguage } from "../lib/theme.ts";
 import type { AdminPluginView, AdminPluginsPayload } from "../lib/types.ts";
 import {
@@ -26,8 +27,35 @@ const icons: Record<string, typeof BookIcon> = {
   "desktop-verifier": WrenchIcon,
 };
 
-export function PluginsSettingsPanel({
-  language, local, onPluginsChanged, onPluginExample, onOpenTerminal,
+export type PluginPage = "official" | "vendor" | "extensions";
+
+export function pluginPageFor(setting?: string): PluginPage {
+  return setting === "vendor" || setting === "extensions" ? setting : "official";
+}
+
+export function PluginsSettingsPanel(props: PluginsSettingsPanelProps & {
+  page: PluginPage;
+  onPageChange: (page: PluginPage) => void;
+}) {
+  const en = props.language === "en";
+  const page = props.local ? props.page : "official";
+  const pages = [
+    ["official", en ? "Built-in plugins" : "官方插件"],
+    ["vendor", en ? "My plugins" : "我的插件"],
+    ["extensions", en ? "Skills and MCP" : "技能与 MCP"],
+  ] as const;
+  return <div className="v2-plug-panel">
+    {props.local && <div className="sv-plugin-pages" role="group" aria-label={en ? "Plugin groups" : "插件分类"}>
+      {pages.map(([id, label]) => <button key={id} type="button" aria-pressed={page === id}
+        onClick={() => { if (page !== id) props.onPageChange(id); }}>{label}</button>)}
+    </div>}
+    {page === "extensions" ? <LocalExtensions en={en} /> :
+      page === "vendor" ? <VendorPlugins en={en} /> : <OfficialPlugins {...props} />}
+  </div>;
+}
+
+function OfficialPlugins({
+  language, onPluginsChanged, onPluginExample, onOpenTerminal,
 }: PluginsSettingsPanelProps) {
   const en = language === "en";
   const [data, setData] = useState<AdminPluginsPayload | null>(null);
@@ -106,13 +134,12 @@ export function PluginsSettingsPanel({
   ) : <p className="v2-empty-hint" role="status">{en ? "Loading plugins…" : "正在读取插件…"}</p>;
 
   return (
-    <div className="v2-plug-panel" data-settings-draft={pending ? "saving" : undefined} onKeyDown={event => {
+    <div className="v2-plug-panel" data-setting="official" data-settings-draft={pending ? "saving" : undefined} onKeyDown={event => {
       if (event.key !== "Escape" || event.nativeEvent.isComposing || (!confirmStop && !removing)) return;
       event.preventDefault();
       event.stopPropagation();
       cancel();
     }}>
-      {local && data.deployment_mode === "local" && <LocalExtensions en={en} />}
       {(["knowledge", "desktop", "restore"] as const).map(group => {
         const desktop = group === "desktop";
         const items = data.plugins.filter(p => group === "restore" ? p.reinstallable :
