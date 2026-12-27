@@ -376,6 +376,152 @@ test("saved embedding models survive restart, but changing deployment to offline
   assert.equal(create().getActiveEmbeddingTarget().api_key, "");
 });
 
+test("weight changes bind one server-issued revision and invalidate parallel and in-flight tickets", async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "savalet-embedding-weights-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const file_path = join(cwd, "models.json");
+  const request = { protocol: "openai" as const, base_url: "http://localhost:11434/v1", model_id: "same", dimensions: 2 };
+  const mark = { ...request, mark_weights_changed: true, expected_weights_revision: null };
+  const stale = { code: "EMBEDDING_TEST_STALE" };
+  const wait = Promise.withResolvers<void>();
+  const probes: Record<string, unknown>[] = [];
+  let hold = false;
+  let time = Date.now();
+  const create = () => createModelRegistryStore({
+    file_path, config: normalizeAppConfig({}, {}), env: {}, now: () => time,
+    fetch_impl: async (_, init) => {
+      probes.push(JSON.parse(String(init?.body)));
+      if (hold) await wait.promise;
+      return Response.json({ data: [{ embedding: [1, 0] }] });
+    },
+  });
+  const reg = create();
+  await assert.rejects(reg.testEmbedding(mark), stale);
+  const old = await reg.saveEmbedding(request);
+  const staleStore = create();
+  const oldSpace = embeddingRuntime(old);
+  const normal = await reg.testEmbedding(request);
+  const a = await reg.testEmbedding(mark);
+  const b = await reg.testEmbedding(mark);
+  assert.match(a.weights_revision!, /^[a-f0-9]{32}$/);
+  assert.notEqual(a.weights_revision, b.weights_revision);
+  assert.equal(a.changes_index, true);
+  assert.equal(reg.getActiveEmbeddingTarget().weights_revision, undefined);
+  const save = { ...mark, weights_revision: a.weights_revision, test_token: a.test_token };
+  await assert.rejects(reg.saveEmbedding({ ...save, weights_revision: b.weights_revision }), stale);
+  await assert.rejects(reg.saveEmbedding({ ...save, test_token: normal.test_token }), stale);
+  await assert.rejects(reg.saveEmbedding({ ...request, weights_revision: a.weights_revision }), stale);
+  await assert.rejects(reg.testEmbedding({ ...mark, model_id: "other" }), stale);
+  hold = true;
+  const slow = reg.testEmbedding(request);
+  const slowSave = reg.saveEmbedding(request);
+  const changed = await reg.saveEmbedding(save);
+  hold = false;
+  wait.resolve();
+  await Promise.all([assert.rejects(slow, stale), assert.rejects(slowSave, stale)]);
+  assert.notDeepEqual(embeddingRuntime(changed), oldSpace);
+  assert.equal(changed.weights_revision, a.weights_revision);
+  const count = probes.length;
+  await assert.rejects(reg.saveEmbedding({ ...request, test_token: normal.test_token }), stale);
+  await assert.rejects(reg.saveEmbedding({ ...mark, weights_revision: b.weights_revision, test_token: b.test_token }), stale);
+  await assert.rejects(reg.saveEmbedding(save), stale);
+  assert.equal(probes.length, count);
+  assert.throws(() => staleStore.updateRouting({ smart_routing_enabled: false }), stale);
+  const reopened = create();
+  assert.equal(reopened.getActiveEmbeddingTarget().weights_revision, changed.weights_revision);
+  assert.equal((await reopened.testEmbedding(request)).changes_index, false);
+  await reopened.saveEmbedding({ protocol: "disabled" });
+  await reopened.saveEmbedding({ ...request, model_id: "other" });
+  const restored = await create().saveEmbedding({ ...request, base_url: request.base_url + "/embeddings" });
+  assert.equal(restored.weights_revision, changed.weights_revision);
+  const test = create();
+  const next = { ...mark, base_url: restored.base_url, expected_weights_revision: restored.weights_revision };
+  const second = await test.testEmbedding(next);
+  time += 11 * 60_000;
+  await assert.rejects(test.saveEmbedding({ ...next, weights_revision: second.weights_revision, test_token: second.test_token }), stale);
+  assert.ok(probes.every(body => Object.keys(body).sort().join() === "dimensions,input,model"));
+  assert.ok(probes.every(body => body.model === "same" || body.model === "other"));
+});
+
+test("Gemini rotation is local metadata, survives key changes and does not reuse conflicting state", async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "savalet-embedding-gemini-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const file_path = join(cwd, "models.json");
+  const request = { protocol: "gemini" as const, base_url: "https://fixture.invalid/v1beta",
+    model_id: "models/fixture", api_key: "fixture-key", dimensions: 2 };
+  const calls: string[] = [];
+  const open = () => createModelRegistryStore({
+    file_path, config: normalizeAppConfig({}, {}), env: {},
+    fetch_impl: async (url, init) => {
+      calls.push(String(url));
+      assert.deepEqual(Object.keys(JSON.parse(String(init?.body))).sort(), ["content", "outputDimensionality"]);
+      return Response.json({ embedding: { values: [1, 0] } });
+    },
+  });
+  const store = open();
+  const before = await store.saveEmbedding(request);
+  const mark = { ...request, expected_weights_revision: null, mark_weights_changed: true };
+  const tested = await store.testEmbedding(mark);
+  const accept = { ...mark, weights_revision: tested.weights_revision, test_token: tested.test_token };
+  await assert.rejects(store.saveEmbedding({ ...accept, api_key: "new-key" }), { code: "EMBEDDING_TEST_STALE" });
+  const after = await store.saveEmbedding(accept);
+  assert.notDeepEqual(embeddingRuntime(before), embeddingRuntime(after));
+  const keyOnly = await store.saveEmbedding({ ...request, api_key: "new-key" });
+  assert.deepEqual(embeddingRuntime(keyOnly), embeddingRuntime(after));
+  assert.deepEqual(calls, Array(3).fill("https://fixture.invalid/v1beta/models/fixture:embedContent"));
+  const damaged = JSON.parse(readFileSync(file_path, "utf8"));
+  damaged.embedding.weights_revision = "0".repeat(32);
+  writeFileSync(file_path, JSON.stringify(damaged));
+  assert.equal(open().getActiveEmbeddingTarget().protocol, "disabled");
+});
+
+test("marking new weights on the same endpoint needs a direct owner, matching receipt and explicit save", async t => {
+  const cwd = mkdtempSync(join(tmpdir(), "savalet-weights-api-"));
+  const env = { SAVALET_OWNER_TOKEN: "local-owner-test" };
+  const config = normalizeAppConfig({ deployment: { mode: "local" }, local_admin: { enabled: true } }, env);
+  const ipc = fakeIpc();
+  const applied: unknown[] = [];
+  ipc.configureIndex = async ({ embedding }) => {
+    if (embedding) applied.push(embedding);
+    return { ok: true, embedding, applied_workspaces: 0 };
+  };
+  let probes = 0;
+  const server = await createSavaletServer({
+    config, ipc, env, cwd, agent_home_dir: cwd, model_fetch_impl: async () => {
+      probes++;
+      return Response.json({ data: [{ embedding: [1, 0] }] });
+    },
+  });
+  await server.listen(0, "127.0.0.1");
+  t.after(async () => { await server.close(); rmSync(cwd, { recursive: true, force: true }); });
+  const send = (body: object, test = false, headers = {}) => fetch(
+    server.url + "/api/admin/models/embedding" + (test ? "/test" : ""), {
+      method: test ? "POST" : "PUT", body: JSON.stringify(body),
+      headers: { "content-type": "application/json", authorization: "Bearer " + env.SAVALET_OWNER_TOKEN, ...headers },
+    });
+  const opts = { protocol: "openai", base_url: "http://localhost:11434/v1", model_id: "same" };
+  assert.equal((await send(opts)).status, 200);
+  const mark = { ...opts, mark_weights_changed: true, expected_weights_revision: null };
+  for (const denied of [{ authorization: "Bearer other" }, { "x-forwarded-for": "127.0.0.1" },
+    { via: "loopback" }, { origin: "https://other.invalid" }]) {
+    assert.equal((await send(mark, true, denied)).status, 403);
+  }
+  assert.equal((await send(mark)).status, 409);
+  assert.equal(probes, 1);
+  const tested = await (await send(mark, true)).json();
+  assert.equal(tested.changes_index, true);
+  assert.equal(applied.length, 1);
+  const save = { ...mark, weights_revision: tested.weights_revision, test_token: tested.test_token };
+  assert.equal((await send(save, false, { forwarded: "for=localhost" })).status, 403);
+  const response = await (await send(save)).json();
+  assert.deepEqual([response.changed, response.applied], [true, true]);
+  assert.equal(response.registry.embedding.weights_revision, tested.weights_revision);
+  assert.equal(response.embedding.weights_revision, tested.weights_revision);
+  assert.notDeepEqual(applied[0], applied[1]);
+  assert.equal((await send(save)).status, 409);
+  assert.equal(probes, 2);
+});
+
 test("only the owner sees scoped embedding counts and only an exact daemon acknowledgement confirms the change", async t => {
   const cwd = mkdtempSync(join(tmpdir(), "savalet-embedding-status-"));
   const env = { SAVALET_OWNER_TOKEN: "fixture-owner-token" };

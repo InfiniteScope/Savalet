@@ -10,6 +10,8 @@ import { forProfileTask, scoreProfileTargets } from "./semantic.ts";
 import { selectTaskContext, selectTaskPreferences } from "./task-profile.ts";
 import { behaviorSuggestions } from "./behavior.ts";
 import { createUserProfileService } from "./service.ts";
+import { sameBehaviorModel } from "./behavior-clusters.ts";
+import { evidenceModel } from "./behavior-ledger.ts";
 
 const task = { user_id: "u", query: "如何理解多语言文本表示？", scopes: ["global"], domain: null };
 const endpoint = { url: "http://127.0.0.1:11434/v1/embeddings", model: "test", dimensions: 2 };
@@ -47,6 +49,14 @@ test("task embeddings compare the trigger, cache approved inputs, and never tran
   await selectTaskContext(items, task, { ...endpoint, url: "https://example.com/v1/embeddings" }, fake);
   await selectTaskContext(items, task, { ...endpoint, url: "http://127.0.0.1@evil.test/embeddings" }, fake);
   assert.equal(seen.length, 2);
+  const changed = { ...endpoint, weights_revision: "a".repeat(32) };
+  assert.notEqual(evidenceModel(endpoint), evidenceModel(changed));
+  assert.equal(sameBehaviorModel(() => changed, endpoint), false);
+  assert.equal(sameBehaviorModel(() => changed, { ...changed }), true);
+  await selectTaskContext(items, task, changed, fake);
+  assert.deepEqual(seen[2], seen[0]);
+  await selectTaskContext(items, task, changed, fake);
+  assert.equal(seen[3]!.length, 1);
 });
 
 test("less certain paraphrases need separation from other possible topics", async () => {

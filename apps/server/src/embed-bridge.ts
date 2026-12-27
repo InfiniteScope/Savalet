@@ -237,12 +237,12 @@ export function createEmbeddingBridgeServer(
         sendJson(res, 400, { error: "INVALID_INPUT" });
         return;
       }
-      const active = resolveTarget();
+      const active = { ...resolveTarget() };
       if (active.protocol === "local_hash" || active.protocol === "disabled") {
         sendJson(res, 503, { error: active.protocol === "disabled" ? "EMBED_DISABLED" : "EMBED_LOCAL_HASH_ONLY" });
         return;
       }
-      const space = embeddingSpaceId(active.protocol, active.base_url, active.model_id);
+      const space = embeddingSpaceId(active.protocol, active.base_url, active.model_id, active.weights_revision);
       const isLocalLoopbackUpstream = isLoopbackUrl(active.base_url);
       if ((options.require_binding || body.space_id !== undefined) &&
           (body.space_id !== space || body.dimensions !== active.dimensions ||
@@ -273,11 +273,23 @@ export function createEmbeddingBridgeServer(
       res.once("close", cancel);
       const preservePartial = Boolean(batchInputs && purpose === "document" && options.require_binding &&
         options.partial_batch_token && req.headers["x-savalet-partial-v1"] === options.partial_batch_token);
+      const stillCurrent = () => {
+        const current = resolveTarget();
+        return current.protocol === active.protocol && current.base_url === active.base_url &&
+          current.model_id === active.model_id && current.dimensions === active.dimensions &&
+          current.weights_revision === active.weights_revision;
+      };
       try {
         const input = isSingle
           ? prepareEmbeddingInput(body.input as string, purpose, active.model_id)
           : batchInputs!.map(text => prepareEmbeddingInput(text, purpose, active.model_id));
-        const vectors = await embedWithFallback(active, input, fetchImpl, controller.signal, preservePartial);
+        // A weight switch during a batch must also stop any not-yet-issued fallback calls.
+        const boundFetch: typeof fetch = (url, init) => {
+          if (!stillCurrent()) throw new Error("EMBEDDING_MODEL_CHANGED");
+          return fetchImpl(url, init);
+        };
+        const vectors = await embedWithFallback(active, input, boundFetch, controller.signal, preservePartial);
+        if (!stillCurrent()) return sendJson(res, 409, { error: "EMBEDDING_MODEL_CHANGED" });
         const first = vectors[0]!;
         if (first.length !== active.dimensions) {
           throw new Error(`向量维度不匹配，当前配置 ${active.dimensions}，服务返回 ${first.length}。请重新测试并保存模型。`);
@@ -310,6 +322,7 @@ export function createEmbeddingBridgeServer(
             return;
           }
         }
+        if (!stillCurrent()) return sendJson(res, 409, { error: "EMBEDDING_MODEL_CHANGED" });
         if (partial) {
           sendJson(res, 200, {
             object: "list", space_id: space, dimensions: active.dimensions,

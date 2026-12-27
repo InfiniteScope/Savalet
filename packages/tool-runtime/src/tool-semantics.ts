@@ -148,8 +148,8 @@ export class ToolDiscovery {
   constructor(options: ToolDiscoveryOptions) {
     this.options = { ...options, endpoint: { ...options.endpoint } };
     this.cache = options.cache ?? new ToolVectorCache();
-    const { url, model, dimensions } = options.endpoint;
-    this.space = digest(JSON.stringify([options.owner, url, model, dimensions]));
+    const { url, model, dimensions, weights_revision } = options.endpoint;
+    this.space = digest(JSON.stringify([options.owner, url, model, dimensions, ...(weights_revision ? [weights_revision] : [])]));
   }
 
   /** A substring of a URL, key or code block isn't a separate user request. */

@@ -21,7 +21,8 @@ export type BehaviorModel = () => SqliteEmbeddingEndpoint | null | undefined;
 export function sameBehaviorModel(get: BehaviorModel, original: SqliteEmbeddingEndpoint) {
   const now = get();
   return !!now && !!localEmbeddingUrl(now) && now.url === original.url &&
-    now.model === original.model && now.dimensions === original.dimensions;
+    now.model === original.model && now.dimensions === original.dimensions &&
+    now.weights_revision === original.weights_revision;
 }
 
 // Work only inside the authorized, redacted review window. An omitted condition

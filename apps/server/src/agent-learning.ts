@@ -101,7 +101,8 @@ export function createAgentLearning(options: Options) {
       const viewer = options.context().viewer;
       if (viewer.role !== "owner") return;
       return historyDigest(JSON.stringify([client, viewer.user_id, state.location_id, state.source_epoch,
-        state.review.epoch, model.id, endpoint.url, endpoint.model, endpoint.dimensions]));
+        state.review.epoch, model.id, endpoint.url, endpoint.model, endpoint.dimensions,
+        ...(endpoint.weights_revision ? [endpoint.weights_revision] : [])]));
     } catch { return; }
   }
   function binding(client: Client, state: Consent, data?: Result): BehaviorScope | undefined {

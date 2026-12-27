@@ -35,6 +35,40 @@ test("a managed bridge refuses another model's documents before invoking any ups
   assert.equal(sent, 1);
 });
 
+test("a managed bridge rejects stale weights before, during and after a provider call", async t => {
+  const target = { ...local, weights_revision: "a".repeat(32) };
+  const space = () => embeddingSpaceId(target.protocol, target.base_url, target.model_id, target.weights_revision);
+  const requests: object[] = [];
+  const bridge = createEmbeddingBridgeServer({
+    config: normalizeAppConfig({}, {}), require_binding: true, resolve_embedding: () => target,
+    fetch_impl: async (_, init) => {
+      const body = JSON.parse(String(init?.body));
+      requests.push(body);
+      if (Array.isArray(body.input)) {
+        target.weights_revision = "c".repeat(32);
+        return Response.json({}, { status: 415 });
+      }
+      target.weights_revision = "b".repeat(32);
+      return Response.json({ data: [{ embedding: [1, 0] }] });
+    },
+  });
+  await bridge.listen(0, "127.0.0.1");
+  t.after(() => bridge.close());
+  const send = (space_id: string, input: string | string[] = "item") => fetch(bridge.endpoint!, {
+    method: "POST", body: JSON.stringify({ input, space_id, dimensions: 2, local: true }),
+  });
+  const first = space();
+  assert.equal((await send(embeddingSpaceId(local.protocol, local.base_url, local.model_id))).status, 409);
+  assert.equal(requests.length, 0);
+  assert.equal((await send(first)).status, 409); // call completed after the weights changed
+  assert.equal((await send(first)).status, 409); // no old caller can emit a new request
+  assert.equal((await send(space())).status, 200);
+  assert.equal((await send(space(), ["a", "b"])).status, 409); // no split after a change
+  assert.deepEqual(requests, ["item", "item", ["a", "b"]].map(input => ({
+    model: local.model_id, dimensions: 2, input,
+  })));
+});
+
 test("batch authentication failures, outages, quota and invalid results do not fan out", async () => {
   for (const status of [200, 401, 403, 402, 429, 500, 502, 503]) {
     let count = 0;

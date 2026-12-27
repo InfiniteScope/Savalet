@@ -54,6 +54,12 @@ test("only label vectors are reused, keyed by owner, endpoint, model and content
   await turn("A").score(message, [items[0]!, { ...items[1]!, description: "Subtitles" }]);
   assert.equal(calls.length, 9);
   assert.deepEqual(calls[8], ["Subtitles (media.cc)"]);
+  const revised = () => new ToolDiscovery({ owner: "A", cache, fetchImpl: mock(calls),
+    endpoint: { ...endpoint, model: "tiny", weights_revision: "1".repeat(32) } });
+  await revised().score(message, items);
+  assert.equal(calls.length, 11);
+  await revised().score(message, items);
+  assert.equal(calls.length, 12);
   assert.doesNotMatch(JSON.stringify(cache), /Subtitles|开会|media\.cc/);
 });
 

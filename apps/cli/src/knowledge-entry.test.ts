@@ -70,6 +70,7 @@ test("CLI and stdio profile reads follow the configured loopback model and indep
     const { model, input } = JSON.parse(body);
     assert.equal(req.headers.authorization, undefined);
     assert.doesNotMatch(body, /先列工具|mock-secret/);
+    assert.doesNotMatch(body, /weights_revision|a{32}/);
     sent.push(model + " " + req.url);
     res.end(JSON.stringify({ embeddings: input.map((x: string) => /园艺|浇一次水/.test(x) ? [1, 0] : [0, 1]) }));
   });
@@ -111,6 +112,12 @@ test("CLI and stdio profile reads follow the configured loopback model and indep
     version: 1, providers: [], llm_models: [], embedding: { source: "user", protocol: "openai",
       base_url: base + "/v1", model_id: "saved-model", dimensions: 2, api_key: "mock-secret" },
   }));
+  await verify("saved-model /v1/embeddings");
+  writeFileSync(join(home, env.SAVALET_MODELS_PATH), JSON.stringify({
+    version: 1, providers: [], llm_models: [], embedding: { source: "user", protocol: "openai",
+      base_url: base + "/v1", model_id: "saved-model", dimensions: 2, weights_revision: "a".repeat(32) },
+  }));
+  assert.equal((await createDefaultCliRuntime({ cwd: home, env })).deps.profile_embedding?.weights_revision, "a".repeat(32));
   await verify("saved-model /v1/embeddings");
   writeFileSync(join(home, env.SAVALET_RAG_SETTINGS_PATH), JSON.stringify({ retrieval: { preference_embedding_enabled: false } }));
   await verify(null);

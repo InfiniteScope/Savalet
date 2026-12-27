@@ -58,6 +58,8 @@ export interface SqliteEmbeddingEndpoint {
   /** 本机 Ollama（`/api/embed` 或 `/v1/embeddings`）或 OpenAI 兼容 `/embeddings` 地址。 */
   url: string;
   model: string;
+  /** Local vector space identity only. Never send this field to the model. */
+  weights_revision?: string;
   dimensions?: number;
   api_key?: string;
   /** 单次查询向量化超时，默认 1500ms；超时平滑降级纯词法，不阻塞主链路。 */
@@ -1230,10 +1232,11 @@ export function createSqliteReadonlySavaletdClient(
       // Check compatibility inside the requested scope before sending a query. Never hold a DB lock across fetch.
       let queryVector: Float32Array | null = null;
       let spaceId = "";
-      const endpoint = mode !== "lexical" ? options.embedding : null;
+      const configured = mode !== "lexical" ? options.embedding : null;
+      const endpoint = configured && { ...configured };
       if (endpoint && (endpoint.dimensions === undefined || validDimensions(endpoint.dimensions))) {
         try {
-          spaceId = embeddingSpaceId("openai", endpoint.url, endpoint.model);
+          spaceId = embeddingSpaceId("openai", endpoint.url, endpoint.model, endpoint.weights_revision);
         } catch {
           // Malformed optional endpoint. Local lexical search is still usable.
         }
@@ -1242,6 +1245,11 @@ export function createSqliteReadonlySavaletdClient(
           return filter && db.prepare(`SELECT 1 ${filter.sql} LIMIT 1`).get(...filter.args);
         })) {
           queryVector = await fetchQueryEmbedding(endpoint, query, fetchImpl);
+          const current = options.embedding;
+          if (!current || current.url !== endpoint.url || current.model !== endpoint.model ||
+              current.dimensions !== endpoint.dimensions || current.weights_revision !== endpoint.weights_revision) {
+            queryVector = null;
+          }
         }
       }
 
@@ -1737,7 +1745,7 @@ export function createResilientSavaletdClient(
     });
   const sqliteClient = createSqliteReadonlySavaletdClient({
     sqlite_path: options.sqlite_path,
-    ...(options.embedding ? { embedding: options.embedding } : {}),
+    get embedding() { return options.embedding ?? null; },
     ...(options.fetch_impl ? { fetch_impl: options.fetch_impl } : {}),
   });
   const retryMs =

@@ -96,6 +96,7 @@ async function scoreBatch(
   if (texts.length > MAX_CACHE || (!userId && texts.length > capacity)) return [];
   const key = (text: string) => createHash("sha256").update(JSON.stringify([
     userId, endpoint.url, endpoint.model, endpoint.dimensions, text,
+    ...(endpoint.weights_revision ? [endpoint.weights_revision] : []),
   ])).digest("hex");
   const vectors = new Map<string, Float32Array>();
   const keys = new Map<string, string>();

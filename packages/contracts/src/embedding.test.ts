@@ -3,7 +3,35 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { embeddingDefaults, profileEmbeddingEndpoint, readProfileEmbeddingEndpoint } from "./embedding.ts";
+import { discoverLoopbackEmbeddingEndpoint, embeddingDefaults, embeddingSpaceId, profileEmbeddingEndpoint, readProfileEmbeddingEndpoint } from "./embedding.ts";
+
+test("only explicitly marked weights change the existing embedding identity", t => {
+  const url = "http://127.0.0.1:11434/v1";
+  const previous = embeddingSpaceId("openai", url, "alpha");
+  assert.equal(previous, "ac8df702e82660b907c390a8d90ffd46");
+  const revision = "a".repeat(32);
+  const changed = embeddingSpaceId("openai", url, "alpha", revision);
+  assert.notEqual(previous, changed);
+  assert.equal(changed, embeddingSpaceId("openai", url + "/embeddings/", "alpha", revision));
+  assert.notEqual(changed, embeddingSpaceId("openai", url, "alpha", "b".repeat(32)));
+  assert.notEqual(changed, embeddingSpaceId("gemini", url, "alpha", revision));
+  assert.throws(() => embeddingSpaceId("openai", url, "alpha", ""));
+  const root = mkdtempSync(join(tmpdir(), "weights-coordinates-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const models = join(root, "custom-registry.json");
+  for (const weights_revision of [undefined, revision, "b".repeat(32), "bad", null]) {
+    writeFileSync(models, JSON.stringify({ version: 1, providers: [], llm_models: [],
+      embedding_revisions: { [previous]: revision },
+      embedding: { protocol: "openai", base_url: url, source: "user", model_id: "alpha", dimensions: 2,
+        weights_revision, api_key: "private" } }));
+    const knowledge = discoverLoopbackEmbeddingEndpoint(root, models);
+    const profile = readProfileEmbeddingEndpoint(models, embeddingDefaults({ provider: "loopback_http" }, {}));
+    assert.deepEqual(knowledge, profile);
+    if (weights_revision === undefined || weights_revision === revision) {
+      assert.deepEqual(profile, { url: url + "/embeddings", model: "alpha", dimensions: 2, timeout_ms: 1500, weights_revision: revision });
+    } else assert.equal(profile, null);
+  }
+});
 
 test("profile endpoint projection only exposes keyless loopback coordinates", () => {
   const model = { protocol: "openai", model_id: "test", dimensions: 3, api_key: "fixture-secret" };

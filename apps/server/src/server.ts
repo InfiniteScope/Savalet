@@ -113,7 +113,7 @@ import {
   type NotePatchArgs,
   type ResearchAgentServices,
 } from "@savalet/plugin-research-agent";
-import { localSemanticEndpoint, profileEmbeddingEndpoint } from "@savalet/contracts/embedding";
+import { localSemanticEndpoint, profileEmbeddingEndpoint, validWeightsRevision } from "@savalet/contracts/embedding";
 import { ToolDiscovery, ToolVectorCache } from "@savalet/tool-runtime";
 import {
   createContextBriefHttpHandler,
@@ -2632,7 +2632,8 @@ export async function createSavaletServer(
         if (serverClosed) return false;
         const current = modelRegistry.getActiveEmbeddingTarget();
         return !current.api_key && current.protocol === modelForTools.protocol && current.base_url === modelForTools.base_url &&
-          current.model_id === modelForTools.model_id && current.dimensions === modelForTools.dimensions;
+          current.model_id === modelForTools.model_id && current.dimensions === modelForTools.dimensions &&
+          current.weights_revision === modelForTools.weights_revision;
       },
     }) : undefined;
     const activeBaseLlm =
@@ -3177,6 +3178,24 @@ export async function createSavaletServer(
     if (deployment.mode === "local" && isDirectLoopback(req)) return true;
     sendFailure(res, 403, "ACTION_FORBIDDEN");
     return false;
+  }
+
+  // Called only after requireOwner. An ordinary model edit never supplies an
+  // arbitrary space tag. Rotating a space also requires a direct local request.
+  function embeddingRevisionRequest(req: IncomingMessage, body: Record<string, unknown>, saving: boolean) {
+    if ((body.mark_weights_changed === undefined || body.mark_weights_changed === false) &&
+        body.weights_revision === undefined && body.expected_weights_revision === undefined) return {};
+    if (deployment.mode !== "local" || !isLocalExtensionRequest(req)) {
+      throw new ModelRegistryError(403, "ACTION_FORBIDDEN", "请在本机设置中标记模型权重变更");
+    }
+    const expected = body.expected_weights_revision;
+    if (body.mark_weights_changed !== true || (expected !== null && !validWeightsRevision(expected)) ||
+        (saving ? !validWeightsRevision(body.weights_revision) || typeof body.test_token !== "string"
+          : body.weights_revision !== undefined)) {
+      throw new ModelRegistryError(409, "EMBEDDING_TEST_STALE", "请刷新设置并重新测试向量模型");
+    }
+    return { mark_weights_changed: true, expected_weights_revision: expected,
+      ...(saving && validWeightsRevision(body.weights_revision) ? { weights_revision: body.weights_revision } : {}) };
   }
 
   function requireDesktopAdmin(req: IncomingMessage, res: ServerResponse, pluginId?: string): boolean {
@@ -7265,6 +7284,7 @@ export async function createSavaletServer(
       }
       try {
         const result = await modelRegistry.testEmbedding({
+          ...embeddingRevisionRequest(req, body.value, false),
           protocol: body.value.protocol as EmbeddingProtocol,
           ...(typeof body.value.base_url === "string" ? { base_url: body.value.base_url } : {}),
           ...(typeof body.value.api_key === "string" ? { api_key: body.value.api_key } : {}),
@@ -7305,6 +7325,7 @@ export async function createSavaletServer(
       try {
         const previous = embeddingRuntime(modelRegistry.getActiveEmbeddingTarget());
         const saved = await modelRegistry.saveEmbedding({
+          ...embeddingRevisionRequest(req, body.value, true),
           protocol: body.value.protocol as EmbeddingProtocol,
           ...(typeof body.value.provider_name === "string"
             ? { provider_name: body.value.provider_name }

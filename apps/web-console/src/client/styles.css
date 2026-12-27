@@ -8377,6 +8377,26 @@ select:disabled { opacity: .6; cursor: not-allowed; }
   margin: 0;
 }
 
+.mc-weight-change {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  cursor: pointer;
+  color: var(--ink-muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.mc-weight-change input {
+  flex: 0 0 auto;
+  margin: 0;
+  accent-color: var(--accent-teal);
+}
+
+.mc-embed-form .v2-mc-form-actions {
+  flex-wrap: wrap;
+}
+
 .mc-embed-form .v2-seg-pills {
   flex-wrap: wrap;
   min-width: 0;

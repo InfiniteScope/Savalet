@@ -1164,6 +1164,7 @@ export function SettingsModal({
             {resolvedTab === "models" && canManage && modelRegistry ? (
               <ModelConfigPanel
                 registry={modelRegistry}
+                localOwner={local}
                 onRegistryUpdated={onModelRegistryUpdated}
                 partitions={partitions}
                 ragSettings={ragSettings}

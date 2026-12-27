@@ -100,7 +100,7 @@ export function EmbeddingStatusCard({ en, saved, partitions, onOpenPartition }: 
         <details className="mc-index-details">
           <summary>{stale ? tr(`${format(stale)} 条向量已跳过 · 查看受影响分区`, `Skipped vectors (${format(stale)}) · View affected partitions`) : tr("按分区查看", "View by partition")}</summary>
           {stale > 0 && <p className="v2-mc-hint">
-            {tr("其他模型或旧版未标记的片段仍支持关键词检索。要更新向量，请进入分区，检查向量开关后选择“全量重建索引”。远程模型可能产生费用。", "Keyword search still works for older or incompatible vectors. To update them, open the partition, check that vector indexing is enabled and rebuild the entire index. Remote models may incur charges.")}
+            {tr("跳过旧向量后仍可使用关键词检索。要更新向量，请进入分区，检查向量开关后选择“全量重建索引”。远程模型可能产生费用。", "Keyword search still works for documents with older or incompatible vectors. To update them, open the partition, check that vector indexing is enabled and rebuild the entire index. Remote models may incur charges.")}
           </p>}
           <ul>
             {groups.map(([key, group]) => (
@@ -109,7 +109,7 @@ export function EmbeddingStatusCard({ en, saved, partitions, onOpenPartition }: 
                   <strong>{group.name}</strong>
                   <div className="v2-mc-hint">
                     {tr("匹配 ", "Matching ")}{format(group.compatible)}
-                    {group.different ? tr(` · 其他模型或维度 ${format(group.different)}`, ` · Different model or dimensions ${format(group.different)}`) : ""}
+                    {group.different ? tr(` · 不同模型、权重或维度 ${format(group.different)}`, ` · Different model, weights or dimensions ${format(group.different)}`) : ""}
                     {group.unmarked ? tr(` · 未标记 ${format(group.unmarked)}`, ` · Unmarked ${format(group.unmarked)}`) : ""}
                     {group.partition?.effective_embed_enabled === false ? tr(" · 已关闭向量索引", " · Vector indexing off") :
                       group.partition?.rag_overrides?.embed_enabled === undefined &&

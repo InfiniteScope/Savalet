@@ -52,10 +52,15 @@ interface ModelCoordinates {
   model_id: unknown;
   base_url: unknown;
   dimensions?: unknown;
+  weights_revision?: unknown;
+}
+
+export function validWeightsRevision(value: unknown): value is string {
+  return typeof value === "string" && /^[a-f0-9]{32}$/.test(value);
 }
 
 /** Project only the coordinates of a loopback model. Never copy a stored key. */
-function loopbackEndpoint(emb: ModelCoordinates, profile: boolean): SqliteEmbeddingEndpoint | null {
+function loopbackEndpoint(emb: ModelCoordinates, profile: boolean, revisions?: unknown): SqliteEmbeddingEndpoint | null {
   try {
     if (emb?.protocol !== "openai" || typeof emb.model_id !== "string" || !emb.model_id.trim() ||
         typeof emb.base_url !== "string" || (emb.dimensions !== undefined && !validDimensions(emb.dimensions))) return null;
@@ -66,16 +71,25 @@ function loopbackEndpoint(emb: ModelCoordinates, profile: boolean): SqliteEmbedd
         (profile && (parsed.search || parsed.hash)) ||
         [...parsed.searchParams.keys()].some(key => /^(?:api[_-]?key|key|token|access_token)$/i.test(key))) return null;
     const url = /\/api\/embed\/?$/i.test(parsed.pathname) ? parsed.href : openAiEmbeddingUrl(parsed.href);
-    return { url, model: emb.model_id.trim(), ...(emb.dimensions ? { dimensions: emb.dimensions } : {}), timeout_ms: 1500 };
+    if (revisions !== undefined && (!revisions || typeof revisions !== "object" || Array.isArray(revisions))) return null;
+    const prior = (revisions as Record<string, unknown> | undefined)?.[embeddingSpaceId("openai", emb.base_url, emb.model_id)];
+    if (prior !== undefined && emb.weights_revision !== undefined && prior !== emb.weights_revision) return null;
+    const revision = emb.weights_revision === undefined ? prior : emb.weights_revision;
+    if (revision !== undefined && !validWeightsRevision(revision)) return null;
+    return { url, model: emb.model_id.trim(), ...(emb.dimensions ? { dimensions: emb.dimensions } : {}),
+      ...(revision ? { weights_revision: revision } : {}), timeout_ms: 1500 };
   } catch {
     return null;
   }
 }
 
 /** Knowledge retrieval retains its existing URL compatibility and index checks. */
-export function discoverLoopbackEmbeddingEndpoint(dataDir: string): SqliteEmbeddingEndpoint | null {
+export function discoverLoopbackEmbeddingEndpoint(
+  dataDir: string, modelsPath = join(dataDir, "models.json"),
+): SqliteEmbeddingEndpoint | null {
   try {
-    return loopbackEndpoint(JSON.parse(readFileSync(join(dataDir, "models.json"), "utf8"))?.embedding, false);
+    const registry = JSON.parse(readFileSync(modelsPath, "utf8"));
+    return loopbackEndpoint(registry?.embedding, false, registry?.embedding_revisions);
   } catch {
     return null;
   }
@@ -113,30 +127,37 @@ export function useSavedEmbedding(provider: string, saved: { protocol: unknown; 
 export function readProfileEmbeddingEndpoint(
   modelsPath: string, configured: ReturnType<typeof embeddingDefaults>,
 ): SqliteEmbeddingEndpoint | null {
+  let revisions: unknown;
   try {
     const registry = JSON.parse(readFileSync(modelsPath, "utf8"));
     if (registry?.version !== 1 || !Array.isArray(registry.providers) || !Array.isArray(registry.llm_models)) return null;
     const saved = registry.embedding;
+    revisions = registry.embedding_revisions;
     if (saved?.source === "user") {
       return useSavedEmbedding(configured.provider, saved) && validDimensions(saved.dimensions)
-        ? profileEmbeddingEndpoint(saved) : null;
+        ? loopbackEndpoint(saved, true, revisions) : null;
     }
     if (saved !== undefined && saved?.source !== "env_default") return null;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") return null;
   }
   if (configured.provider === "disabled" || configured.provider === "hashing") return null;
-  return profileEmbeddingEndpoint({
+  return loopbackEndpoint({
     protocol: "openai", base_url: configured.base_url, model_id: configured.model, dimensions: configured.dimensions,
-  });
+  }, true, revisions);
 }
 
 /** Public model coordinates only. Dimensions are compared independently in the index. */
-export function embeddingSpaceId(protocol: "openai" | "gemini", baseUrl: string, model: string): string {
+export function embeddingSpaceId(
+  protocol: "openai" | "gemini", baseUrl: string, model: string, revision?: string,
+): string {
   const url = new URL(baseUrl);
   const path = url.pathname.replace(/\/+$/, "").replace(protocol === "openai" ? /\/embeddings$/ : /:batchEmbedContents$/, protocol === "openai" ? "" : ":embedContent");
   const name = protocol === "gemini" ? model.trim().replace(/^models\//, "") : model.trim();
-  return createHash("sha256").update(JSON.stringify(["v1", protocol, url.origin, path, url.search, name]))
+  if (revision !== undefined && !validWeightsRevision(revision)) throw new Error("INVALID_WEIGHTS_REVISION");
+  // Untouched models must keep their original space, byte for byte.
+  const coordinates = [protocol, url.origin, path, url.search, name];
+  return createHash("sha256").update(JSON.stringify(revision ? ["v2", ...coordinates, revision] : ["v1", ...coordinates]))
     .digest("hex").slice(0, 32);
 }
 
@@ -163,6 +184,7 @@ export function unitDot(a: Float32Array, b: Float32Array): number {
 }
 
 export function localEmbeddingUrl(endpoint: SqliteEmbeddingEndpoint): URL | undefined {
+  if (endpoint.weights_revision !== undefined && !validWeightsRevision(endpoint.weights_revision)) return;
   if (endpoint.api_key || !URL.canParse(endpoint.url)) return;
   const url = new URL(endpoint.url);
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash ||

@@ -674,6 +674,7 @@ export interface LlmRoutingConfig {
 
 export interface PublicEmbeddingConfig {
   protocol: EmbeddingProtocol;
+  weights_revision?: string;
   provider_name: string;
   base_url: string;
   has_api_key: boolean;
@@ -830,6 +831,7 @@ export interface LlmTestResult {
 export interface EmbeddingTestResult {
   ok: boolean;
   changes_index?: boolean;
+  weights_revision?: string;
   protocol: EmbeddingProtocol;
   model_id: string;
   dimensions: number;

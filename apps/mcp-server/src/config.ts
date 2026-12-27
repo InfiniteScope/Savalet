@@ -146,7 +146,7 @@ function parseOptions(root: string, raw: Record<string, unknown>, env: Record<st
     sqlite_path: env.SAVALET_SQLITE_PATH?.trim()
       ? resolve(env.SAVALET_SQLITE_PATH.trim())
       : resolve(root, sqlitePath),
-    get embedding() { return discoverLoopbackEmbeddingEndpoint(dataDir); },
+    get embedding() { return discoverLoopbackEmbeddingEndpoint(dataDir, paths.models_path); },
     get profile_embedding() { return embedding && readProfileEmbeddingEndpoint(paths.models_path, embedding); },
     get retrieval() { return readRetrievalPreferences(dataDir, paths.rag_settings_path); },
     allowed_scopes: [...scopes],

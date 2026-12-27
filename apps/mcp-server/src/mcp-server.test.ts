@@ -1017,6 +1017,14 @@ test("offline embedding discovery only accepts actual loopback hosts without URL
   assert.deepEqual(await read("http://localhost/v1/?version=1", 768), {
     url: "http://localhost/v1/embeddings?version=1", dimensions: 768, model: "local", timeout_ms: 1500,
   });
+  const models = join(dataDir, "revision-models.json");
+  const config = loadMcpEnvOptions({ SAVALET_HOME: home, SAVALET_MODELS_PATH: models });
+  for (const weights_revision of ["a".repeat(32), "b".repeat(32)]) {
+    await writeFile(models, JSON.stringify({ embedding: {
+      protocol: "openai", base_url: "http://localhost/v1", model_id: "local", dimensions: 768, weights_revision,
+    } }));
+    assert.equal(config.embedding?.weights_revision, weights_revision);
+  }
 });
 
 async function makeLocalConfig(t: import("node:test").TestContext) {

@@ -11,12 +11,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ConfirmAction } from "./ActionMenu.tsx";
 import { ModelDirectory, ServicePicker } from "./ModelDirectory.tsx";
 import type { UiLanguage } from "../lib/theme.ts";
-import { findService, modelDiagnostic, modelError, providerLabel, sameService } from "../lib/model-services.ts";
+import { findService, modelDiagnostic, modelError, providerLabel, sameEmbeddingTarget, sameService, verifiedRevision } from "../lib/model-services.ts";
 import { composerModel } from "../lib/composer-choices.ts";
 import {
+  ApiError,
   clearRerankModel,
   deleteLlmModel,
-
+  fetchModelRegistry,
   saveEmbeddingModel,
   saveLlmModel,
   saveRerankModel,
@@ -45,6 +46,7 @@ export type ModelConfigSubTab = "llm" | "embedding" | "rerank" | "rag" | "recall
 
 export interface ModelConfigPanelProps {
   registry: ModelRegistrySnapshot | null;
+  localOwner: boolean;
   language: UiLanguage;
   onDiscardChanges: (leave: () => void) => void;
   onRegistryUpdated: (snapshot: ModelRegistrySnapshot) => void;
@@ -61,6 +63,7 @@ export interface ModelConfigPanelProps {
 
 export function ModelConfigPanel({
   registry,
+  localOwner,
   language,
   onDiscardChanges,
   onRegistryUpdated,
@@ -124,6 +127,11 @@ export function ModelConfigPanel({
   const [embedTestResult, setEmbedTestResult] = useState<EmbeddingTestResult | null>(null);
   const [savingEmbed, setSavingEmbed] = useState(false);
   const [embedFormError, setEmbedFormError] = useState<string | null>(null);
+  const [markWeights, setMarkWeights] = useState(false);
+  const [embedConflict, setEmbedConflict] = useState(false);
+  const [reloadPhase, setReloadPhase] = useState<"confirm" | "loading">();
+  const refreshingEmbed = reloadPhase === "loading";
+  const embedActions = useRef<HTMLDivElement>(null);
 
   // ---------- Rerank 重排表单状态 ----------
   const [rerankProviderName, setRerankProviderName] = useState(registry?.rerank?.provider_name ?? "");
@@ -140,16 +148,30 @@ export function ModelConfigPanel({
   // A connection test can finish after its model, service or key has changed.
   const revisions = useRef({ llm: 0, embed: 0, rerank: 0 });
 
-  useEffect(() => {
-    if (!registry) return;
+  function restoreEmbedding(saved: ModelRegistrySnapshot["embedding"]) {
     invalidateEmbedTest();
+    setMarkWeights(false);
     setEmbedApiKey("");
-    setEmbedProtocol(registry.embedding.protocol);
-    setEmbedProviderName(registry.embedding.provider_name);
-    setEmbedBaseUrl(registry.embedding.base_url);
-    setEmbedModelId(registry.embedding.model_id);
-    setEmbedDimensions(String(registry.embedding.dimensions || ""));
-  }, [registry?.embedding.updated_at]);
+    setEmbedProtocol(saved.protocol);
+    setEmbedProviderName(saved.provider_name);
+    setEmbedBaseUrl(saved.base_url);
+    setEmbedModelId(saved.model_id);
+    setEmbedDimensions(String(saved.dimensions || ""));
+  }
+
+  useEffect(() => {
+    if (registry) restoreEmbedding(registry.embedding);
+    return () => { revisions.current.embed++; };
+  }, [registry?.embedding.updated_at, registry?.embedding.weights_revision]);
+
+  useEffect(() => {
+    if (!localOwner && markWeights) {
+      setMarkWeights(false);
+      invalidateEmbedTest();
+    } else if (markWeights) {
+      embedActions.current?.scrollIntoView({ block: "nearest" });
+    }
+  }, [localOwner, markWeights, embedTestResult, embedFormError]);
 
   useEffect(() => {
     if (!registry?.rerank) return;
@@ -182,6 +204,7 @@ export function ModelConfigPanel({
   const invalidateEmbedTest = () => {
     revisions.current.embed++;
     setTestingEmbed(false);
+    setEmbedConflict(false);
     setEmbedTestResult(null);
     setEmbedFormError(null);
   };
@@ -330,34 +353,70 @@ export function ModelConfigPanel({
   const requestedDimension = embedDimensions.trim() ? Number(embedDimensions) : undefined;
   const validDimension = requestedDimension === undefined ||
     (Number.isInteger(requestedDimension) && requestedDimension >= 1 && requestedDimension <= 8192);
+  const embedding = registry?.embedding;
+  const canMarkWeights = !!embedding && localOwner && sameEmbeddingTarget(embedding,
+    { protocol: embedProtocol, base_url: embedBaseUrl, model_id: embedModelId });
+  const changingWeights = canMarkWeights && markWeights;
+  const testedRevision = changingWeights && embedding && embedTestResult ? verifiedRevision(embedding, embedTestResult) : undefined;
   const embeddingInput = {
     protocol: embedProtocol, model_id: localIndex ? embedProtocol : embedModelId.trim(),
     ...(!localIndex ? { base_url: embedBaseUrl.trim() } : {}),
     ...(!localIndex && embedApiKey.trim() ? { api_key: embedApiKey.trim() } : {}),
     ...(requestedDimension && embedProtocol !== "disabled" ? { dimensions: requestedDimension } : {}),
+    ...(changingWeights ? { mark_weights_changed: true as const, expected_weights_revision: embedding?.weights_revision ?? null } : {}),
+  };
+  const staleEmbedding = () => {
+    invalidateEmbedTest();
+    setEmbedConflict(true);
+    setEmbedFormError(tr("向量设置已变化或测试已过期。请刷新设置后重新测试。", "These settings changed or the test expired. Refresh and test again."));
+  };
+  const reportEmbedError = (error: unknown, fallback: string) => {
+    if (error instanceof ApiError && error.code === "EMBEDDING_TEST_STALE") return staleEmbedding();
+    invalidateEmbedTest();
+    setEmbedFormError(modelError(en, error, fallback));
+  };
+  const reloadEmbedding = async () => {
+    if (refreshingEmbed) return;
+    const revision = ++revisions.current.embed;
+    setReloadPhase("loading");
+    try {
+      const next = await fetchModelRegistry();
+      if (revision !== revisions.current.embed) return;
+      restoreEmbedding(next.embedding);
+      onRegistryUpdated(next);
+    } catch {
+      if (revision === revisions.current.embed) setEmbedFormError(tr("刷新失败。修改仍保留，请重试。", "Refresh failed. Your edits are still here. Try again."));
+    } finally {
+      setReloadPhase(undefined);
+    }
   };
   const handleTestEmbedding = async () => {
-    if (localIndex || !validDimension) return;
+    if (localIndex || !validDimension || testingEmbed || savingEmbed || refreshingEmbed) return;
     const revision = ++revisions.current.embed;
     setTestingEmbed(true);
+    setEmbedConflict(false);
     setEmbedFormError(null);
     setEmbedTestResult(null);
     try {
       const res = await testEmbeddingModel(embeddingInput);
       if (revision !== revisions.current.embed) return;
+      if (res.ok && changingWeights && (!embedding || !verifiedRevision(embedding, res))) {
+        setEmbedFormError(tr("服务未确认新的权重版本。请更新本机服务后重新测试。", "The service did not confirm a new revision. Update the local service and test again."));
+        return;
+      }
       setEmbedTestResult(res);
       if (res.ok && res.dimensions > 0) {
         setEmbedDimensions(String(res.dimensions));
       }
     } catch (err) {
-      if (revision === revisions.current.embed) setEmbedFormError(modelError(en, err, tr("Embedding 测试异常", "Could not test the embedding model.")));
+      if (revision === revisions.current.embed) reportEmbedError(err, tr("Embedding 测试异常", "Could not test the embedding model."));
     } finally {
       if (revision === revisions.current.embed) setTestingEmbed(false);
     }
   };
 
   const handleSaveEmbedding = async () => {
-    if (!validDimension || (!localIndex && (!embedTestResult?.ok || !embedTestResult.test_token))) {
+    if (!canSaveEmbed) {
       setEmbedFormError(tr("请检查维度并先测试向量连接。", "Check the dimensions and test the embedding model before saving."));
       return;
     }
@@ -368,16 +427,21 @@ export function ModelConfigPanel({
         ...embeddingInput,
         provider_name: embedProviderName.trim(),
         ...(embedTestResult?.test_token ? { test_token: embedTestResult.test_token } : {}),
+        ...(testedRevision ? { weights_revision: testedRevision } : {}),
       });
+      if (testedRevision && (res.embedding.weights_revision !== testedRevision || res.registry.embedding.weights_revision !== testedRevision)) {
+        return staleEmbedding();
+      }
       onRegistryUpdated(res.registry);
+      setMarkWeights(false);
       setEmbedApiKey("");
       setEmbedTestResult(null);
       onNotify?.(!res.applied ? tr("配置已保存，数据服务尚未确认。请重启 Savalet 后核对。", "Settings saved. Restart Savalet to check whether the data service applied them.")
+        : testedRevision ? tr("权重变更已标记。请按需手动重建分区索引。", "New revision saved. Rebuild affected partitions manually as needed.")
         : res.embedding.protocol === "disabled" ? tr("已切换为仅关键词检索", "Switched to keyword search only")
         : res.changed ? tr("向量配置已应用。旧索引保留，未自动重建。", "Embedding settings applied. The existing index is unchanged. Rebuild it manually if needed.") : tr("向量配置已应用", "Embedding settings applied"));
     } catch (err) {
-      invalidateEmbedTest();
-      setEmbedFormError(modelError(en, err, tr("保存 Embedding 失败", "Could not save the embedding settings.")));
+      reportEmbedError(err, tr("保存 Embedding 失败", "Could not save the embedding settings."));
     } finally {
       setSavingEmbed(false);
     }
@@ -477,8 +541,7 @@ export function ModelConfigPanel({
     displayName !== (editing?.display_name ?? "") || capReasoning !== (editing?.capabilities.reasoning ?? true) ||
     capVision !== (editing?.capabilities.vision ?? false) || capTools !== (editing?.capabilities.tools ?? true)
   );
-  const embedding = registry?.embedding;
-  const embedDirty = embedding && (embedApiKey !== "" || embedProtocol !== embedding.protocol ||
+  const embedDirty = embedding && (changingWeights || embedApiKey !== "" || embedProtocol !== embedding.protocol ||
     embedProviderName !== embedding.provider_name || embedBaseUrl !== (embedding.base_url ?? "") ||
     embedModelId !== embedding.model_id || embedDimensions !== String(embedding.dimensions || ""));
   const rerank = registry?.rerank;
@@ -488,13 +551,19 @@ export function ModelConfigPanel({
   const canSaveLlm = Boolean(llmTestResult?.ok && llmTestResult.test_token) && !savingLlm && !testingLlm;
   const canSaveEmbed =
     validDimension && (localIndex || Boolean(embedTestResult?.ok && embedTestResult.test_token)) &&
-    !savingEmbed && !testingEmbed;
+    (!changingWeights || Boolean(testedRevision)) && !savingEmbed && !testingEmbed && !refreshingEmbed;
   const canSaveRerank =
     Boolean(rerankTestResult?.ok && rerankTestResult.test_token) && !savingRerank && !testingRerank;
 
   return (
-    <div className="v2-mc-root" inert={busy}
+    <div className="v2-mc-root" inert={busy || refreshingEmbed}
       data-settings-draft={busy ? "saving" : llmDirty || embedDirty || rerankDirty ? "models" : undefined}>
+      {reloadPhase === "confirm" && <ConfirmAction
+        title={tr("刷新向量设置？", "Refresh embedding settings?")}
+        explanation={tr("刷新成功后将放弃本页的向量设置草稿，恢复为最近保存的配置。", "After a successful refresh, the last saved embedding settings will replace these unsaved edits.")}
+        cancel={tr("取消", "Cancel")} confirm={tr("刷新", "Refresh")} destructive={false}
+        onCancel={() => setReloadPhase(undefined)} onConfirm={() => void reloadEmbedding()}
+      />}
       {removing && <ConfirmAction
         title={removing === "rerank"
           ? en ? "Remove the reranker?" : "移除重排模型？"
@@ -878,12 +947,13 @@ export function ModelConfigPanel({
         </div>
       ) : subTab === "embedding" ? (
         <div className="v2-mc-pane">
-          {registry && <EmbeddingStatusCard en={en} key={registry.embedding.updated_at}
+          {registry && <EmbeddingStatusCard en={en} key={registry.embedding.updated_at + (registry.embedding.weights_revision ?? "")}
             saved={registry.embedding} partitions={partitions} onOpenPartition={onOpenPartition} />}
-          <fieldset className="v2-mc-form-card mc-embed-form" disabled={savingEmbed} aria-label={tr("选择检索方式", "Choose a search method")}>
+          <fieldset className="v2-mc-form-card mc-embed-form" disabled={savingEmbed || refreshingEmbed} aria-label={tr("选择检索方式", "Choose a search method")}>
             <div className="v2-mc-grid-2">
               <ServicePicker en={en} kind="embedding" protocol={embedProtocol} baseUrl={selectedEmbedUrl} onSelect={p => {
                 if (p.protocol === "anthropic") return;
+                setMarkWeights(false);
                 setEmbedApiKey(""); setEmbedProviderName(p.provider_name);
                 setEmbedProtocol(p.protocol); setEmbedBaseUrl(p.base_url);
                 setEmbedModelId(p.protocol === "local_hash" || p.protocol === "disabled" ? p.protocol : "");
@@ -921,6 +991,7 @@ export function ModelConfigPanel({
                   <label className="v2-mc-field">
                     <span className="v2-mc-label">{tr("接口格式", "Protocol")}</span>
                     <select className="v2-mc-select" value={embedProtocol} onChange={e => {
+                      setMarkWeights(false);
                       setEmbedApiKey(""); setEmbedModelId(""); setEmbedDimensions("");
                       setEmbedProtocol(e.target.value === "gemini" ? "gemini" : "openai"); invalidateEmbedTest();
                     }}>
@@ -935,7 +1006,7 @@ export function ModelConfigPanel({
                       type="text"
                       className="v2-mc-input"
                       value={providerLabel(embedProviderName, en)}
-                      onChange={(event) => setEmbedProviderName(event.target.value)}
+                      onChange={(event) => { setEmbedProviderName(event.target.value); invalidateEmbedTest(); }}
                       placeholder={tr("用于区分不同服务", "Name this service")}
                     />
                   </label>
@@ -948,6 +1019,7 @@ export function ModelConfigPanel({
                       value={embedBaseUrl}
                       onChange={(event) => {
                         setEmbedApiKey("");
+                        setMarkWeights(false);
                         setEmbedBaseUrl(event.target.value);
                         invalidateEmbedTest();
                       }}
@@ -974,8 +1046,18 @@ export function ModelConfigPanel({
                   apiKey={embedApiKey} hasKey={Boolean(registry?.embedding.has_api_key &&
                     registry.embedding.protocol === embedProtocol && sameService(registry.embedding.base_url, embedBaseUrl))}
                   value={embedModelId} onChange={id => {
-                    setEmbedModelId(id); setEmbedDimensions(""); invalidateEmbedTest();
+                    setMarkWeights(false); setEmbedModelId(id); setEmbedDimensions(""); invalidateEmbedTest();
                   }}/>
+                {canMarkWeights && <label className="mc-weight-change">
+                  <input type="checkbox" checked={changingWeights}
+                    aria-describedby={changingWeights ? "mc-weight-impact" : undefined}
+                    onChange={event => { setMarkWeights(event.currentTarget.checked); invalidateEmbedTest(); }}/>
+                  {tr("本次保存时标记同名模型已更换权重", "Mark this model’s weights as changed on save")}
+                </label>}
+                {changingWeights && <div className="v2-mc-banner warn" id="mc-weight-impact" role="status">
+                  {tr("仅在服务地址和模型 ID 不变、权重已更新时使用。保存后旧向量将失效，资料仍可按关键词查找。不会自动重建。恢复向量检索需手动重建相关分区，远程服务可能收费。",
+                    "Use only if the weights changed at the same URL and model ID. Saving invalidates old vectors. Keyword search remains available. Rebuild affected partitions manually to restore vector search. Remote services may charge for this.")}
+                </div>}
               </>
             ) : (
               <div className="v2-mc-hint">
@@ -1005,7 +1087,7 @@ export function ModelConfigPanel({
               </div>
             ) : null}
 
-            {embeddingChanged && (
+            {embeddingChanged && !changingWeights && (
               <div className="v2-mc-banner warn" role="note">
                 {tr("新旧模型的向量不能混用。切换后，未匹配的资料仍可按关键词查找，可按分区手动重建索引。", "Vectors from different models cannot be combined. Keyword search still works for unmatched documents. Rebuild each affected partition as needed.")}
               </div>
@@ -1013,10 +1095,14 @@ export function ModelConfigPanel({
             {embedFormError ? (
               <div className="v2-mc-banner err" role="alert">
                 {embedFormError}
+                {embedConflict && <button type="button" className="v2-btn-quiet" disabled={refreshingEmbed}
+                  onClick={() => embedDirty ? setReloadPhase("confirm") : void reloadEmbedding()}>
+                  {refreshingEmbed ? tr("刷新中…", "Refreshing…") : tr("刷新向量设置", "Refresh settings")}
+                </button>}
               </div>
             ) : null}
 
-            <div className="v2-mc-form-actions">
+            <div className="v2-mc-form-actions" ref={embedActions}>
               {!localIndex && (
                 <button type="button" className="v2-btn-quiet"
                   disabled={!validDimension || testingEmbed || !embedBaseUrl.trim() || !embedModelId.trim()}
@@ -1026,7 +1112,8 @@ export function ModelConfigPanel({
               )}
               <button type="button" className="v2-mc-primary" disabled={!canSaveEmbed}
                 onClick={() => void handleSaveEmbedding()}>
-                {savingEmbed ? tr("保存中…", "Saving…") : embedProtocol === "disabled" ? tr("应用仅关键词检索", "Apply keyword search only")
+                {savingEmbed ? tr("保存中…", "Saving…") : changingWeights ? tr("2. 保存权重变更标记", "2. Save new revision")
+                  : embedProtocol === "disabled" ? tr("应用仅关键词检索", "Apply keyword search only")
                   : embedProtocol === "local_hash" ? tr("应用本地哈希", "Apply local hashing") : tr("2. 保存并应用", "2. Save and apply")}
               </button>
             </div>

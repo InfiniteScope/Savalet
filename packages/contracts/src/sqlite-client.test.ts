@@ -661,6 +661,48 @@ test("offline searches check the model, dimension and scope before sending any t
   assert.deepEqual(requests, [4, 4]);
 });
 
+test("an old embedding index cannot answer a reweighted model, even across a pending request", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "savalet-revision-index-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = createFixtureDb(dir);
+  const url = "http://127.0.0.1:11434/v1/embeddings";
+  const model = "alpha";
+  let revision = "a".repeat(32);
+  const db = new DatabaseSync(path);
+  db.exec("ALTER TABLE chunk_vectors ADD COLUMN space_id TEXT NOT NULL DEFAULT ''");
+  const setSpace = (value?: string) => db.prepare("UPDATE chunk_vectors SET space_id=?")
+    .run(embeddingSpaceId("openai", url, model, value));
+  setSpace();
+  let calls = 0;
+  const client = createResilientSavaletdClient({
+    sqlite_path: path,
+    ipc_endpoint: "http://127.0.0.1:7788",
+    get embedding() { return { url, model, dimensions: 4, weights_revision: revision }; },
+    fetch_impl: async (target, init) => {
+      if (String(target).startsWith("http://127.0.0.1:7788")) throw new TypeError("offline daemon");
+      calls++;
+      assert.deepEqual(JSON.parse(String(init?.body)), { model, input: "Tarjan", dimensions: 4 });
+      if (calls === 2) revision = "b".repeat(32);
+      return Response.json({ data: [{ embedding: [1, 0, 0, 0] }] });
+    },
+  });
+  const mode = async () => (await client.searchIndex({ visible_scopes: ["blog-public"],
+    query: "Tarjan", mode: "vector", top_k: 3, vector_min_score: 0, include_diagnostics: true })).diagnostics?.effective_mode;
+  try {
+    assert.equal(await mode(), "lexical");
+    assert.equal(calls, 0);
+    setSpace(revision);
+    assert.equal(await mode(), "vector");
+    assert.equal(await mode(), "lexical");
+    assert.equal(await mode(), "lexical");
+    assert.equal(calls, 2);
+    setSpace(revision);
+    assert.equal(await mode(), "vector");
+    assert.equal(client.lastMode(), "sqlite_readonly");
+    assert.equal(calls, 3);
+  } finally { db.close(); }
+});
+
 test("createSqliteReadonlySavaletdClient performs vector RRF when embedding endpoint responds and degrades smoothly offline", async () => {
   const dir = mkdtempSync(join(tmpdir(), "savalet-sqlite-vec-"));
   try {

@@ -24,7 +24,8 @@ const valid = (v: Vote, now: number) => !!v && [v.chat,v.proof,v.method,v.model,
   typeof s === "string" && hex.test(s)) && Number.isSafeInteger(v.at) && v.at > now-month && v.at <= now;
 
 export function evidenceModel(endpoint: SqliteEmbeddingEndpoint) {
-  return historyDigest(JSON.stringify(["choice-v5",endpoint.model,endpoint.url,endpoint.dimensions]));
+  return historyDigest(JSON.stringify(["choice-v5", endpoint.model, endpoint.url, endpoint.dimensions,
+    ...(endpoint.weights_revision ? [endpoint.weights_revision] : [])]));
 }
 
 export function retainedVotes(votes: ReviewMemory["behavior"], now: number, model: string,

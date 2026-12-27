@@ -5,7 +5,7 @@ import { writeLocalState } from "./local-state.ts";
 import { dirname } from "node:path";
 import type { EmbeddingRuntime } from "@savalet/contracts";
 import { isDeepStrictEqual } from "node:util";
-import { embeddingSpaceId, useSavedEmbedding, validDimensions } from "@savalet/contracts/embedding";
+import { embeddingSpaceId, useSavedEmbedding, validDimensions, validWeightsRevision } from "@savalet/contracts/embedding";
 import {
   sanitizeProtocolError,
   testLlmConnection,
@@ -71,6 +71,7 @@ export interface LlmRoutingConfig {
 }
 
 export interface StoredEmbeddingConfig {
+  weights_revision?: string;
   /** An existing remote registration must not override a newly chosen offline configuration. */
   configured_provider?: SavaletAppConfig["embedding"]["provider"];
   protocol: EmbeddingProtocol;
@@ -106,6 +107,8 @@ interface PersistedRegistryFile {
   llm_models: StoredLlmModel[];
   routing: LlmRoutingConfig;
   embedding: StoredEmbeddingConfig;
+  /** Last explicit revision per original space. No endpoint or key in this map. */
+  embedding_revisions?: Record<string, string>;
   rerank?: StoredRerankConfig;
 }
 
@@ -141,6 +144,7 @@ export interface PublicLlmModel {
 }
 
 export interface PublicEmbeddingConfig {
+  weights_revision?: string;
   protocol: EmbeddingProtocol;
   provider_name: string;
   base_url: string;
@@ -179,6 +183,7 @@ export interface ModelRegistryPublicSnapshot {
 }
 
 export interface ActiveEmbeddingTarget {
+  weights_revision?: string;
   protocol: EmbeddingProtocol;
   base_url: string;
   api_key: string;
@@ -228,6 +233,8 @@ export interface UpdateRoutingInput {
 }
 
 export interface EmbeddingTestInput {
+  mark_weights_changed?: boolean;
+  expected_weights_revision?: string | null;
   protocol: EmbeddingProtocol;
   base_url?: string;
   api_key?: string;
@@ -236,6 +243,7 @@ export interface EmbeddingTestInput {
 }
 
 export interface EmbeddingTestOutput {
+  weights_revision?: string;
   ok: boolean;
   changes_index?: boolean;
   protocol: EmbeddingProtocol;
@@ -248,6 +256,7 @@ export interface EmbeddingTestOutput {
 }
 
 export interface SaveEmbeddingInput extends EmbeddingTestInput {
+  weights_revision?: string;
   provider_name?: string;
   test_token?: string;
 }
@@ -469,12 +478,12 @@ export async function runEmbeddingProbe(
     clearTimeout(timer);
   }
 }
-export function embeddingRuntime(target: Pick<PublicEmbeddingConfig, "protocol" | "dimensions" | "base_url" | "model_id">): EmbeddingRuntime {
+export function embeddingRuntime(target: Pick<PublicEmbeddingConfig, "protocol" | "dimensions" | "base_url" | "model_id" | "weights_revision">): EmbeddingRuntime {
   if (target.protocol === "disabled") return { mode: "disabled" };
   if (target.protocol === "local_hash") return { mode: "hashing", dimensions: target.dimensions };
   return {
     mode: "bridge", dimensions: target.dimensions,
-    space_id: embeddingSpaceId(target.protocol, target.base_url, target.model_id),
+    space_id: embeddingSpaceId(target.protocol, target.base_url, target.model_id, target.weights_revision),
     local: isLoopbackUrl(target.base_url),
   };
 }
@@ -595,10 +604,24 @@ export function createModelRegistryStore(
   const seed = buildSeedState(options.config, env, new Date(now()).toISOString());
   const defaultEmbedding = seed.embedding;
   let state: PersistedRegistryFile = loadOrSeed();
+  let embeddingEpoch = 0;
+
+  function staleEmbedding(): never {
+    throw new ModelRegistryError(409, "EMBEDDING_TEST_STALE", "向量设置或测试凭据已变更，请刷新设置并重新测试");
+  }
+
+  function storedRevisions(value: unknown): Record<string, string> {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+    return Object.fromEntries(Object.entries(value).filter(([key, revision]) =>
+      validWeightsRevision(key) && validWeightsRevision(revision)));
+  }
 
   function activeEmbedding(): StoredEmbeddingConfig {
     const saved = state.embedding;
-    return useSavedEmbedding(options.config.embedding.provider, saved) ? saved : defaultEmbedding;
+    const active = useSavedEmbedding(options.config.embedding.provider, saved) ? saved : defaultEmbedding;
+    if (active.protocol === "disabled" || active.protocol === "local_hash") return active;
+    const revision = state.embedding_revisions?.[embeddingSpaceId(active.protocol, active.base_url, active.model_id)];
+    return revision ? { ...active, weights_revision: revision } : active;
   }
 
   function restoredEmbedding(raw: StoredEmbeddingConfig | undefined): StoredEmbeddingConfig {
@@ -657,6 +680,20 @@ export function createModelRegistryStore(
           typeof raw.routing?.default_model_id === "string" ? raw.routing.default_model_id : null,
       };
       const embedding = restoredEmbedding(raw.embedding);
+      const revisions = storedRevisions(raw.embedding_revisions);
+      if (embedding.source === "user" && (embedding.protocol === "openai" || embedding.protocol === "gemini")) {
+        const key = embeddingSpaceId(embedding.protocol, embedding.base_url, embedding.model_id);
+        const revision = raw.embedding?.weights_revision;
+        if (revision !== undefined && (!validWeightsRevision(revision) ||
+            (revisions[key] !== undefined && revision !== revisions[key]))) {
+          // Inconsistent identity must not silently select legacy vectors or an environment model.
+          Object.assign(embedding, { protocol: "disabled", model_id: "disabled", verified: false,
+            base_url: "", api_key: "", dimensions: 0, last_error: "INVALID_WEIGHTS_REVISION" });
+        } else {
+          if (revision) revisions[key] = revision;
+          if (revisions[key]) embedding.weights_revision = revisions[key];
+        }
+      }
       const rerank: StoredRerankConfig =
         raw.rerank && typeof raw.rerank.model_id === "string"
           ? {
@@ -699,7 +736,8 @@ export function createModelRegistryStore(
           Object.assign(routing, seed.routing);
         }
       }
-      return { version: 1, providers, llm_models: llmModels, routing, embedding, rerank };
+      return { version: 1, providers, llm_models: llmModels, routing, embedding, rerank,
+        ...(Object.keys(revisions).length ? { embedding_revisions: revisions } : {}) };
     } catch {
       return seed;
     }
@@ -711,6 +749,16 @@ export function createModelRegistryStore(
       return;
     }
     mkdirSync(dirname(filePath), { recursive: true });
+    // A different registry instance may have advanced a model while this one
+    // was testing it or editing an unrelated LLM. Never overwrite that marker.
+    if (existsSync(filePath)) {
+      let latest: unknown;
+      try { latest = JSON.parse(readFileSync(filePath, "utf8"))?.embedding_revisions; }
+      catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+      for (const [key, revision] of Object.entries(storedRevisions(latest))) {
+        if (revision !== state.embedding_revisions?.[key]) staleEmbedding();
+      }
+    }
     // 调整收藏或路由时，环境变量中的密钥不应随注册表一起落盘。
     const persisted = {
       ...next,
@@ -759,8 +807,12 @@ export function createModelRegistryStore(
     return ticket;
   }
 
-  function embeddingInput(input: EmbeddingTestInput) {
+  function embeddingInput(input: SaveEmbeddingInput, saving: boolean): Omit<ActiveEmbeddingTarget, "dimensions"> & { dimensions?: number } {
     const protocol = normalizeEmbeddingProtocol(input.protocol);
+    const marked = input.mark_weights_changed === true;
+    if (marked ? (protocol !== "openai" && protocol !== "gemini") ||
+          (saving ? !validWeightsRevision(input.weights_revision) : input.weights_revision !== undefined)
+        : input.weights_revision !== undefined || input.expected_weights_revision !== undefined) staleEmbedding();
     if (protocol === "disabled") return {
       protocol, base_url: "", api_key: "", model_id: protocol, dimensions: 0,
     };
@@ -771,8 +823,20 @@ export function createModelRegistryStore(
     const base_url = local ? "" : normalizeHttpUrl(input.base_url, "Embedding 接口");
     const model_id = local ? "local_hash" : typeof input.model_id === "string" ? input.model_id.trim() : "";
     if (!model_id) throw new ModelRegistryError(400, "INVALID_MODEL_ID", "Embedding 模型 ID 不能为空");
-    const api_key = local ? "" : retrievalApiKey(input.api_key, activeEmbedding(), base_url, protocol);
+    const active = activeEmbedding();
+    let revision: string | undefined;
+    if (protocol === "openai" || protocol === "gemini") {
+      const key = embeddingSpaceId(protocol, base_url, model_id);
+      revision = state.embedding_revisions?.[key];
+      if (marked) {
+        if (active.protocol !== protocol || active.base_url.trim().replace(/\/+$/, "") !== base_url ||
+            active.model_id !== model_id || input.expected_weights_revision !== (revision ?? null)) staleEmbedding();
+        revision = saving ? input.weights_revision : randomBytes(16).toString("hex");
+      }
+    }
+    const api_key = local ? "" : retrievalApiKey(input.api_key, active, base_url, protocol);
     return { protocol, base_url, api_key, model_id,
+      ...(revision ? { weights_revision: revision } : {}),
       ...(input.dimensions === undefined ? {} : { dimensions: input.dimensions }) };
   }
 
@@ -871,6 +935,7 @@ export function createModelRegistryStore(
 
   function toPublicEmbedding(e: StoredEmbeddingConfig): PublicEmbeddingConfig {
     return {
+      ...(e.weights_revision ? { weights_revision: e.weights_revision } : {}),
       protocol: e.protocol,
       provider_name: e.provider_name,
       base_url: e.base_url,
@@ -1243,9 +1308,11 @@ export function createModelRegistryStore(
     },
 
     async testEmbedding(input: EmbeddingTestInput): Promise<EmbeddingTestOutput> {
-      const target = embeddingInput(input);
+      const epoch = embeddingEpoch;
+      const target = embeddingInput(input, false);
       const { protocol, base_url: baseUrl, model_id: modelId, api_key: apiKey } = target;
       const probe = await runEmbeddingProbe(target, fetchImpl);
+      if (epoch !== embeddingEpoch) staleEmbedding();
       if (!probe.ok) {
         return {
           ok: false,
@@ -1258,10 +1325,12 @@ export function createModelRegistryStore(
         };
       }
 
-      const fp = fingerprintOf([protocol, baseUrl, apiKey, modelId]);
+      const fp = fingerprintOf([protocol, baseUrl, apiKey, modelId, target.weights_revision ?? "",
+        input.mark_weights_changed ? "new" : "current"]);
       const testToken = issueTicket("embedding", fp, probe.latency_ms, probe.dimensions);
       return {
         ok: true,
+        ...(target.weights_revision ? { weights_revision: target.weights_revision } : {}),
         changes_index: !isDeepStrictEqual(embeddingRuntime(activeEmbedding()),
           embeddingRuntime({ ...target, dimensions: probe.dimensions })),
         protocol,
@@ -1273,10 +1342,13 @@ export function createModelRegistryStore(
     },
 
     async saveEmbedding(input: SaveEmbeddingInput): Promise<PublicEmbeddingConfig> {
-      const target = embeddingInput(input);
+      const epoch = embeddingEpoch;
+      const target = embeddingInput(input, true);
       const { protocol, base_url: baseUrl, model_id: modelId, api_key: apiKey } = target;
-      const fp = fingerprintOf([protocol, baseUrl, apiKey, modelId]);
+      const fp = fingerprintOf([protocol, baseUrl, apiKey, modelId, target.weights_revision ?? "",
+        input.mark_weights_changed ? "new" : "current"]);
       const ticket = consumeTicket(input.test_token, "embedding", fp);
+      if ((input.mark_weights_changed || input.test_token !== undefined) && !ticket) staleEmbedding();
       let dimensions: number;
       let latencyMs: number;
       if (ticket?.dimensions !== undefined) {
@@ -1287,6 +1359,7 @@ export function createModelRegistryStore(
         latencyMs = ticket.latency_ms;
       } else {
         const probe = await runEmbeddingProbe(target, fetchImpl);
+        if (epoch !== embeddingEpoch) staleEmbedding();
         if (!probe.ok) {
           throw new ModelRegistryError(
             400,
@@ -1300,6 +1373,7 @@ export function createModelRegistryStore(
 
       const nowIso = new Date(now()).toISOString();
       const embedding: StoredEmbeddingConfig = {
+        ...(target.weights_revision ? { weights_revision: target.weights_revision } : {}),
         configured_provider: options.config.embedding.provider,
         protocol,
         provider_name:
@@ -1319,7 +1393,12 @@ export function createModelRegistryStore(
         source: "user",
         updated_at: nowIso,
       };
-      persist({ ...state, embedding });
+      const revisions = target.weights_revision && (protocol === "openai" || protocol === "gemini")
+        ? { ...state.embedding_revisions, [embeddingSpaceId(protocol, baseUrl, modelId)]: target.weights_revision }
+        : state.embedding_revisions;
+      persist({ ...state, embedding, ...(revisions ? { embedding_revisions: revisions } : {}) });
+      embeddingEpoch++;
+      for (const [token, old] of tickets) if (old.kind === "embedding") tickets.delete(token);
       return toPublicEmbedding(embedding);
     },
 
@@ -1500,6 +1579,7 @@ export function createModelRegistryStore(
     getActiveEmbeddingTarget(): ActiveEmbeddingTarget {
       const active = activeEmbedding();
       return {
+        ...(active.weights_revision ? { weights_revision: active.weights_revision } : {}),
         protocol: active.protocol,
         base_url: active.base_url,
         api_key: active.api_key,

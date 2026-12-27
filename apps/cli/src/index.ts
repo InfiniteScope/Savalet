@@ -690,12 +690,13 @@ function createLightweightContext(
       (env.SAVALET_MCP_USER_ID ?? "owner") !== "owner") {
     throw new CliError("ACTION_FORBIDDEN", "请使用指定服务或已限定范围的 MCP 入口。", 1);
   }
+  const modelsPath = embeddingSettingsPaths(rootDir, dataDir, env).models_path;
   const ipc = createLocalKnowledgeClient({
     env,
     deployment: config.deployment.mode,
     ipc_endpoint: config.ipc.endpoint,
     sqlite_path: sqlitePath,
-    get embedding() { return discoverLoopbackEmbeddingEndpoint(dataDir); },
+    get embedding() { return discoverLoopbackEmbeddingEndpoint(dataDir, modelsPath); },
   });
   const knowledgeOrg = createKnowledgeOrgStore({
     file_path: join(dataDir, "knowledge-org.json"),

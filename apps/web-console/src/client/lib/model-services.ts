@@ -1,4 +1,4 @@
-import type { DiscoverModelsResult, LlmProtocol } from "./types.ts";
+import type { DiscoverModelsResult, EmbeddingTestResult, LlmProtocol, PublicEmbeddingConfig } from "./types.ts";
 import { ApiError } from "./api.ts";
 
 export type Kind = "llm" | "embedding" | "rerank";
@@ -39,6 +39,25 @@ export function serviceOrigin(address: string): string | null {
 export function sameService(previous: string, next: string): boolean {
   const origin = serviceOrigin(next);
   return origin !== null && origin === serviceOrigin(previous);
+}
+
+type EmbeddingTarget = Pick<PublicEmbeddingConfig, "protocol" | "model_id" | "base_url" | "weights_revision">;
+
+// Key reuse checks the origin. A new revision must also match the full endpoint and model.
+export function sameEmbeddingTarget(previous: EmbeddingTarget, next: EmbeddingTarget): boolean {
+  const endpoint = (url: string) => url.trim().replace(/\/+$/, "");
+  return (previous.protocol === "openai" || previous.protocol === "gemini")
+    && previous.protocol === next.protocol && !!next.model_id.trim()
+    && next.model_id.trim() === previous.model_id.trim()
+    && !!serviceOrigin(next.base_url) && endpoint(previous.base_url) === endpoint(next.base_url);
+}
+
+export function verifiedRevision(saved: EmbeddingTarget, test: EmbeddingTestResult): string | undefined {
+  const revision = test.weights_revision;
+  if (test.ok === true && typeof test.test_token === "string" && test.test_token.trim()
+    && test.changes_index === true && test.protocol === saved.protocol && test.dimensions > 0
+    && test.model_id === saved.model_id && typeof revision === "string"
+    && /^[a-f0-9]{32}$/.test(revision) && revision !== saved.weights_revision) return revision;
 }
 
 export function findService(kind: Kind, baseUrl: string, protocol: Provider["protocol"]) {
@@ -96,7 +115,7 @@ const errorLabels = new Map([
   ["MODEL_NOT_FOUND", "Model not found. Reopen settings and select another model."],
   ["MODEL_NOT_VERIFIED", "Test the connection before enabling this model."],
   ["RERANK_NOT_VERIFIED", "Test the reranker before enabling it."],
-  ["EMBEDDING_TEST_STALE", "The vector dimensions changed. Test the connection again."],
+  ["EMBEDDING_TEST_STALE", "The embedding settings or test have changed. Refresh and test again."],
   ["TIMEOUT", "The request timed out. Try again."],
   ["INVALID_RESPONSE", "The service returned an invalid response. Check the model and protocol."],
   ["NETWORK_ERROR", "Could not connect. Check the service URL and try again."],

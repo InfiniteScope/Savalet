@@ -424,7 +424,11 @@ hooks:
 
 Rust 通过回环 `POST /embeddings` 向控制面传 `{ input: string | string[], dimensions, purpose?: "document" | "query", space_id?, local? }`。一体启动时要求当前标识、维度和本机标记全部匹配，否则在转发前返回 409 `EMBEDDING_MODEL_CHANGED`。独立启动的桥可在首次响应时绑定标识。索引单块、批量及失败重试均用 `document`，检索用 `query`。控制面只对明确标记的 Qwen3-Embedding 查询加检索指令。批响应按 `index` 对应输入，序号不能越界或重复。用途不参与授权，也不转发给上游。
 
-`chunk_vectors` 按 `space_id` 与 `dim` 同时匹配。本地哈希使用 `hashing-v1`，桥接模型按协议、规范化服务地址和模型名计算 128 位摘要，不包含密钥字段。检索先检查作用域内是否有匹配向量，取回查询向量后再次核对。旧行保留空标记，使用词法检索。状态统计仅计已索引文件的已存向量，依次统计匹配、其他模型或维度、未标记。主人专用的 `GET /api/admin/models/embedding/status` 返回保存时间、模式、应用状态和工作区计数。无法确认运行配置时 `applied` 为 `null`，旧服务缺少统计时返回 503 `EMBEDDING_STATUS_UNAVAILABLE`。
+`chunk_vectors` 按 `space_id` 与 `dim` 同时匹配。本地哈希使用 `hashing-v1`。桥接模型按协议、规范化服务地址和模型名计算 128 位摘要，不包含密钥字段。未标记的模型沿用原有 v1 摘要，显式更新权重后才使用加入 `weights_revision` 的 v2 摘要。检索先检查作用域内是否有匹配向量，取回查询向量后再次核对。旧行保留空标记，使用词法检索。状态统计仅计已索引文件的已存向量，依次统计匹配、其他模型或维度、未标记。主人专用的 `GET /api/admin/models/embedding/status` 返回保存时间、模式、应用状态和工作区计数。无法确认运行配置时 `applied` 为 `null`，旧服务缺少统计时返回 503 `EMBEDDING_STATUS_UNAVAILABLE`。
+
+仅本机直连的主人可在当前 OpenAI 兼容或 Gemini 向量模型的协议、地址、模型 ID 均未变化时标记权重更新。普通测试和保存不传版本字段，沿用该模型已有的版本。标记时，`POST /api/admin/models/embedding/test` 增传 `mark_weights_changed: true` 及 `expected_weights_revision`（当前值，首次为 `null`）。测试通过后返回随机 32 位小写十六进制 `weights_revision` 及 10 分钟内有效的一次性 `test_token`，此时尚未切换。向 `PUT /api/admin/models/embedding` 提交相同参数、实测维度、新版本及票据后才保存。过期、伪造、版本落后或与测试输入不符均返回 409 `EMBEDDING_TEST_STALE`，需刷新并重测。任一向量配置保存成功均撤销其余向量票据。
+
+注册表在 `embedding_revisions` 中以 v1 摘要为键保留每个模型最近的版本。切换到仅关键词、其他模型或重启后，重新选择该模型时仍使用同一版本。IPC 沿用现有 `space_id`。向量桥在转发及返回时校验当前版本，变更后拒绝旧请求与旧结果。上游仍接收原模型 ID，不接收版本、票据或版本表。使用本机向量的 CLI、MCP、画像和工具选择遵循同一版本标记，各自的授权边界保持不变。
 
 一体启动器为内置桥与本次启动的 Rust 子进程单独生成随机凭据。仅已绑定的索引批次通过 `X-Savalet-Partial-V1` 请求头协商部分结果。该请求头不转发给上游，也不用于单条和查询。上游拒绝批量格式时，桥先验证一条，再以最多四条并发拆单。失败时停止派发，已发请求共用原截止时间。若部分成功，桥返回 HTTP 200，载荷含 `partial_v1: true`、`space_id`、`dimensions`、带原始 `index` 的成功行 `data` 和缺失序号 `missing`。两组序号必须互斥、无重复并覆盖全部输入。限流和额度不足仍触发熔断。未协商部分响应的客户端继续收到完整批次或错误。
 

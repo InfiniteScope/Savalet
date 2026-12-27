@@ -1728,6 +1728,8 @@ export async function updateModelRouting(
 
 export interface TestEmbeddingPayload {
   protocol: EmbeddingProtocol;
+  mark_weights_changed?: true;
+  expected_weights_revision?: string | null;
   base_url?: string;
   api_key?: string;
   model_id?: string;
@@ -1746,6 +1748,7 @@ export async function testEmbeddingModel(
 export interface SaveEmbeddingPayload extends TestEmbeddingPayload {
   provider_name?: string;
   test_token?: string;
+  weights_revision?: string;
 }
 
 export async function getEmbeddingStatus(signal: AbortSignal): Promise<EmbeddingIndexStatus> {
