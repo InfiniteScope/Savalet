@@ -7,7 +7,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, parse, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import {
-  createMockSavaletdClient, type RequestContext, type SecurityCheckPathParams, type ToolCall, type ToolResult, type WorkspaceRegisterParams,
+  createMockSavaletdClient, IpcClientError, type RequestContext, type SecurityCheckPathParams, type ToolCall, type ToolResult, type WorkspaceRegisterParams,
 } from "@savalet/contracts";
 import { LlmGatewayError, MockLlmGateway } from "@savalet/llm-gateway";
 import { handleRequest } from "@savalet/orchestrator";
@@ -3462,6 +3462,74 @@ test("multi-root Work checkpoints stop on changed roots, permissions or versions
       assert.equal(readFileSync(join(mountedPath, "a.md"), "utf8"), change === "edited" ? "external" : "approved");
     });
   }
+});
+
+test("a transient checkpoint preflight pauses safely across model changes and consumes a failed approval", async t => {
+  const tiers: string[] = [];
+  const llm = new MockLlmGateway({ handler: ({budget}) => {
+    tiers.push(budget.model_tier);
+    return { tool_calls: [editFile(tiers.length === 1 ? "app.ts" : "app.test.ts")] };
+  } });
+  const { request, mountedPath, partition_id, restart, ipc } = await workFixture(t,llm);
+  for (const name of ["app.ts","app.test.ts"]) writeFileSync(join(mountedPath,name),"original");
+  const turn = { permission_mode:"controlled_write", interaction_mode:"work", message:projectGoal,
+    session_id:"check-recovery", partition_id, model_override:"fast" };
+  const confirm = (a: { arguments: Record<string,unknown>; approval_id: string }) =>
+    request("POST",CONFIRM,{ ...a.arguments, approval_id:a.approval_id });
+  const { body:first } = await request("POST","/api/chat",turn);
+  assert.equal((await confirm(first.approvals[0])).status,200);
+  const id = first.work_task.id;
+  const state = async () => (await request("GET","/api/admin/work-tasks?session_id="+turn.session_id)).body.tasks[0];
+  const paused = await state();
+  assert.equal(paused.stage,"paused");
+  await restart();
+  const resume = (revision:string, session_id=turn.session_id) => request("POST","/api/chat/stream",
+    { ...turn, session_id, model_override:"main", work_task_id:id, work_task_revision:revision });
+  const check = ipc.checkPath.bind(ipc);
+  let outage = "";
+  ipc.checkPath = async input => {
+    if (outage && input.rel_path === "app.ts" && input.op === "write_note") {
+      const code = outage;
+      outage = "";
+      throw new IpcClientError(code,"private fixture message");
+    }
+    return check(input);
+  };
+  outage = "IPC_NETWORK_ERROR";
+  assert.equal((await resume(paused.resume_revision,"unrelated")).status,409);
+  const unavailable = await resume(paused.resume_revision);
+  assert.equal(unavailable.status,503);
+  assert.deepEqual(unavailable.body,{error:"WORK_CHECK_UNAVAILABLE",cause_code:"IPC_NETWORK_ERROR"});
+  assert.deepEqual(await state(),paused);
+  assert.deepEqual(tiers,["fast"]);
+  const continued = await resume(paused.resume_revision);
+  const pending = continued.body.approvals[0];
+  outage = "IPC_TIMEOUT";
+  const failed = await confirm(pending);
+  assert.equal(failed.status,503);
+  assert.equal(failed.body.error,"WORK_CHECK_UNAVAILABLE");
+  assert.equal(failed.body.cause_code,"IPC_TIMEOUT");
+  assert.equal(failed.body.approval_receipt.status,"failed");
+  assert.match(failed.body.approval_receipt.text,/提案未执行且已失效/);
+  assert.doesNotMatch(JSON.stringify(failed.body),/private fixture/);
+  assert.deepEqual((await confirm(pending)).body,failed.body);
+  const next = await state();
+  assert.equal(next.stage,"paused");
+  assert.equal(next.can_resume,true);
+  assert.equal((await resume(continued.body.work_task.resume_revision)).status,409);
+  assert.equal(readFileSync(join(mountedPath,"app.ts"),"utf8"),"revised");
+  assert.equal(readFileSync(join(mountedPath,"app.test.ts"),"utf8"),"original");
+  const fresh = (await resume(next.resume_revision)).body.approvals[0];
+  assert.notEqual(fresh.approval_id,pending.approval_id);
+  assert.equal((await confirm(fresh)).status,200);
+  assert.deepEqual(tiers,["fast","main","main"]);
+  const complete = await state();
+  outage = "IPC_TIMEOUT";
+  const rollback = await request("POST","/api/admin/work-tasks/rollback",{id,session_id:turn.session_id});
+  assert.equal(rollback.status,503);
+  assert.deepEqual(rollback.body,{error:"WORK_CHECK_UNAVAILABLE",cause_code:"IPC_TIMEOUT"});
+  assert.deepEqual(await state(),complete);
+  assert.equal(readFileSync(join(mountedPath,"app.test.ts"),"utf8"),"revised");
 });
 
 test("a conditional resume cannot race another attempt, a different task or a cancelled approval", async t => {

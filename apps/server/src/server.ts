@@ -211,7 +211,7 @@ import {
   type CompactionCheckpoint,
   type SessionContextStats,
 } from "./sessions.ts";
-import { createWorkJournal, type WorkRun, type OfficeCorrections } from "./work-journal.ts";
+import { createWorkJournal, WorkCheckUnavailable, type WorkRun, type OfficeCorrections } from "./work-journal.ts";
 import { WorkConflict } from "./work-files.ts";
 import { createApprovalRegistry } from "./approvals.ts";
 import { createAgentBridge } from "./agent-bridge.ts";
@@ -1066,6 +1066,13 @@ function sendMethodNotAllowed(res: ServerResponse, allow: string): void {
   sendFailure(res, 405, "METHOD_NOT_ALLOWED", { allow }, { Allow: allow });
 }
 
+function workCheckFailure(error: unknown, approval = false) {
+  if (error instanceof WorkCheckUnavailable) {
+    return { status: 503, body: { error: "WORK_CHECK_UNAVAILABLE", cause_code: error.code } };
+  }
+  return { status: 409, body: { error: approval ? "APPROVAL_MISMATCH" : "WORK_TASK_CONFLICT" } };
+}
+
 interface JsonBodyResult {
   ok: boolean;
   status: number;
@@ -1815,9 +1822,9 @@ export async function createSavaletServer(
           writeScope: noteScopeForWorkspace(config, workspace_id) };
       }) };
     },
-    audit(ctx, f, ok) {
+    audit(ctx, f, ok, failure) {
       activeAudit.record(ctx, "note.write", { scope: f.scope, rel_path: f.path },
-        decisionOf(ok, ok ? "ALLOWED" : "PATH_FORBIDDEN"));
+        decisionOf(ok, ok ? "ALLOWED" : failure ?? "PATH_FORBIDDEN"));
     },
   });
   const approvalRegistry = createApprovalRegistry({
@@ -2942,8 +2949,9 @@ export async function createSavaletServer(
           verified: (workspace, path) => run.files.some(f =>
             f.workspace === workspace && f.path === path && f.pending === undefined),
         };
-      } catch {
-        return sendFailure(res, 409, "WORK_TASK_CONFLICT");
+      } catch (error) {
+        const failed = workCheckFailure(error);
+        return sendJson(res, failed.status, failed.body);
       }
     }
     // SSE 必须在校验通过后立即建流，避免模型耗时期间浏览器只能干等。
@@ -4432,8 +4440,9 @@ export async function createSavaletServer(
       if (typeof session_id !== "string" || typeof id !== "string") return sendFailure(res, 400, "INVALID_ARGUMENTS");
       try {
         return sendJson(res, 200, { task: await work.rollback(ownerContext({ session_id }, ""), id) });
-      } catch {
-        return sendFailure(res, 409, "WORK_TASK_CONFLICT");
+      } catch (error) {
+        const failed = workCheckFailure(error);
+        return sendJson(res, failed.status, failed.body);
       }
     }
 
@@ -4485,8 +4494,9 @@ export async function createSavaletServer(
       if (boundApproval?.work) {
         try {
           proposed = await work.confirm(taskContext, boundApproval.work, boundApproval.workspace);
-        } catch {
-          const stale = await approvalRegistry.finish(boundApproval, 409, { error: "APPROVAL_MISMATCH" });
+        } catch (error) {
+          const failed = workCheckFailure(error, true);
+          const stale = await approvalRegistry.finish(boundApproval, failed.status, failed.body);
           return sendJson(res, stale.status, stale.body);
         }
       }
@@ -6524,8 +6534,9 @@ export async function createSavaletServer(
       if (boundApproval?.work) {
         try {
           proposed = await work.confirm(taskContext, boundApproval.work);
-        } catch {
-          const stale = await approvalRegistry.finish(boundApproval, 409, { error: "APPROVAL_MISMATCH" });
+        } catch (error) {
+          const failed = workCheckFailure(error, true);
+          const stale = await approvalRegistry.finish(boundApproval, failed.status, failed.body);
           return sendJson(res, stale.status, stale.body);
         }
       }

@@ -57,6 +57,7 @@ function failure(status: number, error: string): Reply {
 
 function detailOf(body: Payload): string {
   switch (body.error ?? body.reason_code) {
+    case "WORK_CHECK_UNAVAILABLE": return "未能核对断点。本次提案未执行且已失效，请在本地数据服务恢复后重新续做。";
     case "TARGET_EXISTS": return "同名文件已存在，未覆盖。请换个文件名，或确认是否要追加内容。";
     case "TARGET_CHANGED": return "原文已变动，请重新读取后核对。";
     case "TARGET_AMBIGUOUS": return "多处文字相同，请提供更长的原文片段。";

@@ -3,8 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { createMockSavaletdClient, type RequestContext } from "@savalet/contracts";
-import { createWorkJournal } from "./work-journal.ts";
+import { createMockSavaletdClient, IpcClientError, type RequestContext } from "@savalet/contracts";
+import { createWorkJournal, WorkCheckUnavailable } from "./work-journal.ts";
 import { quantityChanges, visibleText } from "./work-journal-quantities.ts";
 
 const request = { partition: "pt", engineering: true, required: false, addTests: true, attachments: [] };
@@ -143,6 +143,78 @@ test("restart reconciles a lost write receipt on either side of the filesystem c
     restarted.forget(ctx);
     assert.equal(restarted.list(ctx).length,0);
     assert.ok(existsSync(path));
+  }
+});
+
+test("an offline preflight never partially rolls back or restores a batch and a retry checks every path again", async t => {
+  const { ctx, root, host, work } = fixture(t);
+  const task = await work.begin(ctx, request, false);
+  const names = ["a.ts", "b.ts"];
+  const contents = () => names.map(name => readFileSync(join(root,name), "utf8"));
+  for (const name of names) {
+    writeFileSync(join(root,name),"original");
+    work.barrier(task,ctx,"ws_project","local-notes")(name,Buffer.from("original"),Buffer.from("edited"));
+    writeFileSync(join(root,name),"edited");
+    work.settle(task,ctx,true);
+  }
+  const paused = await work.finish(task,ctx,false,"CONTINUE");
+  const checked: string[] = [];
+  const check = host.ipc.checkPath.bind(host.ipc);
+  host.ipc.checkPath = async input => {
+    checked.push(input.rel_path);
+    if (checked.length === 2 || checked.length === 6) throw new IpcClientError("IPC_TIMEOUT", "offline");
+    return check(input);
+  };
+  await assert.rejects(work.rollback(ctx,task.id),WorkCheckUnavailable);
+  assert.deepEqual(contents(),["edited","edited"]);
+  assert.deepEqual(work.list(ctx),[paused]);
+  const restarted = createWorkJournal(host);
+  const rolled = await restarted.rollback(ctx,task.id);
+  assert.equal(rolled.stage,"rolled_back");
+  assert.equal(rolled.can_resume,true);
+  assert.equal(rolled.requires_auto,true);
+  await assert.rejects(restarted.begin(ctx,request,true,task.id),WorkCheckUnavailable);
+  assert.deepEqual(contents(),["original","original"]);
+  assert.deepEqual(restarted.list(ctx),[rolled]);
+  await assert.rejects(restarted.begin(ctx,request,false,task.id));
+  const restored = await restarted.begin(ctx,request,true,task.id);
+  assert.deepEqual(checked,["b.ts","a.ts","b.ts","a.ts","a.ts","b.ts","a.ts","b.ts"]);
+  assert.deepEqual(contents(),["edited","edited"]);
+  await restarted.finish(restored,ctx,true);
+});
+
+test("retryable preflight does not cover a lost write receipt, post-write verification or a daemon verdict", async t => {
+  for (const reason of ["pending","verify","policy","http","protocol","unknown","changed","disabled"]) {
+    const { ctx, root, host, work } = fixture(t);
+    const task = await work.begin(ctx,request,false);
+    const path = join(root,"a.ts");
+    work.barrier(task,ctx,"ws_project","local-notes")("a.ts",null,Buffer.from("edited"));
+    writeFileSync(path,"edited");
+    if (reason !== "pending") {
+      work.settle(task,ctx,true);
+      if (reason !== "verify") await work.finish(task,ctx,false,"CONTINUE");
+    }
+    const check = host.ipc.checkPath;
+    host.ipc.checkPath = async () => {
+      if (reason === "policy") throw new IpcClientError("IPC_NETWORK_ERROR","denied",{reason_code:"ACTION_FORBIDDEN"});
+      if (reason === "http") throw new IpcClientError("IPC_TIMEOUT","denied",{http_status:403});
+      if (reason === "protocol") throw new IpcClientError("IPC_PROTOCOL_ERROR","invalid");
+      if (reason === "unknown") throw Object.assign(new Error("unknown"), {code:"IPC_TIMEOUT"});
+      throw new IpcClientError("IPC_NETWORK_ERROR","offline");
+    };
+    const restarted = createWorkJournal(host);
+    const resume = () => restarted.begin(ctx,request,false,task.id);
+    if (reason === "changed" || reason === "disabled") {
+      await assert.rejects(resume(),WorkCheckUnavailable);
+      host.ipc.checkPath = check;
+      if (reason === "changed") writeFileSync(path,"external");
+      else host.enabled = () => false;
+    }
+    if (reason === "verify") await work.finish(task,ctx,false);
+    else await assert.rejects(resume(),error => !(error instanceof WorkCheckUnavailable));
+    assert.equal(restarted.list(ctx)[0]?.stage,"conflict",reason);
+    assert.equal(restarted.list(ctx)[0]?.can_resume,false);
+    assert.equal(readFileSync(path,"utf8"),reason === "changed" ? "external" : "edited");
   }
 });
 

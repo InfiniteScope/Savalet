@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { extname, join } from "node:path";
-import type { RequestContext, SavaletdClient, ToolCall, ToolResult } from "@savalet/contracts";
+import { IpcClientError, type RequestContext, type SavaletdClient, type ToolCall, type ToolResult } from "@savalet/contracts";
 import { literalTargets, planWork, testEdit, type RootTarget } from "@savalet/orchestrator";
 import { correctedOfficeSource, LOCAL_NOTES_PLUGIN_ID, LOCAL_NOTES_TOOL_NAME } from "@savalet/plugin-local-notes";
 import { RESEARCH_AGENT_PLUGIN_ID } from "@savalet/plugin-research-agent";
@@ -45,11 +45,18 @@ type Host = {
   workspace: (id: string) => { root: string; scope: string; visibility?:string } | undefined;
   partition?(id: string): { scope: string; roots: { id: string; root: string; added: string; writeScope: string | null }[] } | undefined;
   enabled: (plugin: string) => boolean;
-  audit: (ctx: RequestContext, file: FileState, ok: boolean) => void;
+  audit: (ctx: RequestContext, file: FileState, ok: boolean, failure?: "POLICY_ERROR") => void;
 };
 type Request = { allowed?: ReadonlySet<string>; partition: string | null; attachments: string[]; engineering: boolean; required: boolean; addTests: boolean;
   expected?: string[]; rootTargets?: RootTarget[]; minimumFiles?: number; reviewAfterApproval?: boolean };
 export type WorkTicket = { id: string; attempt: string };
+export class WorkCheckUnavailable extends Error {
+  readonly code: "IPC_NETWORK_ERROR" | "IPC_TIMEOUT";
+  constructor(code: WorkCheckUnavailable["code"]) {
+    super(code);
+    this.code = code;
+  }
+}
 const valid = (id: string) => /^work_[a-f0-9]{32}$/.test(id);
 // Optimistic concurrency only. Never expose the approval ticket's attempt ID.
 const resumeRevision = (t: Context) => digest(JSON.stringify([t.id, t.attempt, t.stage, t.reason, t.updated]));
@@ -182,9 +189,18 @@ export function createWorkJournal(host: Host) {
   }
   async function authorize(ctx: RequestContext, f: FileState) {
     bind(ctx, f);
-    const checked = await host.ipc.checkPath({
-      workspace_id:f.workspace, visible_scopes:effectiveVisibleScopes(ctx), rel_path:f.path, op:"write_note",
-    });
+    let checked;
+    try {
+      checked = await host.ipc.checkPath({
+        workspace_id:f.workspace, visible_scopes:effectiveVisibleScopes(ctx), rel_path:f.path, op:"write_note",
+      });
+    } catch (error) {
+      // A transport failure has no policy verdict. Never reinterpret a daemon
+      // response, including a denial carrying the same code, as a lost link.
+      if (error instanceof IpcClientError && error.http_status === undefined && error.reason_code === undefined &&
+          (error.code === "IPC_NETWORK_ERROR" || error.code === "IPC_TIMEOUT")) throw new WorkCheckUnavailable(error.code);
+      throw error;
+    }
     if (!checked.allowed || (checked.resolved_rel_path && checked.resolved_rel_path !== f.path)) {
       throw new WorkConflict(f.path);
     }
@@ -470,8 +486,20 @@ export function createWorkJournal(host: Host) {
         t.verification = "none";
       } else if (t.files.length && t.verification === "none") t.verification = "bytes";
       save(t);
-    } catch {
-      if (current) host.audit(ctx,current,false);
+    } catch (error) {
+      if (current) host.audit(ctx,current,false,error instanceof WorkCheckUnavailable ? "POLICY_ERROR" : undefined);
+      // Only a stable checkpoint before the *first* swap is safe to retry.
+      // Post-write verification, interrupted batches and lost write receipts
+      // stay blocked. A retry starts from disk and checks the entire set again.
+      if (error instanceof WorkCheckUnavailable && ["paused", "approval", "completed", "rolled_back"].includes(t.stage) &&
+          t.files.every(f => f.pending === undefined && f.pendingPatch === undefined)) {
+        if (t.stage === "approval") {
+          t.stage = "paused";
+          t.reason = "CONTINUE";
+          save(t);
+        }
+        throw error;
+      }
       conflict(t,current);
     }
   }
@@ -645,8 +673,9 @@ export function createWorkJournal(host: Host) {
       t.attempt = randomUUID();
       await transition(t,ctx,"rollback");
       t.reason = "OWNER_ROLLBACK";
-      return view(save(t));
+      save(t);
     } finally { active.delete(id); }
+    return view(t);
   }
   async function confirm(ctx: RequestContext, ticket: WorkTicket, target = ctx.location?.workspace_id) {
     const t = load(ctx.viewer.user_id,ctx.session_id,ticket.id);

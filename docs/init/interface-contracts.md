@@ -681,6 +681,7 @@ SSE 中的提案带 `approval_id`、`call_id`、`tool_name`、`arguments: { agen
 | 续做 | 使用原始聊天请求并附加 `work_task_id`。重新核对主人、会话、目标、附件、严格检索设置、工作区和权限。恢复已回滚的修改必须再次传入有效的 `auto_write` |
 | 回滚 | `POST /api/admin/work-tasks/rollback` 传入 `{session_id,id}`，返回 `{task}`。需要同源主人或 Bearer。全量预检后逆序操作，每个目标在替换前再次核对 |
 | 拒绝 | 会话和版本不匹配、任务运行中、路径冲突等返回 409 `WORK_TASK_CONFLICT`，无续做权限返回 403 `WORK_TASK_FORBIDDEN`。任务运行中删除会话返回 409 `WORK_TASK_BUSY` |
+| 暂时无法核对 | 稳定断点在续做、回滚或确认前，若路径预检的 IPC 连接失败或超时，返回 503 `WORK_CHECK_UNAVAILABLE` 和 `cause_code`（`IPC_NETWORK_ERROR` 或 `IPC_TIMEOUT`）。本次操作尚未执行。确认时另附失败回执，原提案失效。恢复连接后在原会话刷新任务，按需手动续做或回滚，不重发旧审批 |
 
 任务元数据还含 `resume_revision`（64 位小写十六进制字符串）。终端续做时将最近读取的值作为 `work_task_revision` 和 `work_task_id` 一起发送。该字段仅用于并发检查，不授予权限。格式错误或缺少任务编号返回 400 `INVALID_ARGUMENTS`。服务端在同一次任务加锁操作中核对版本，已变更或已取消的任务返回 409 `WORK_TASK_CONFLICT`。终端对「待确认」任务要求此版本且须明确指定任务编号。工作台不传该字段时，主人仍可在取消后手动发起新的逐项确认。
 
