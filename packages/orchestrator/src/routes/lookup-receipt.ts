@@ -66,11 +66,12 @@ export function requestedValues(request: string, passage: string) {
   const pairs = new Map<string,string>();
   if (passage.length > 512 || /[<>]/.test(passage)) return pairs;
   const text = normalized(passage);
+  const given = typedValues(request);
   for (const piece of text.split(/[；;，,。|]/u)) {
     const pair = /^([\p{L}][\p{L}\d _-]{1,31}?)\s*[:=]\s*(.+)$/u.exec(piece.trim());
     if (!pair) continue;
     const label = pair[1]!.trim(), value = pair[2]!.trim();
-    if (meta.test(label) || !request.includes(label) || request.includes(value)) continue;
+    if (meta.test(label) || !request.includes(label) || given.has(value)) continue;
     if (/^[a-z ]+$/i.test(label) && !(" "+request.replace(/[^\p{L}0-9]+/gu," ")+" ").includes(" "+label+" ")) continue;
     if (typedValues(value).has(value)) pairs.set(label, value);
   }

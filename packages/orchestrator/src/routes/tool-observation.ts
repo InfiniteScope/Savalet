@@ -52,7 +52,7 @@ function compactObservationContent(toolName: string, rawContent: Record<string, 
   return content;
 }
 
-export function formatToolObservation(call: ToolCall, rawResult: ToolResult, compact = false): string {
+export function formatToolObservation(call: ToolCall, rawResult: ToolResult, compact = false, queryRef?: number): string {
   const result = redactToolResult(rawResult);
   if (compact && result.status === "success" && !result.truncated && !result.content.truncated &&
       !result.evidence_ids.length && !result.next_cursor && !result.content.next_cursor && result.content.source === undefined) {
@@ -78,6 +78,7 @@ export function formatToolObservation(call: ToolCall, rawResult: ToolResult, com
       : undefined;
   const meta = {
     tool_name: safeLabel(call.tool_name),
+    ...(queryRef ? { query_ref: queryRef } : {}),
     status: result.status,
     ...(osDenied ? { diagnosis: "message" in detail && detail.message === "WINDOWS_LOW_INTEGRITY"
       ? "Savalet 在 Windows 低完整性环境中运行。请用户退出后从普通桌面启动新版，不要要求管理员权限或反复授权。"

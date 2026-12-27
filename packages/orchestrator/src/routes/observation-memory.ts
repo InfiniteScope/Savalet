@@ -26,11 +26,12 @@ export interface Observation {
 // strings, include arguments, or turn an old excerpt into a fresh tool call.
 function archivedRead(text: string) {
   try {
-    const { tool_name, status, content, truncated } = JSON.parse(text.slice(text.indexOf("{")));
+    const { tool_name, status, content, truncated, query_ref } = JSON.parse(text.slice(text.indexOf("{")));
     if (status !== "success" || typeof tool_name !== "string" || !content) return;
     const body = redactText(JSON.stringify(content));
     const excerpt = body.length > 240 ? body.slice(0, 160) + "…" + body.slice(-76) : body;
-    return JSON.stringify([tool_name, excerpt, ...(truncated || content.truncated || body !== excerpt ? ["partial"] : [])]);
+    return JSON.stringify([tool_name, excerpt, ...(Number.isSafeInteger(query_ref) ? [{ query_ref }] : []),
+      ...(truncated || content.truncated || body !== excerpt ? ["partial"] : [])]);
   } catch { return; }
 }
 

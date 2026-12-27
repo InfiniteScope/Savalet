@@ -540,6 +540,7 @@ export async function handleAgentLoop(
     !deps.agentDelegation && !deps.requestedPlugin ? new LookupReview(ctx.message, descriptors) : undefined;
   type ReadOffer = { wire: string; step: number; portableOnly: boolean };
   const offeredReadNames = new WeakMap<ToolCall, ReadOffer>();
+  const completedLookups = new Map<string, { step: number; digest: string; bound: boolean }>();
   let longTask = canExpand &&
     (plan.synthesis || plan.followReferences || projectEdit || plan.review || targets.goals.inputs.size > 1 ||
       targets.goals.outputs.size > 1 || targets.goals.minimum > 1);
@@ -560,7 +561,18 @@ export async function handleAgentLoop(
     const key = readKey(call);
     const file = call.tool_name === "workspace.read_file" && result.status === "success"
       ? JSON.stringify([result.content.workspace_id, result.content.rel_path]) : undefined;
-    const text = (verified ? VERIFIED_READ_LABEL : "") + formatToolObservation(call, result, !!localDelivery || !!approvalSources);
+    const text = (verified ? VERIFIED_READ_LABEL : "") +
+      formatToolObservation(call, result, !!localDelivery || !!approvalSources, lookups?.position(call));
+    if (offer && lookups) {
+      const echo = lookups.echoKey(call);
+      if (echo) {
+        completedLookups.delete(echo);
+        if (lookup && !result.truncated && !result.content.truncated && !result.next_cursor &&
+            !result.content.next_cursor && !text.includes('"truncated":true')) {
+          completedLookups.set(echo, {step: offer.step, digest: lookup, bound: !!lookups.position(call)});
+        }
+      }
+    }
     if (lookup) {
       const previous = observations.findIndex(row => row.lookup === lookup && row.text === text);
       if (previous >= 0) observations.splice(previous, 1);
@@ -1646,6 +1658,9 @@ export async function handleAgentLoop(
         !(call.tool_name === "catalog.query" && call.arguments.offset !== undefined)));
     const evidenceCount = collected.size;
     const handlesBeforeBatch = lookups?.candidates ?? 0;
+    for (const [id, last] of completedLookups) {
+      if (last.step + 1 < step) completedLookups.delete(id);
+    }
     // Resolve links only after the entire local read batch has succeeded.
     // Listings supply no edges, even if an entry looks like a pointer.
     let referenceBatch:ReferencePage[] | undefined = follow && localReads && !progress.attempted && !progress.failures ? [] : undefined;
@@ -1836,7 +1851,22 @@ export async function handleAgentLoop(
         toolCallCount--;
         continue;
       }
+      // Coalesce identical reads in one model batch. If the model immediately
+      // loses track of a named item, point at its still-visible receipt once.
+      // Never end the turn, suppress a requested refresh, or lock the schema.
+      if (completedLookups.size && checkLookups() && offeredReadNames.has(original)) {
+        const echo = lookups?.echoKey(call);
+        const prior = echo && completedLookups.get(echo);
+        if (prior && (prior.step === step || (prior.bound && step + 2 < steps)) &&
+            observations.some(o => o.lookup === prior.digest && !o.folded) &&
+            descriptors.some(d => d.name === call.tool_name && registrationCurrent(d))) {
+          toolCallCount--;
+          correction = "已跳过与现有完整回执相同的读取。请按查询对象核对已返回的结果，继续处理其他项目。确需刷新时仍可再次调用。";
+          continue;
+        }
+      }
       if (!key && !lookups?.canRead(call.tool_name)) {
+        completedLookups.clear();
         lookups?.invalidate();
         // A patch invalidates catalog/search snapshots. A verified read of a
         // different file remains useful across a batch of independent writes.

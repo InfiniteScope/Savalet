@@ -388,6 +388,81 @@ test("a compound request requires both named sources and checks only explicitly 
   assert.equal(review.gap("2027/4/2，最新余量8。",false),undefined);
 });
 
+test("the same reader can bind out-of-order results to distinct user identifiers without reprinting arguments", async () => {
+  const { ask, log } = setup();
+  const llm = new MockLlmGateway({handler: ({ call_index, envelope }) => {
+    if (!call_index) return {tool_calls: [
+      issue("purchase.read", {query:"ask LC-572 hidden-value"}),
+      issue("purchase.read", {query:"MT-811", token:"generated-secret"}),
+    ]};
+    const block = envelope.dynamic_suffix.join("\n");
+    assert.match(block, /"query_ref":2.+FT-237[\s\S]+"query_ref":1.+FT-237/u);
+    const execution = envelope.history!.at(-1)!.content;
+    assert.match(execution, /query_ref/u);
+    assert.doesNotMatch(execution, /LC-572|MT-811|FT-237|hidden-value|generated-secret|provider-id/u);
+    assert.doesNotMatch(block, /hidden-value|generated-secret/u);
+    return {text: "MT-811 与 LC-572 均对应 FT-237。"};
+  }});
+  const reply = await ask(llm, "分别查一下 MT-811 和 LC-572 对应的订单编号。");
+  assert.match(reply.text, /FT-237/);
+  assert.equal(log.length, 2);
+});
+
+test("a per-item check catches missing values and swapped assignments but permits conflicts or explicit limitations", () => {
+  const { runtime } = setup();
+  const request = "请分别查询 FE-120 和 DA-91 的余量。";
+  const review = new LookupReview(request, runtime.listTools());
+  for (const [query, n] of [["DA-91", 6], ["FE-120", 12]] as const) {
+    review.note(issue("purchase.read", {query}), result({text:"余量："+n}));
+  }
+  assert.equal(review.gap("FE-120 余量 12；DA-91 余量 6。", false), undefined);
+  assert.equal(review.gap("DA-91 还有6件，FE-120 有12件。",false), undefined);
+  assert.equal(review.gap("分别为 12 和 6。",false), undefined);
+  assert.equal(review.gap("FE-120 余量 12。",false), "fields");
+  const swapped = "FE-120 余量 6；DA-91 余量 12。";
+  assert.equal(review.gap(swapped,false), "fields");
+  assert.doesNotMatch(review.finish("fields",swapped,false,false),/FE-120 余量 6/);
+  assert.equal(review.partial(swapped,false), "");
+  assert.equal(review.gap("只查到 FE-120，另一项无法确认。",false), undefined);
+  review.note(issue("purchase.read",{query:"DA-91"}), result({text:"余量：11"}));
+  assert.equal(review.gap("最新为 11 和 12。",false),undefined);
+});
+
+test("a reference requires one unambiguous user token and never comes from a tool response", () => {
+  const { runtime } = setup();
+  const review = new LookupReview("请查 AB-308, CD-700 及 AB-308。", runtime.listTools());
+  for (const [query, ordinal] of [["AB-308 和 CD-700", undefined], ["AB-30", undefined],
+    ["ab-308", undefined], ["CD-700",2], ["/docs/AB-308.pdf", undefined],
+    ["AB-308 归档",1], ["ZZ-675", undefined]] as const) {
+    const read = issue("purchase.read", {query, token:"CD-700"});
+    review.note(read,result({text:"AB-308"}));
+    assert.equal(review.position(read),ordinal);
+  }
+});
+
+test("only visible complete extension reads can coalesce, refreshing or continuing remains possible", async () => {
+  const read = (query: string, page = 1) => issue("purchase.read", {query, page});
+  for (const refresh of [false, true]) {
+    const {ask, log} = setup();
+    const llm = new MockLlmGateway({handler: ({call_index:i,options}) => {
+      if (i===0) return {tool_calls:[read("LK-775"),read("LK-775"),read("LK-312"),read("LK-312",2)]};
+      if (i===1 || i===2) {
+        assert.ok(options.tools?.some(t=>t.name==="purchase.read"));
+        return {tool_calls:[read("LK-775")]};
+      }
+      return {text:"两个记录都关联 FT-237。"};
+    }});
+    await ask(llm,"分别查询 LK-775 和 LK-312 的订单编号。" + (refresh?"需要多次刷新。":""),8);
+    assert.equal(log.length,refresh?6:4);
+    assert.equal(llm.callCount,4);
+  }
+  const {ask,log} = setup();
+  const action = () => read("nothing");
+  await ask(new MockLlmGateway({handler:({call_index})=>call_index ? {text:"没有查到。"} :
+    {tool_calls:[action(),action()]}}));
+  assert.equal(log.length,2);
+});
+
 test("a skill description or sample ID cannot answer a private factual question",()=>{
   const {runtime}=setup();
   const review=new LookupReview("查一下我的订单编号。",runtime.listTools());

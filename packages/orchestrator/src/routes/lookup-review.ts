@@ -3,6 +3,7 @@ import type { ToolCall, ToolResult } from "@savalet/contracts";
 import type { ToolDescriptor } from "@savalet/tool-runtime";
 import { receiptParts, requestedValues, typedValues } from "./lookup-receipt.ts";
 import { DeliveryFormat } from "./delivery-format.ts";
+import { LookupBindings } from "./lookup-bindings.ts";
 
 const reading = new Set(["catalog.read", "index.read", "knowledge.search", "knowledge.slice",
   "annotation.read", "dsh.search", "skill.read", "mcp.read", "mcp.discover"]);
@@ -50,6 +51,9 @@ export class LookupReview {
   private readonly responses = new Set<string>();
   private readonly identifiers = new Set<string>();
   private readonly values = new Map<string, string | undefined>();
+  private readonly bindings: LookupBindings;
+  private readonly positions = new WeakMap<ToolCall, number>();
+  private readonly repeatRequested: boolean;
   private readonly request: string;
   private readonly format: DeliveryFormat;
   private readonly provided: Set<string>;
@@ -74,6 +78,8 @@ export class LookupReview {
 
   constructor(message: string, tools: readonly ToolDescriptor[]) {
     const request = this.request = normalize(message);
+    this.bindings = new LookupBindings(message);
+    this.repeatRequested = /再查|复查|重新|刷新|多次|[两二三四五\d]次|每隔|轮询|实时|连续|跟踪|监测|监控|变化|重试|反复|\b(?:twice|repeat\w*|refresh\w*|again|recheck\w*|monitor\w*|poll\w*|live|changes?|retry|times)\b/iu.test(request);
     this.format = new DeliveryFormat(request);
     this.factual = (ask.test(request) || codeRequest.test(request)) && !inventory.test(request);
     this.requestedCodes = this.factual && codeRequest.test(request);
@@ -103,6 +109,7 @@ export class LookupReview {
   get summaryOnly() { return this.retriedAnswer; }
   canRead(name: string) { return this.readers.has(name); }
   extension(name: string) { return this.extensions.has(name); }
+  position(call: ToolCall) { return this.positions.get(call); }
 
   /** Some gateways cannot replay native tool messages without a provider
    * signature or private reasoning. Use the same minimal state for all three
@@ -110,7 +117,7 @@ export class LookupReview {
    * assistant message. Full observations stay in the untrusted data block. */
   transcript() {
     if (!this.executions.length) return "";
-    return "本轮我已实际执行以下读取（按顺序，工具名只作标识）。" +
+    return this.bindings.hint() + "本轮我已实际执行以下读取（按顺序，工具名只作标识）。" +
       JSON.stringify({ executed: this.executions.length, calls: this.executions.slice(-16),
         ...(this.skipped ? { skipped_retries: this.skipped } : {}) }) +
       " 下方是这些调用的返回值。核对已有结果，能回答的直接交付，只查尚缺的内容。";
@@ -118,6 +125,13 @@ export class LookupReview {
 
   private fingerprint(call: ToolCall) {
     return key(call.tool_name, Object.keys(call.arguments).sort().map(k => [k, call.arguments[k]]));
+  }
+
+  /** Equality only, never used to replay a returned value. Short-lived
+   * handles are re-authorized on each actual read, including a refresh. */
+  echoKey(call: ToolCall) {
+    if (!this.factual || this.repeatRequested || call.arguments_parse_error || !this.extension(call.tool_name)) return;
+    return this.fingerprint(call);
   }
 
   failureKey(call: ToolCall, result: ToolResult) {
@@ -177,6 +191,8 @@ export class LookupReview {
     }
     this.lastWasPage = false;
     this.checked++;
+    const pos = name !== "skill.read" && !call.arguments_parse_error ? this.bindings.position(args) : undefined;
+    if (pos) this.positions.set(call, pos);
     this.answerHint = "";
     const record = (outcome: string) => {
       if (wire && /^[A-Za-z0-9_-]{1,64}$/.test(wire)) this.executions.push({ tool: wire, outcome });
@@ -195,7 +211,7 @@ export class LookupReview {
     this.read.add(name);
     const target = name === "mcp.read" ? [args.service,args.tool] :
       name === "skill.read" ? result.content.alias ?? args.name : undefined;
-    const digest = key(name, target, passages);
+    const digest = key(name, target, pos, passages);
     if (this.responses.has(digest)) {
       record("same_result");
       this.repeats++;
@@ -211,7 +227,9 @@ export class LookupReview {
     if (name !== "skill.read") this.data++;
     if (this.factual && name !== "skill.read" && passages.length === 1 && !result.truncated && !result.content.truncated) {
       const passage = passages[0]!;
-      for (const [label,value] of requestedValues(this.request,passage)) {
+      const fields = requestedValues(this.request, passage);
+      if (pos && this.enumerate) this.bindings.note(pos, passage, fields);
+      for (const [label,value] of fields) {
         // More than one distinct value for the same field may be a revision,
         // conflict or separate subject. Do not force stale fields back in.
         const k = key(label), v = key(value);
@@ -264,6 +282,7 @@ export class LookupReview {
       if (this.catalog) return "description";
     }
     if (bare.test(text)) return "answer";
+    if (!otherSource && this.bindings.check(answer)) return "fields";
     if (this.values.size) {
       const included = new Set([...typedValues(text)].map(v => key(v)));
       if ([...this.values.values()].some(v => v && !included.has(v))) return "fields";
@@ -281,6 +300,7 @@ export class LookupReview {
   /** An answer-only retry can fail for network reasons. Only retain a
    * partial draft if it includes a checked value and no contradictory ID. */
   partial(answer: string, english: boolean) {
+    if (this.bindings.check(answer) === "swapped") return "";
     let verified = false;
     if (this.requestedCodes) {
       for (const code of identifiers(answer)) {
@@ -311,7 +331,8 @@ export class LookupReview {
     const unsupported = (gap === "description" || gap === "empty" || gap === "source") && !this.data && !otherSource;
     const mismatch = gap === "fields" && !otherSource && this.identifiers.size > 0 &&
       [...identifiers(text)].some(id => !this.provided.has(id) && !this.identifiers.has(key(id)));
-    if (unsupported || mismatch || gap === "answer") return english
+    if (unsupported || mismatch || gap === "answer" ||
+        (gap === "fields" && !otherSource && this.bindings.check(text) === "swapped")) return english
       ? "I couldn't verify the requested details from the available results. The lookup is incomplete."
       : "本轮没有取得足以核对所问内容的结果，查询尚未完成。";
     const note = gap === "fields" ? (english ? "Some requested fields could not be verified." : "部分所需字段未能核对。")
