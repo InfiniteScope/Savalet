@@ -615,6 +615,7 @@ impl Daemon {
             "index.search" => {
                 let params: IndexSearchParams = parse_params(params)?;
                 let options = SearchOptions {
+                    source_path: params.source_path,
                     adjacent_chunks: params.adjacent_chunks.unwrap_or(0).min(3),
                     parent_child_enabled: params.parent_child_enabled.unwrap_or(false),
                     rrf_vector_weight: params.rrf_vector_weight.unwrap_or(1.0),

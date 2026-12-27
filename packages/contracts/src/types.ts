@@ -574,6 +574,8 @@ export interface RetrievalPreferences {
 }
 
 export interface IndexSearchParams {
+  /** Exact relative index key or basename within the authorized partition. */
+  source_path?: string;
   /** Rank sections and their constituent passages alongside global hits. Off by default. */
   parent_child_enabled?: boolean;
   visible_scopes: string[];

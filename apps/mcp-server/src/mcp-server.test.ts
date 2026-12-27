@@ -368,6 +368,37 @@ test("a validated domain can supply a general style but cannot add other scopes 
   assert.equal(guest.user_profile_markdown, undefined);
 });
 
+test("brief and search use the named document's body, never citations from other documents", async () => {
+  const ipc = createMockSavaletdClient();
+  const calls: string[] = [];
+  const reads: string[] = [];
+  ipc.listCatalog = async () => { reads.push("catalog"); return { files: [], total: 0 }; };
+  ipc.searchIndex = async params => {
+    calls.push(params.source_path ?? "ordinary");
+    return { hits: [
+      { ...PUBLIC_EVIDENCE, title: "Mention", text: "Meeting Notes.pdf is cited here", doc_id: "other" },
+      { ...PUBLIC_EVIDENCE, text: "Meet in the garden", title: "Ceremony",
+        locator: { ...PUBLIC_EVIDENCE.locator, path: "archive/Meeting Notes.pdf" } },
+    ] };
+  };
+  const server = createMcpServer({ ipc, allowed_scopes: ["blog-public"] });
+  for (const name of ["savalet_brief", "savalet_search_evidence"]) {
+    const ask = async (query: string) => {
+      const reply = await rpc(server, "tools/call", { name, arguments: { query } });
+      const result = reply.result as { isError?: boolean; content: Array<{ text: string }> };
+      assert.ok(!result.isError);
+      return result.content[0]!.text;
+    };
+    const answer = await ask('According to "Meeting Notes.pdf", where is the ceremony?');
+    assert.match(answer, /Meet in the garden/);
+    assert.doesNotMatch(answer, /is cited here/);
+    const miss = await ask("根据《缺失报告.md》回答有没有相关记录");
+    assert.doesNotMatch(miss, /Meet in the garden|is cited here/);
+  }
+  assert.deepEqual(calls, ["Meeting Notes.pdf", "缺失报告.md", "Meeting Notes.pdf", "缺失报告.md"]);
+  assert.deepEqual(reads, []);
+});
+
 test("savalet_brief merges active profile for owner and stays inside server scopes", async () => {
   const { server, profile } = makeServer();
   const response = await rpc(server, "tools/call", {

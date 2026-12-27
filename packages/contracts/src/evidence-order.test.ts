@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { Evidence } from "./types.ts";
+import type { Evidence, IndexSearchParams } from "./types.ts";
 import { containsReference, exactReference, orderEvidence } from "./evidence-order.ts";
 
 function hit(id: string, text: string): Evidence {
@@ -35,9 +35,9 @@ test("active revisions supersede obsolete siblings only for the same collection 
   assert.deepEqual(orderEvidence("规范", [old, privateItem]), [old, privateItem]);
 });
 
-test("a literal outside the selected workspace cannot short-circuit a scoped hybrid search", async () => {
+test("an issue reference outside the selected workspace cannot short-circuit a scoped hybrid search", async () => {
   const { searchWithReference } = await import("./evidence-order.ts");
-  const params = { mode: "hybrid" as const, query: "case.md", visible_scopes: ["ws:team"], workspace_id: "team", top_k: 8 };
+  const params = { mode: "hybrid" as const, query: "CASE-107", visible_scopes: ["ws:team"], workspace_id: "team", top_k: 8 };
   let calls = 0;
   const result = await searchWithReference({
     async searchIndex(request) {
@@ -45,10 +45,38 @@ test("a literal outside the selected workspace cannot short-circuit a scoped hyb
       assert.equal(request.workspace_id, params.workspace_id);
       calls++;
       return { hits: request.mode === "lexical"
-        ? [{ ...hit("case", ""), locator: { workspace_id: "other", path: "case.md" } }]
+        ? [{ ...hit("case", "CASE-107"), locator: { workspace_id: "other", path: "case.md" } }]
         : [hit("correct", "")] };
     },
   }, params);
   assert.equal(calls, 2);
   assert.equal(result.hits[0]?.doc_id, "correct");
+});
+
+test("a named file must match its authorized locator, even on legacy adapters", async () => {
+  const { searchForCoverage } = await import("./evidence-coverage.ts");
+  const params = { mode: "hybrid" as const, query: "case.md", visible_scopes: ["ws:team"], workspace_id: "team", top_k: 8 };
+  const other = { ...hit("other", "The case.md document says yes"), title: "case.md" };
+  const correct = hit("case", "The answer is no.");
+  const page = [other, { ...correct, locator: { workspace_id: "other", path: "case.md" } },
+    { ...correct, visibility: "ws:hidden" }, { ...correct, source_type: "web" as const },
+    { ...correct, text: "" }, { ...correct, locator: { workspace_id: "team", path: "showcase.md" } }];
+  let calls = 0;
+  const ipc = { async searchIndex(p: IndexSearchParams) {
+    calls++;
+    assert.equal(p.source_path, "case.md");
+    assert.equal(p.mode, "lexical");
+    return { hits: page };
+  } };
+  assert.deepEqual((await searchForCoverage(ipc, params)).hits, []);
+  assert.equal(calls, 1);
+  page.push(correct);
+  assert.deepEqual((await searchForCoverage(ipc, { ...params, query: "根据《case.md》回答没有附加费吗？" })).hits, [correct]);
+  assert.equal(calls, 2);
+  const mention = { ...params, query: "Which documents mention case.md?" };
+  const normal = await searchForCoverage({ async searchIndex(p) {
+    assert.equal(p.source_path, undefined);
+    return { hits: [other] };
+  } }, mention);
+  assert.deepEqual(normal.hits, [other]);
 });

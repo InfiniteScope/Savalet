@@ -102,7 +102,7 @@ export async function searchForCoverage(ipc: Pick<SavaletdClient, "searchIndex">
   literal = exactReference(params.query), lexicalTopK = params.top_k, allowRepair: () => boolean = () => true,
   onApproximate?: () => void): Promise<IndexSearchResult> {
   const result = await searchWithReference(ipc, params, literal, lexicalTopK);
-  if (literal || params.mode === "vector" || !Array.isArray(result.hits)) return result;
+  if (literal || params.source_path || params.mode === "vector" || !Array.isArray(result.hits)) return result;
   const visible = (hit: Evidence) => hit && !!hit.doc_id && !!hit.evidence_id && typeof hit.title === "string" && !!hit.locator &&
     typeof hit.text === "string" && hit.source_type !== "web" &&
     params.visible_scopes.includes(hit.visibility) && (!params.workspace_id || hit.locator?.workspace_id === params.workspace_id);

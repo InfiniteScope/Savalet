@@ -6,6 +6,7 @@ import { orderedCatalogSnapshot } from "./catalog-snapshot.ts";
 import { numberVariant, uniqueSpelling } from "./spelling.ts";
 import { embeddingQuotaError, embeddingSpaceId, prepareEmbeddingInput, validDimensions, validEmbedding } from "./embedding.ts";
 import { createHttpSavaletdClient, IpcClientError } from "./http-client.ts";
+import { sourcePath } from "./source-reference.ts";
 import {
   applyCachedOutlineSummaries,
   buildDocumentOutline,
@@ -816,6 +817,35 @@ export function createSqliteReadonlySavaletdClient(
     return n <= 32768 ? "scoped" : "wide";
   }
 
+  // Mirror savalet-index. Start at authorized file rows, not the FTS table:
+  // the document need not mention its own filename. Rank only chunk IDs
+  // until the bounded final projection, and interleave duplicate basenames.
+  function runSource(db: DatabaseSync, scopes: readonly string[], workspaceId: string | undefined,
+    source: string, query: string, limit: number): ChunkRow[] {
+    const terms = query === source ? [] : buildSqliteRelaxedFtsQuery(query)?.match_terms.slice(0, 12) ?? [];
+    const score = terms.map(() => "(instr(lower(c.text), ?) > 0)").join(" + ") || "0";
+    const grants = workspaceId ? [...scopes, workspaceId] : [...scopes];
+    const path = "replace(f.rel_path, char(92), '/')";
+    const target = source.includes("/") ? path : "substr('/' || " + path + ", -length(?))";
+    const names = source.includes("/") ? [source] : ["/" + source, "/" + source];
+    return db.prepare(`WITH matches AS (
+        SELECT c.id, c.file_id, c.start_line, ${score} AS relevance
+        FROM files f CROSS JOIN chunks c ON c.file_id = f.file_id
+        WHERE f.visibility IN (${placeholders(scopes.length)}) ${workspaceId ? "AND f.workspace_id = ?" : ""}
+          AND ${target} = ? COLLATE NOCASE AND ${CURRENT_CHUNK} AND trim(c.text) != ''
+      ), ranked AS (
+        SELECT id, relevance, row_number() OVER (
+          PARTITION BY file_id ORDER BY relevance DESC, start_line, id
+        ) AS pos FROM matches
+      )
+      SELECT c.id, c.doc_id, c.start_line, c.end_line, c.title, c.text,
+             c.rel_path, c.workspace_id, c.content_hash, f.visibility,
+             c.file_id, ${chunkSchema(db).projection}
+      FROM ranked r JOIN chunks c ON c.id = r.id JOIN files f ON f.file_id = c.file_id
+      ORDER BY r.pos, r.relevance DESC, c.start_line, c.id LIMIT ?`)
+      .all(...terms, ...grants, ...names, limit).map(asChunkRow);
+  }
+
   function runLexical(
     db: DatabaseSync,
     scopes: readonly string[],
@@ -1230,6 +1260,8 @@ export function createSqliteReadonlySavaletdClient(
       const started = Date.now();
       const scopes = normalizeScopes(params.visible_scopes);
       const query = typeof params.query === "string" ? params.query.trim() : "";
+      const source = params.source_path === undefined ? undefined : sourcePath(params.source_path);
+      if (params.source_path !== undefined && !source) return { hits: [] };
       const topK = Math.min(50, Math.max(0, Math.floor(params.top_k || 0)));
       const mode: SearchMode =
         params.mode === "lexical" || params.mode === "vector" || params.mode === "hybrid"
@@ -1256,7 +1288,7 @@ export function createSqliteReadonlySavaletdClient(
       // Check compatibility inside the requested scope before sending a query. Never hold a DB lock across fetch.
       let queryVector: Float32Array | null = null;
       let spaceId = "";
-      const configured = mode !== "lexical" ? options.embedding : null;
+      const configured = !source && mode !== "lexical" ? options.embedding : null;
       const endpoint = configured && { ...configured };
       if (endpoint && (endpoint.dimensions === undefined || validDimensions(endpoint.dimensions))) {
         try {
@@ -1280,7 +1312,7 @@ export function createSqliteReadonlySavaletdClient(
       return withDb((db) => {
         // Closed by withDb after the synchronous lookup, including on errors.
         db.exec("BEGIN");
-        if (!tableExists(db, "chunks") || !tableExists(db, "chunk_fts") || !tableExists(db, "files")) {
+        if (!tableExists(db, "chunks") || (!source && !tableExists(db, "chunk_fts")) || !tableExists(db, "files")) {
           throw new IpcClientError("SQLITE_UNAVAILABLE", "本地索引尚未就绪，请在应用中完成索引。");
         }
         const cap = params.max_chunks_per_doc ?? 0;
@@ -1288,6 +1320,7 @@ export function createSqliteReadonlySavaletdClient(
         const candidateLimit = Math.max(hierarchical || (cap > 0 && cap < topK) ? 32 : 12, topK * 3);
 
         const execLexical = (): ChunkRow[] => {
+          if (source) return runSource(db, scopes, params.workspace_id, source, query, candidateLimit);
           const strictExpr = buildSqliteFtsQuery(query);
           let lexical = strictExpr
             ? runLexical(db, scopes, params.workspace_id, strictExpr, candidateLimit, hierarchical ? 1 : Math.min(cap, topK))
@@ -1329,7 +1362,7 @@ export function createSqliteReadonlySavaletdClient(
           : null;
         const vectorAvailable = compatibleHits !== null;
         const vectorHits = compatibleHits ?? [];
-        const useLexical = mode !== "vector" ||
+        const useLexical = source !== undefined || mode !== "vector" ||
           (!vectorHits.length && (!vectorAvailable || params.vector_min_score === undefined));
         const lexicalHits = useLexical ? execLexical() : [];
         const effectiveMode: SearchMode = !useLexical ? "vector" : vectorHits.length ? "hybrid" : "lexical";
@@ -1373,7 +1406,7 @@ export function createSqliteReadonlySavaletdClient(
         const ranked = [...fused.values()]
           .filter((entry) => scopeSet.has(entry.chunk.visibility))
           .map((entry) => {
-            const qw = chunkQualityWeight(entry.chunk.rel_path, entry.chunk.text, query);
+            const qw = source ? 1 : chunkQualityWeight(entry.chunk.rel_path, entry.chunk.text, query);
             return { entry, score: entry.raw_score * qw, quality_weight: qw };
           })
           .sort(

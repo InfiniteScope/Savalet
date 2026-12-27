@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isIPv4 } from "node:net";
 import { IPC_PROTOCOL_VERSION } from "./types.ts";
+import { sourceMatches, sourcePath } from "./source-reference.ts";
 import type {
   CatalogListParams,
   CatalogListResult,
@@ -511,6 +512,8 @@ export function createHttpSavaletdClient(
     },
 
     async searchIndex(params: IndexSearchParams, signal?: AbortSignal): Promise<IndexSearchResult> {
+      const source = params.source_path === undefined ? undefined : sourcePath(params.source_path);
+      if (params.source_path !== undefined && !source) return { hits: [] };
       const result = await request<IndexSearchResult>("index.search", params, timeoutMs, signal);
       if (!Array.isArray(result?.hits) || !result.hits.every(hit => isRecord(hit) &&
         typeof hit.visibility === "string" && typeof hit.doc_id === "string" && typeof hit.evidence_id === "string"
@@ -519,7 +522,8 @@ export function createHttpSavaletdClient(
       }
       return {
         hits: filterByVisibleScopes(result.hits, normalizeVisibleScopes(params.visible_scopes))
-          .filter(hit => params.workspace_id === undefined || hit.locator.workspace_id === params.workspace_id),
+          .filter(hit => params.workspace_id === undefined || hit.locator.workspace_id === params.workspace_id)
+          .filter(hit => !source || sourceMatches(hit, source)),
         ...(result.diagnostics ? { diagnostics: result.diagnostics } : {}),
       };
     },

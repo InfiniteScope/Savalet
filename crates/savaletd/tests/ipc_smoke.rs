@@ -538,6 +538,26 @@ watcher:
         .starts_with("ev_"));
     assert_eq!(hits[0]["locator"]["path"], "content/tarjan.md");
 
+    // The filename is not present in the text. A source filter can narrow
+    // an authorized search, never name a path for the daemon to open.
+    for name in ["tarjan.md", "content/tarjan.md", "missing.md", "../tarjan.md"] {
+        let response = call(&endpoint, "index.search", json!({
+            "visible_scopes": ["blog-public"],
+            "source_path": name,
+            "query": "nonexistent-word",
+            "mode": "hybrid",
+            "top_k": 1,
+            "include_diagnostics": true
+        }));
+        let result = ok_result(&response);
+        if matches!(name, "tarjan.md" | "content/tarjan.md") {
+            assert_eq!(result["hits"][0]["doc_id"], public_doc_id);
+            assert_eq!(result["diagnostics"]["effective_mode"], "lexical");
+        } else {
+            assert_eq!(result["hits"], json!([]));
+        }
+    }
+
     let hidden = call(
         &endpoint,
         "index.search",

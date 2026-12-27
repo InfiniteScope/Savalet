@@ -408,7 +408,7 @@ hooks:
 | `catalog.set_excluded` | `{ visible_scopes, workspace_id, file_id, doc_id, rel_path, excluded }` | `{ excluded, in_catalog }`。由本机主人在界面操作。核对注册的私人工作区、作用域、文件与文档 ID 及相对路径，失配返回 `DOCUMENT_UNAVAILABLE`。移出时撤下索引，保留原件并跨重启跳过该路径。恢复时按原策略增量扫描，`in_catalog` 表示已编目，索引可能仍在进行。解绑目录会清除该目录的排除记录。 |
 | `catalog.summary` | `{ visible_scopes, workspace_id?, include_snapshot?: boolean }` | `{ workspaces: { workspace_id, visibility, file_count, indexed_count }[], source_snapshot? }`。仅统计可见且未删除的记录，按工作区与作用域分组。显式请求指纹时，同一事务内按 `doc_id` 升序将全范围 `doc_id:content_hash` 以 LF 连接（末尾无换行），返回 `sha256:` 加小写十六进制摘要。空作用域返回空数组且无指纹。 |
 | `changes.recent` | `{ visible_scopes, workspace_id?, since?, until?, change_type?, extension?, include_total?, limit }` | `{ changes: ChangeRecord[], pending_count, total?, file_count? }`。按来源时间（缺失用发现时间）筛选 UTC 左闭右开区间，类型和扩展名在截页前过滤。仅在请求统计时返回全部匹配事件数与去重文件数。待索引数仍按可见范围统计。 |
-| `index.search` | `{ visible_scopes, workspace_id?, query, mode: "hybrid" \| "lexical" \| "vector", top_k, adjacent_chunks?, parent_child_enabled?, rrf_vector_weight?, vector_min_score?, max_chunks_per_doc?, include_diagnostics? }` | `{ hits: Evidence[], diagnostics?: SearchDiagnostics }` |
+| `index.search` | `{ visible_scopes, workspace_id?, source_path?, query, mode: "hybrid" \| "lexical" \| "vector", top_k, adjacent_chunks?, parent_child_enabled?, rrf_vector_weight?, vector_min_score?, max_chunks_per_doc?, include_diagnostics? }` | `{ hits: Evidence[], diagnostics?: SearchDiagnostics }` |
 | `index.configure` | `{ chunking?: ChunkingConfig, workspace_overrides?: WorkspaceIndexOverride[], embedding?: EmbeddingRuntime }` | `{ ok: true, applied_workspaces, embedding?: EmbeddingRuntime }` |
 | `index.embedding_status` | `{ visible_scopes, workspace_id? }` | `{ runtime?: EmbeddingRuntime, workspaces: [{ workspace_id, visibility, compatible, different, unmarked }] }` |
 | `index.slice` | `{ visible_scopes, workspace_id?, doc_id, start_line, end_line }` | `{ evidence: Evidence, total_lines?, truncated, next_cursor? }` |
@@ -417,6 +417,10 @@ hooks:
 ---
 
 ### 命中段与相邻上下文
+
+`index.search.source_path` 可选。它把查询限定在已授权、索引有效且版本一致的文件内。接受文件名或工作区相对路径，最多 512 个 UTF-16 码元。斜杠和反斜杠等价，仅 ASCII 字母忽略大小写。空路径、绝对路径、盘符、控制字符和 `.`、`..` 路径分量均无命中。文件名按完整末段匹配，相对路径按完整路径匹配。同名文件分别保留来源。该字段不授予权限，也不会触发磁盘文件读取。
+
+指定 `source_path` 时数据面按词法匹配文件内的正文，优先命中提问相关片段，同分时按原文顺序取样。文件名本身、仅有编目的条目和其他文件的提及都不能作为目标原文。调用端对单文件明确指令和独立文件名启用限定，例如 `会议纪要.md`、`根据《调研记录/第一组 访谈.pdf》回答`。含空格的名称应加引号或书名号。提及、多来源比较及歧义查询继续普通检索。用户指定纯向量检索时，调用端保留向量请求，只在结果中核对路径。旧服务可能忽略新字段，调用端仍需按授权、工作区、`locator.path` 和非空正文复核，无法确认时返回空结果。该兼容路径无法保证召回旧索引中从未提及文件名的正文。
 
 `index.search` 的 `top_k` 是上限。`adjacent_chunks` 为 1–3 时，在同一文件和版本内按分块顺序向两端取邻居，复核工作区、可见性、索引状态和版本。若同一文件的两个命中展开后行号范围与正文均相同，仅保留排名较高的证据 ID，并从已有候选中递补。部分重叠仍可同时返回，单文档上限对最终保留结果生效。未开启扩展时不合并。Rust 与离线只读适配器使用相同规则。
 

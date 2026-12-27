@@ -17,6 +17,48 @@ import {
 } from "./sqlite-client.ts";
 import type { SavaletdClient } from "./types.ts";
 
+test("exact filenames restrict lexical search to current authorized chunks and rank within a file", async t => {
+  const root = mkdtempSync(join(tmpdir(), "savalet-source-"));
+  const sqlite_path = createFixtureDb(root);
+  const db = new DatabaseSync(sqlite_path);
+  t.after(() => {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const path = "示例/展厅 A.md";
+  db.prepare("UPDATE files SET rel_path = ? WHERE file_id = 'f_pub'").run(path);
+  db.prepare("UPDATE chunks SET rel_path = ? WHERE file_id = 'f_pub'").run(path);
+  db.exec(`
+    INSERT INTO files SELECT 'f_copy','copy',workspace_id,'archive/展厅 A.md',mime,size_bytes,content_hash,
+      processing_depth,visibility,index_state,source_updated_at,indexed_at,error_message,mtime_ns
+      FROM files WHERE file_id = 'f_pub';
+    INSERT INTO chunks (file_id, doc_id, workspace_id, rel_path, start_line, end_line, title, text, content_hash)
+      SELECT file_id,doc_id,workspace_id,rel_path,1,1,'Unrelated','Other edition',content_hash
+      FROM files WHERE file_id = 'f_copy';
+  `);
+  const client = createSqliteReadonlySavaletdClient({ sqlite_path });
+  const params = { visible_scopes: ["blog-public"], mode: "hybrid" as const, top_k: 2 };
+  const ask = async (query: string) => (await searchWithReference(client, { ...params, query })).hits;
+  const page = await ask("根据《展厅 A.md》回答复杂度是多少？");
+  assert.equal(page.length, 2);
+  assert.equal(page[0]?.locator.path, path);
+  assert.match(page[0]!.text, /O\(V\+E\)/);
+  assert.equal(page[1]?.doc_id, "copy");
+  const exact = await ask("《示例\\展厅 A.MD》");
+  assert.equal(exact.length, 2);
+  assert.equal(exact[0]!.locator.start_line, 1);
+  assert.ok(exact.every(hit => hit.doc_id === "doc_tarjan"));
+  assert.deepEqual(await ask("根据《不存在.md》回答 Tarjan 算法的复杂度"), []);
+  assert.deepEqual(await ask("harness.pdf"), []);
+  const wrong = await searchWithReference(client, { ...params, workspace_id: "ws_notes", query: "《展厅 A.md》" });
+  assert.deepEqual(wrong.hits, []);
+  db.exec("UPDATE files SET content_hash='revision' WHERE file_id='f_pub'");
+  assert.deepEqual(await ask("《示例/展厅 A.md》"), []);
+  for (const source_path of ["/etc/a.md", "../a.md", "D:\\a.md", "file:///a.md"]) {
+    assert.deepEqual((await client.searchIndex({ ...params, query: "Tarjan", source_path })).hits, []);
+  }
+});
+
 test("an absent FTS schema, a damaged query and a successful miss are distinct", async t => {
   const root = mkdtempSync(join(tmpdir(), "offline-status-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));

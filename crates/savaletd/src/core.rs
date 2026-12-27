@@ -331,6 +331,7 @@ impl Core {
             return Err("SCOPE_FORBIDDEN".into());
         }
         let params = IndexSearchParams {
+            source_path: None,
             visible_scopes: self.scopes.clone(),
             workspace_id: p.workspace_id.clone(),
             query: q.into(),

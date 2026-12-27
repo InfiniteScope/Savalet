@@ -1,8 +1,11 @@
 import type { Evidence, IndexSearchParams, IndexSearchResult, SavaletdClient } from "./types.ts";
 import { ipcDenialCode } from "./http-client.ts";
+import { sourceMatches, sourcePath, sourceReference } from "./source-reference.ts";
 
 /** A literal filename or reference, never a natural-language question containing an ID. */
 export function exactReference(query: string): string | undefined {
+  const source = sourceReference(query);
+  if (source) return source.path.replace(/[A-Z]/g, c => c.toLowerCase());
   const value = query.trim().replace(/^[\x60"“《]|[\x60"”》]$/gu, "");
   if (value.length > 150 || /\s/u.test(value)) return;
   return /^(?:[\p{L}\p{N}_.-]+\.[a-z][a-z0-9]{0,8}|(?=[\w.-]*\d)[a-z][\w]*[-_][\w.-]+)$/iu.test(value)
@@ -10,6 +13,7 @@ export function exactReference(query: string): string | undefined {
 }
 
 export function containsReference(hit: Evidence, literal: string): boolean {
+  if (literal.includes("/")) return sourceMatches(hit, literal);
   const path = hit.locator?.path?.split(/[/\\]/).pop();
   return [path, hit.title].some(v => v?.toLowerCase() === literal) ||
     hit.text.toLowerCase().split(/[^\p{L}\p{N}._-]+/u).includes(literal);
@@ -52,14 +56,30 @@ export function orderEvidence(query: string, hits: readonly Evidence[]): Evidenc
   return result;
 }
 
-/** Try the lexical index only for a literal. On a miss keep all caller-specified
- * hybrid parameters, including partition, scopes and per-document limits. */
+/** A named document narrows retrieval. Other literal identifiers are only
+ * ranking hints, so a miss can still fall back to the original hybrid query. */
 export async function searchWithReference(
   ipc: Pick<SavaletdClient, "searchIndex">,
   params: IndexSearchParams,
   literal = exactReference(params.query),
   lexicalTopK = params.top_k,
 ): Promise<IndexSearchResult> {
+  const source = params.source_path !== undefined ? { path: sourcePath(params.source_path), topic: params.query }
+    : sourceReference(params.query) ?? (literal ? sourceReference(literal) : undefined);
+  if (source) {
+    const { path, topic } = source;
+    if (!path || !params.visible_scopes.length) return { hits: [] };
+    // A vector-only request is still vector-only. For a document lookup,
+    // search the current authorized chunks, even if none names its file.
+    const page = await ipc.searchIndex(params.mode === "vector" ? params : {
+      ...params, query: topic || path, source_path: path, mode: "lexical",
+    });
+    // Old daemons and custom adapters may ignore the optional path. In
+    // particular, a cross-reference in a different file is not its body.
+    return { ...page, hits: page.hits.filter(hit => sourceMatches(hit, path) &&
+      params.visible_scopes.includes(hit.visibility) &&
+      (!params.workspace_id || params.workspace_id === hit.locator.workspace_id)) };
+  }
   if (literal && params.mode === "hybrid") {
     const exact = await ipc.searchIndex({ ...params, mode: "lexical", top_k: lexicalTopK }).catch(error => {
       if (ipcDenialCode(error)) throw error;

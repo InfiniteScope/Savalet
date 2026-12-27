@@ -213,6 +213,8 @@ fn is_fatal_embed_error(err: &IndexError) -> bool {
 /// 单次检索的可选调优参数（全部具备安全默认值，保持向后兼容）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchOptions {
+    /// Explicit authorized index key or basename, never a filesystem path.
+    pub source_path: Option<String>,
     /// 每个命中结果前后各自拼接的相邻分块数（0–3，0 = 关闭）。
     pub adjacent_chunks: u8,
     /// Aggregate matching passages by section and select relevant children.
@@ -230,6 +232,7 @@ pub struct SearchOptions {
 impl Default for SearchOptions {
     fn default() -> Self {
         Self {
+            source_path: None,
             adjacent_chunks: 0,
             parent_child_enabled: false,
             rrf_vector_weight: 1.0,
@@ -1069,6 +1072,77 @@ impl SqliteIndex {
         Ok(())
     }
 
+    /// Query only the current chunks of authorized files. Scope and path
+    /// checks precede ranking. Each matching file gets a first passage
+    /// before more passages from the same file are considered.
+    fn search_source(
+        &self,
+        visible_scopes: &[String],
+        workspace_id: Option<&str>,
+        source: &str,
+        query: &str,
+        limit: u32,
+    ) -> Result<Vec<ChunkRow>, IndexError> {
+        let key = source.replace('\\', "/");
+        if key.encode_utf16().count() > 512
+            || key.trim() != key
+            || key.starts_with('~')
+            || key.contains(':')
+            || key.chars().any(|c| c.is_ascii_control())
+            || key.split('/').any(|part| matches!(part, "" | "." | ".."))
+        {
+            return Ok(Vec::new());
+        }
+        let terms = if query == key {
+            Vec::new()
+        } else {
+            build_fts_relaxed_query(query)
+                .map(|q| q.match_terms.into_iter().take(12).collect())
+                .unwrap_or_default()
+        };
+        let score = if terms.is_empty() {
+            "0".to_owned()
+        } else {
+            vec!["(instr(lower(c.text), ?) > 0)"; terms.len()].join(" + ")
+        };
+        let mut values: Vec<_> = terms.into_iter().map(Value::Text).collect();
+        let mut filter = format!("f.visibility IN ({})", placeholders(visible_scopes.len()));
+        values.extend(visible_scopes.iter().cloned().map(Value::Text));
+        if let Some(workspace) = workspace_id {
+            filter.push_str(" AND f.workspace_id = ?");
+            values.push(Value::Text(workspace.to_owned()));
+        }
+        let target = if key.contains('/') {
+            values.push(Value::Text(key));
+            "replace(f.rel_path, char(92), '/')"
+        } else {
+            values.extend([Value::Text(format!("/{key}")), Value::Text(format!("/{key}"))]);
+            "substr('/' || replace(f.rel_path, char(92), '/'), -length(?))"
+        };
+        values.push(Value::Integer(i64::from(limit)));
+        let sql = format!(
+            "WITH matches AS (
+                SELECT c.id, c.file_id, c.start_line, {score} AS relevance
+                FROM files f CROSS JOIN chunks c ON c.file_id = f.file_id
+                WHERE {filter} AND {target} = ? COLLATE NOCASE
+                  AND {CURRENT_CHUNK} AND trim(c.text) != ''
+             ), ranked AS (
+                SELECT id, relevance, row_number() OVER (
+                  PARTITION BY file_id ORDER BY relevance DESC, start_line, id
+                ) AS pos FROM matches
+             )
+             SELECT c.id, c.doc_id, c.start_line, c.end_line, c.title, c.text,
+                    c.rel_path, c.workspace_id, c.content_hash, f.visibility,
+                    c.file_id, c.heading, c.chunk_index
+             FROM ranked r JOIN chunks c ON c.id = r.id JOIN files f ON f.file_id = c.file_id
+             ORDER BY r.pos, r.relevance DESC, c.start_line, c.id LIMIT ?"
+        );
+        let conn = self.catalog.read_conn()?;
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(values), row_to_chunk)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     fn search_lexical(
         &self,
         visible_scopes: &[String],
@@ -1490,7 +1564,11 @@ impl SqliteIndex {
         let mut results: Vec<(FusedEntry, f32, f32)> = fused
             .into_values()
             .map(|entry| {
-                let weight = chunk_quality_weight(&entry.chunk.rel_path, &entry.chunk.text, query);
+                let weight = if options.source_path.is_some() {
+                    1.0
+                } else {
+                    chunk_quality_weight(&entry.chunk.rel_path, &entry.chunk.text, query)
+                };
                 let final_score = entry.raw_score * weight;
                 (entry, final_score, weight)
             })
@@ -1936,7 +2014,11 @@ impl SearchEngine for SqliteIndex {
             (options.max_chunks_per_doc > 0 && options.max_chunks_per_doc < top_k);
         let candidate_limit = (top_k * 3).max(if diversify { 32 } else { 12 });
 
+        let mode = if options.source_path.is_some() { SearchMode::Lexical } else { mode };
         let run_lexical = |limit: u32| -> Result<Vec<ChunkRow>, IndexError> {
+            if let Some(source) = &options.source_path {
+                return self.search_source(visible_scopes, workspace_id, source, query, limit);
+            }
             // 第一阶段：严格短语 AND 词法检索（最高精度）。
             let mut lexical = match build_fts_query(query) {
                 Some(fts_query) => {
@@ -2538,6 +2620,54 @@ mod tests {
         std::fs::write(&fixture.article_path, "# Replaced\nnew document").unwrap();
         catalog.scan_workspace_detailed(ws, ScanMode::Full).unwrap();
         assert!(hits().is_empty());
+    }
+
+    #[test]
+    fn exact_source_is_current_scoped_and_ranked_inside_the_requested_file() {
+        let fixture = Fixture::new(None, DEFAULT_MAX_SLICE_LINES);
+        let ws = &fixture.public_ws;
+        let index = fixture.index.with_chunking_config(ChunkingConfig {
+            smart_chunk: false,
+            chunk_separator: "---".into(),
+            chunk_overlap_chars: 0,
+            ..Default::default()
+        });
+        let path = ws.root_path.join("east/展厅 A.md");
+        write(&path, "Welcome\n---\nReservations open Friday\n---\nDetails here");
+        write(&ws.root_path.join("west/展厅 A.md"), "Separate branch");
+        write(&ws.root_path.join("mirror.md"), "Reservations in 展厅 A.md");
+        write(&ws.root_path.join("旧展厅 A.md"), "Reservations Thursday");
+        scan_and_index(&fixture.catalog, &index, ws);
+        let query = |source: &str, text: &str, workspace| {
+            index.search_detailed(
+                std::slice::from_ref(&ws.visibility),
+                workspace,
+                text,
+                SearchMode::Hybrid,
+                2,
+                &SearchOptions {
+                    source_path: Some(source.into()),
+                    include_diagnostics: true,
+                    ..Default::default()
+                },
+            ).unwrap()
+        };
+        let page = query("展厅 A.MD", "reservations", None);
+        assert_eq!(page.hits.len(), 2);
+        assert_eq!(page.diagnostics.unwrap().effective_mode, SearchMode::Lexical);
+        assert_eq!(page.hits[0].locator.path.as_deref(), Some("east/展厅 A.md"));
+        assert!(page.hits[0].text.contains("Friday"));
+        assert!(page.hits[1].text.contains("Separate branch"));
+        let exact = query("east\\展厅 A.md", "east/展厅 A.md", Some(&ws.workspace_id));
+        assert!(exact.hits[0].text.contains("Welcome"));
+        assert!(exact.hits.iter().all(|item| item.doc_id == page.hits[0].doc_id));
+        for invalid in ["secret.md", "missing.md", "../展厅 A.md", "C:/east/展厅 A.md"] {
+            assert!(query(invalid, "Reservations", None).hits.is_empty());
+        }
+        assert!(query("tarjan.md", "Tarjan", Some("ws_private")).hits.is_empty());
+        write(&path, "Different content without a fresh index");
+        fixture.catalog.scan_workspace_detailed(ws, ScanMode::Full).unwrap();
+        assert!(query("east/展厅 A.md", "Reservations", None).hits.is_empty());
     }
 
     #[test]
@@ -3703,6 +3833,7 @@ mod tests {
                 SearchMode::Lexical,
                 5,
                 &SearchOptions {
+                    source_path: None,
                     adjacent_chunks: 1,
                     parent_child_enabled: false,
                     rrf_vector_weight: 1.5,

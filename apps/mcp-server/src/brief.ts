@@ -1,4 +1,4 @@
-import { APPROXIMATE_MATCH_NOTE, IpcClientError, ipcDenialCode, needsCoverage, orderEvidence, searchForCoverage, selectCoverage } from "@savalet/contracts";
+import { APPROXIMATE_MATCH_NOTE, IpcClientError, ipcDenialCode, needsCoverage, orderEvidence, searchForCoverage, selectCoverage, sourceReference } from "@savalet/contracts";
 import { randomUUID } from "node:crypto";
 import { fitBriefCitations, layoutBriefExcerpts } from "./brief-excerpts.ts";
 import { findDocumentSeries, hasHistoryQualifier, wantsSeriesOutline } from "./document-series.ts";
@@ -353,6 +353,9 @@ export async function searchContextEvidence(
     signal?.throwIfAborted();
     return result.hits.filter(usable);
   };
+  // A named source is a hard constraint, including when it is missing.
+  // Do not replace it with a catalogue-derived series or a looser query.
+  if (sourceReference(query)) return selectEvidence(query, await search(query), limit);
   const focus = topic !== query && topic.length >= 4 ? topic : query;
   const ordinary = async () => {
     const hits = await search(focus);

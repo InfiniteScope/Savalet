@@ -594,6 +594,9 @@ pub struct SearchDiagnostics {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IndexSearchParams {
+    /// Exact relative index key or basename, never an access grant or a host path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
     pub visible_scopes: Vec<String>,
     pub workspace_id: Option<String>,
     pub query: String,
