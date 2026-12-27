@@ -80,6 +80,37 @@ test("bounded private catalog, multilingual ranking, ties, and continuation outs
   assert.ok(audit.snapshot().some(row => row.target.action === "discover"));
 });
 
+test("source exclusions narrow discovery and invocation, leaving unrelated readers intact", async t => {
+  const data: (Skill|Connection)[] = [skill("glaze", "配色方案"),{
+    id: randomUUID(), kind:"mcp", enabled:true, name:"Reader", url:"http://127.0.0.1:8000/mcp",
+    readers:[{name:"query_notes",description:"配色材料",field:"q",fingerprint:"b".repeat(64)}],
+  }];
+  for (const [message,skillAllowed,mcpAllowed] of [
+    ["分别用技能和 MCP 查询配色",true,true],
+    ["不要查 MCP，按技能整理配色",true,false],
+    ["Don't use any external plugins",false,false],
+    ["Do not call MCP or skills",false,false],
+    ["Don’t use skills, check local sources",false,true],
+    ["只用 Savalet 的资料",false,false],
+    ["不要用任何外部插件",false,false],
+    ["这部分别用技能，只查 MCP",false,true],
+    ["用技能，MCP 这次别查。",true,false],
+    ["不向 MCP 发送查询",true,false],
+    ["请不要使用所有插件",false,false],
+    ["请查 MCP 不要用技能",false,true],
+    ["别的技能和 MCP 能做什么？",true,true],
+  ] as const) {
+    const {runtime,ctx}=loaded(t,data,message);
+    for (const [tool_name,allowed] of [["skill.read",skillAllowed],["mcp.read",mcpAllowed]] as const) {
+      assert.equal(runtime.has(tool_name),allowed,message);
+      assert.equal(runtime.listTools().some(t=>t.name===tool_name),allowed,message);
+      const r=await runtime.invoke(ctx,{tool_name,call_id:"test",arguments:{discover:true}});
+      assert.equal(r.status==="success",allowed,message);
+      if (!allowed) assert.doesNotMatch(JSON.stringify(r.content),/配色|glaze|Reader/u);
+    }
+  }
+});
+
 test("discovery validates arguments, context, cancellation and each live grant after execution", async t => {
   const first = skill("posters", "Design diagrams");
   const second = skill("slides", "Presentation slides");

@@ -112,8 +112,13 @@ test("DSH reads are scoped to a local owner Work turn, literal query and live gr
   assert.equal(evaluatePolicy(owner, "dsh.search").allowed, false);
   for (const ctx of [guest, { ...owner, strict_grounding: true }, { ...owner, message: "不要查 DSH" },
     { ...owner, message: "别去搜 DSH" }, { ...owner, message: "Don’t query the DSH library." },
-    { ...owner, message: "no plugins" }, { ...owner, interaction_mode: "chat" as const }]) {
+    { ...owner, message: "no plugins" }, { ...owner, message:"请勿使用 MCP 和 DSH" },
+    { ...owner, message:"这部分别查 DSH" }, { ...owner, message:"只查 Savalet" },
+    { ...owner, interaction_mode: "chat" as const }]) {
     assert.ok(!tools(ctx).has("dsh.search"));
+  }
+  for (const message of ["分别查 DSH 和本机资料", "请不要用 MCP，只查 DSH。","查找别的资料，先查 DSH"]) {
+    assert.ok(tools({...owner,message}).has("dsh.search"));
   }
   const runtime = tools(owner);
   assert.ok(runtime.has("dsh.search"));

@@ -241,6 +241,28 @@ test("a large catalog supports a long sequence of distinct lookups and actions, 
   assert.match(result.text, /六项/);
 });
 
+test("a revoked nested reader is no longer offered even below the top-level paging threshold", async()=>{
+  let active = true;
+  class NestedRuntime extends ToolRuntime {
+    override listTools() {
+      return super.listTools().filter(t => active || t.name !== "mcp.read");
+    }
+  }
+  const runtime = new NestedRuntime();
+  for (const name of ["mcp.read","table.read"]) runtime.register({name,description:name,
+    action:"catalog.read",resolveTarget:()=>({owner_only:true}),execute:async()=>{
+      active=false;
+      return {call_id:"r",status:"success",evidence_ids:[],truncated:false,content:{text:"数量17"}};
+    }});
+  const offers:boolean[]=[];
+  const llm = new MockLlmGateway({handler:({call_index:i,options})=>{
+    offers.push(names(options.tools??[]).has("mcp.read"));
+    return i? {text:"数量为17。"} : {tool_calls:[{call_id:"table",tool_name:"table.read",arguments:{}}]};
+  }});
+  await handleRequest(request,{ipc:createMockSavaletdClient(),tools:runtime,llm});
+  assert.deepEqual(offers,[true,false]);
+});
+
 test("a registration during generation cannot add a callable plugin to the current turn", async () => {
   const { runtime, log } = setup();
   const llm = new MockLlmGateway({ handler: ({ call_index }) => {

@@ -33,6 +33,9 @@ const CANCEL = /不要|不必|禁止|别(?!人|的)|无需|不用|不允许|不�
 const LOOKUP = /查|搜|核对|核实|翻|检索|参考|读取|打开|找|管|看/;
 const WEB_REQUEST = /^(?:你|请|只|直接|再|就|帮我|麻烦|改为|去|到|在){0,5}(?:联网|上网|网上|全网)(?:帮我|给我|去)?(?:搜索|检索|查询|查查|查一下|搜搜|搜一下|查|搜|找)(.+)$/;
 
+// Only for intent classification. Keep "这部分别查" as an explicit veto.
+const intentText = (message: string) => message.replace(/(?<!部)分别(?=\s*(?:查|搜|用|去|访问|使用|调用|检索|核对|查看|读取|看|打开|翻|找|在|从|到|联网|上网|帮我))/gu,"分开");
+
 function cancelled(clause: string, source: RegExp): boolean {
   const offset = clause.search(CANCEL);
   if (offset < 0) return false;
@@ -41,12 +44,14 @@ function cancelled(clause: string, source: RegExp): boolean {
 }
 
 export function declinesWeb(text: string): boolean {
+  text = intentText(text);
   return text.split(CLAUSE).some(part => cancelled(part, WEB_SOURCE) ||
     /(?:都别查|不要搜|不用搜|别搜|别去搜|别给我搜|不要在网上)/.test(part)) ||
     /(?:don['’]t|do not|without)\s+(?:search(?:ing)?|brows(?:e|ing))\s+(?:the\s+)?(?:web|internet)/i.test(text);
 }
 
 export function declinesLocalLookup(text: string): boolean {
+  text = intentText(text);
   if (/(?:别|不要|不用|不必|无需|禁止|先不)(?:再|去)?(?:查|搜|检索|查找|搜索)(?:任何|其他|别的)?资料(?:[，,。！!？?；;\s]|$)/.test(text) ||
       /(?:只|仅)(?:根据|凭|用|看|按)(?:这轮|本轮|我|这次)(?:发的|贴的|给的|提供的)(?:材料|内容|文字|文本|附件)/.test(text)) return true;
   return text.split(CLAUSE).some(part => cancelled(part, LOCAL_SOURCE)) ||
@@ -64,7 +69,7 @@ export function webOnlyClause(ctx: RequestContext): string | undefined {
 }
 
 export function requestsLocalLookup(text: string): boolean {
-  return text.split(CLAUSE).some(part => LOCAL_SOURCE.test(part) && !cancelled(part, LOCAL_SOURCE));
+  return intentText(text).split(CLAUSE).some(part => LOCAL_SOURCE.test(part) && !cancelled(part, LOCAL_SOURCE));
 }
 
 // A follow-up may refer to a private conversation. Only synthesize queries

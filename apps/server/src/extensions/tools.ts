@@ -172,10 +172,37 @@ function mcpTool(store: ExtensionStore, catalog: McpCatalog, allowsQuery: Allows
   };
 }
 
-function declinesBridge(message: string) {
-  return /(?:不要|禁止|别|无需|不用|不许|不准|不使用|不必)(?:再|去)?\s*(?:查[询看找]?|搜[索]?|访问|使用|调用|用|检索)?\s*(?:任何|其他)?\s*(?:dsh|外部(?:资料|知识库|插件)|插件|扩展)/i.test(message) ||
-    /\b(?:do not|don['’]t|without|avoid|skip|no)\s+(?:(?:search(?:ing)?|use|using|check(?:ing)?|access(?:ing)?|query(?:ing)?|call(?:ing)?)\s+)?(?:(?:the|any|external)\s+)*(?:dsh|plugins?|extensions?)\b/i.test(message) ||
-    /(?:只|仅)(?:用|使用|查|搜索|检索)?\s*savalet|\bsavalet only\b/i.test(message);
+type Source = "dsh" | "mcp" | "skill";
+
+// A negative constraint removes a source before its descriptors can be
+// embedded or offered. Understanding text can never add a grant. Keep the
+// original message intact for argument validation, e.g. "分别查" != "别查".
+function excludedSources(message: string) {
+  const excluded = new Set<Source>();
+  const text = message.normalize("NFKC").toLowerCase().replace(/(?<!部)分别(?=\s*(?:查|搜|用|去|访问|使用|调用|检索|读取))/gu, "分开");
+  const all = () => { excluded.add("dsh"); excluded.add("mcp"); excluded.add("skill"); };
+  if (/(?:只|仅)(?:用|使用|查|搜索|检索)?\s*savalet(?![a-z0-9_])|\bsavalet only\b|\bonly (?:use |search |check )?savalet\b/u.test(text)) all();
+  const veto = (kind: string) => {
+    if (kind === "dsh" || kind === "mcp") excluded.add(kind);
+    else if (kind === "技能" || kind.startsWith("skill")) excluded.add("skill");
+    else all();
+  };
+  for (const clause of text.matchAll(/(?<![a-z0-9_])(dsh|mcp|技能|扩展|插件)\s*(?:暂时?|这次|本次|先)?(?:别|不要|不要再|请勿|不)(?:用|调用|访问|查[询找看]?|搜[索]?|读取|检索)(?:了)?(?=\s*(?:[,。;?!、.]|$))/gu)) {
+    veto(clause[1]!);
+  }
+  const negative = /(?:不要|请勿|禁止|不得|别|无需|不用|不许|不准|不必|不允许|不需要|暂不|先不|不(?=查|用|访问|使用|调用|读取|检索|向|给|搜|连接|依赖|再))(?:再|去|直接)?\s*(?:查[询看找]?|搜[索]?|访问|使用|调用|用|检索|读取|依赖|连接|打开|通过|向|给)?\s*|\b(?:do not|don['’]t|without|avoid|skip|never|no)\s+(?:(?:search(?:ing)?|use|using|check(?:ing)?|access(?:ing)?|read(?:ing)?|query(?:ing)?|call(?:ing)?|consult(?:ing)?)\s+)?/giu;
+  for (const match of text.matchAll(negative)) {
+    let tail = text.slice(match.index + match[0].length, match.index + match[0].length + 128);
+    for (let i = 0; i < 4; i++) {
+      const target = /^(?:任何|其他|所有|外部的?|本机|已授权的?|本地的?|(?:the|any|all|my|local|external)\s+){0,3}\s*(dsh(?![a-z0-9_])|mcp(?![a-z0-9_])|技能|skills?\b|插件|扩展|外部资料|外部知识库|(?:plugins?|extensions?|tools?)\b)/iu.exec(tail);
+      if (!target) break;
+      veto(target[1]!);
+      const next = tail.slice(target[0].length).match(/^\s*(?:和|或|、|及|与|以及|and\b|or\b|&)\s*/iu);
+      if (!next) break;
+      tail = tail.slice(target[0].length + next[0].length);
+    }
+  }
+  return excluded;
 }
 
 function dshTool(store: ExtensionStore, item: DshBridge, source: string, signal: AbortSignal): RegisteredTool {
@@ -376,11 +403,12 @@ export function withExtensions(delegate: ToolRuntime, store: ExtensionStore, own
   // user-supplied search term for the web or a separately authorized MCP.
   const source = querySource(message.replace(skillPrefix, ""));
   const allowsQuery = queryAllowed(source);
-  const skills = extensionCatalog(textItems(items.filter(item => item.kind === "skill" || item.kind === "vendor")), store, source, signal);
-  const readers = extensionCatalog(readerItems(items.filter(item => item.kind === "mcp")), store, source, signal);
+  const blocked = excludedSources(message.replace(skillPrefix, ""));
+  const skills = extensionCatalog(textItems(blocked.has("skill") ? [] : items.filter(item => item.kind === "skill" || item.kind === "vendor")), store, source, signal);
+  const readers = extensionCatalog(readerItems(blocked.has("mcp") ? [] : items.filter(item => item.kind === "mcp")), store, source, signal);
   const dsh = owner.interaction_mode === "work" && items.find(item => item.kind === "dsh");
-  const search = dsh && !declinesBridge(message) && dshTool(store, dsh, source, signal);
-  if (!search && items.every(item => item.kind === "dsh")) return delegate;
+  const search = dsh && !blocked.has("dsh") && dshTool(store, dsh, source, signal);
+  if (!search && !skills.live().length && !readers.live().length) return delegate;
   // A turn can only lose capabilities. Re-enabling an item requires a new turn.
   const runtime = new ExtensionRuntime(delegate, owner, audit, seen => {
     const active = signal.aborted ? [] : items.filter(item => store.active(item));

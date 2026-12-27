@@ -19,7 +19,7 @@ import { buildTemporalVersionCue, buildWorkspaceSkeletonSnippet, enrichEvidenceT
 import { inspectSmallScope, localFactQuestion } from "./local-facts.ts";
 import { buildHarnessInstructionRules, formatEvidenceForPrompt } from "./shared.ts";
 import { conversationInstruction } from "./dialogue.ts";
-import { publicSearchTopics } from "./web-intent.ts";
+import { declinesLocalLookup, declinesWeb, publicSearchTopics } from "./web-intent.ts";
 import {
   buildSearchQuery,
   buildSystemRules,
@@ -3000,6 +3000,17 @@ test("a self-contained schedule uses the supplied budget without invoking a plan
   }
   const lookup = await handleRequest(ownerCtx("看看我的笔记，只有两小时，怎么安排复习？"), { ipc: makeDataset() });
   assert.ok(lookup.trace?.some((t) => t.tool_name === "ipc.searchIndex"));
+});
+
+test("scoped Chinese lookup instructions distinguish parallel actions from a real veto", () => {
+  for (const q of ["分别查我的资料库和文档","分别搜索工作区文件","请分别核对笔记内容和文档","分别查资料"]) {
+    assert.equal(declinesLocalLookup(q),false,q);
+  }
+  assert.equal(declinesWeb("分别搜网上的目录和网页"),false);
+  assert.equal(declinesLocalLookup("这部分别查文件"),true);
+  assert.equal(declinesLocalLookup("分别查资料，但后来我决定不要查文档了"),true);
+  assert.equal(declinesWeb("分别查本地目录和文档，不要联网"),true);
+  assert.equal(declinesWeb("这部分别搜网页"),true);
 });
 
 test("Work keeps local reads when web is declined and blocks unadvertised web calls", async () => {

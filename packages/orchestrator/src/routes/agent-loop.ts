@@ -511,6 +511,8 @@ export async function handleAgentLoop(
     parameters: { ...tool.parameters },
   }));
   let toolSpecs = availableSpecs(descriptors);
+  const nested = new Set(["mcp.read", "skill.read", "dsh.search"]);
+  const dynamicCatalog = toolSpecs.some(t => nested.has(t.name));
   const catalog = new ToolMenu(ctx.message, ctx.viewer.role === "owner" && !deps.agentDelegation ? toolSpecs : []);
   const discovery = ctx.viewer.role === "owner" && ctx.interaction_mode === "work" && !ctx.strict_grounding &&
     !deps.agentDelegation && !explicitInstruction && !deps.requestedPlugin && !deps.requestedSkill &&
@@ -996,6 +998,14 @@ export async function handleAgentLoop(
     const implementing = projectEdit && progress.sourceCount >= 4 && !progress.attempted &&
       !triedImplementation && !retryEdit && !focusedTool;
     if (implementing) triedImplementation = true;
+    // A service or one of its handles may have disappeared while the model
+    // was generating. Refresh nested schemas without adding any late tools.
+    const currentTools = !answerOnly && (dynamicCatalog || catalog.active || descriptors.some(d => !registrationCurrent(d)))
+      ? runtime.listTools() : undefined;
+    if (currentTools && dynamicCatalog) {
+      const active = new Map(availableSpecs(currentTools).map(t => [t.name,t]));
+      toolSpecs = toolSpecs.flatMap(t => nested.has(t.name) ? active.get(t.name) ?? [] : t);
+    }
     const locateTable = discoverTable && !answerOnly ? toolSpecs.filter(t =>
       ["workspace.list_files","workspace.search_files","catalog.query"].includes(t.name)) : [];
     // Narrow only from trusted intent and prior receipts. The failed draft
@@ -1029,8 +1039,7 @@ export async function handleAgentLoop(
     // restrictions. Changing the page must never widen any of those sets.
     const scoped = officeOnly || offeredCorrections.length
       ? selected.map(tool => officeMenu(tool, officeOnly, !!offeredCorrections.length)) : selected;
-    const live = !answerOnly && (catalog.active || descriptors.some(d => !registrationCurrent(d))) ?
-      new Set(runtime.listTools().map(tool => tool.name)) : undefined;
+    const live = currentTools && new Set(currentTools.map(tool => tool.name));
     const eligible = scoped.filter(tool => (!live || live.has(tool.name)) &&
       (!lookups?.verifying || lookups.canRead(tool.name)));
     // A user-set short plan can leave no time to discover, act and answer.
