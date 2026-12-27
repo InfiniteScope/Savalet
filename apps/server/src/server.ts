@@ -1,5 +1,6 @@
 import { createCoreClient } from "@savalet/contracts";
 import { createCoreSessions, type WorkbenchSessions } from "./core-sessions.ts";
+import { createSessionQueue } from "./session-queue.ts";
 import { listenHttp } from "@savalet/contracts/listen";
 import { spawn } from "node:child_process";
 import { checkMcp, type McpCheck } from "./mcp-doctor.ts";
@@ -141,6 +142,7 @@ import {
   clientIp,
   hashClientKey,
   isDirectLoopback,
+  normalizeSessionId,
   readMessage,
   type ChatInputLike,
 } from "./context.ts";
@@ -207,6 +209,7 @@ import {
 import {
   COMPACT_THRESHOLD_PRESETS,
   SessionStoreError,
+  assertValidSessionId,
   createSessionStore,
   type CompactionCheckpoint,
   type SessionContextStats,
@@ -1350,6 +1353,8 @@ export async function createSavaletServer(
   const sessionStore: WorkbenchSessions = env.SAVALET_CORE_ATTACHED === "1"
     ? await createCoreSessions(sessionOptions, createCoreClient(config.ipc.endpoint, env.SAVALET_IPC_TOKEN ?? ""))
     : createSessionStore(sessionOptions);
+  const sessionTurns = createSessionQueue();
+  const deletingSessions = new Set<string>();
   function clearMissingDefaultPartition(): void {
     const { default_partition_id } = sessionStore.getSettings();
     if (default_partition_id && !knowledgeOrg.findPartition(default_partition_id)) {
@@ -2255,6 +2260,26 @@ export async function createSavaletServer(
       sendFailure(res, body.status, body.error ?? "INVALID_BODY");
       return;
     }
+    if (!owner) return handleChatBody(req, res, stream, { value: body.value });
+    // Reserve the same ID used by the owner context, including when the
+    // client omitted it. Never share a fallback queue across new chats.
+    const id = normalizeSessionId(body.value.session_id, "owner");
+    if (deletingSessions.has(id)) return sendFailure(res, 409, "WORK_TASK_BUSY");
+    const slot = sessionTurns.reserve(id);
+    try {
+      await handleChatBody(req, res, stream, { value: { ...body.value, session_id: id } },
+        { bearer: auth.method === "bearer_token", previous: slot.previous });
+    } finally {
+      slot.release();
+    }
+  }
+
+  async function handleChatBody(
+    req: IncomingMessage, res: ServerResponse, stream: boolean,
+    body: { value: Record<string, unknown> },
+    ownerTurn?: { bearer: boolean; previous: Promise<void> | undefined },
+  ): Promise<void> {
+    const owner = ownerTurn !== undefined;
     const originalMessage = readMessage(body.value.message, owner ? 64_000 : 4000);
     if (!originalMessage) {
       sendFailure(res, 400, "INVALID_MESSAGE");
@@ -2320,7 +2345,7 @@ export async function createSavaletServer(
       }
       permissionMode = body.value.permission_mode;
       if (permissionMode === "auto_write") {
-        const sameOriginOrBearer = auth.method === "bearer_token" || isSameOriginStateChange(req);
+        const sameOriginOrBearer = ownerTurn.bearer || isSameOriginStateChange(req);
         if (deployment.mode !== "local" || !isDirectLoopback(req) || hasProxyHeaders(req) || !sameOriginOrBearer) {
           permissionMode = "controlled_write";
         }
@@ -2373,7 +2398,7 @@ export async function createSavaletServer(
     // 身份只能由服务端构造；客户端 JSON 中的 viewer/role/visible_scopes 一律忽略。
     const ctx = owner
       ? ownerContext(body.value as ChatInputLike, message)
-      : buildGuestContext(body.value as ChatInputLike, message, ip, clock());
+      : buildGuestContext(body.value as ChatInputLike, message, clientIp(req), clock());
     ctx.strict_grounding = strictGrounding;
     ctx.interaction_mode = interactionMode;
     const resumeRevision = body.value.work_task_revision;
@@ -2499,11 +2524,13 @@ export async function createSavaletServer(
 
     // 主人多轮会话投影与检查点自动压缩（访客绝不读写主人持久化会话）。
     let autoCompaction: { checkpoint: CompactionCheckpoint; stats: SessionContextStats } | undefined;
+    let projectedSessionCreatedAt: string | undefined;
     if (owner && !delegation && !command) {
       try {
-        await sessionStore.ensureSession(ctx.session_id, {
+        const currentSession = await sessionStore.ensureSession(ctx.session_id, {
           ...(requestedPartitionId ? { partition_id: requestedPartitionId } : {}),
         });
+        projectedSessionCreatedAt = currentSession.created_at;
         let projection = await sessionStore.projectContext(ctx.session_id, message);
         if (projection.stats.needs_compaction) {
           const compacted = await background.run("compression", () => sessionStore.compactSession(ctx.session_id, {
@@ -2967,7 +2994,8 @@ export async function createSavaletServer(
 
     res.once("close", onResponseClosed);
     if (res.destroyed) turnAbort.abort();
-    if (stream) {
+    const startSseKeepalive = () => {
+      if (!stream) return;
       sseKeepaliveTimer = setInterval(() => {
         if (res.writableEnded || res.destroyed) {
           stopSseKeepalive();
@@ -2976,7 +3004,8 @@ export async function createSavaletServer(
         res.write(": keepalive\n\n");
       }, 15_000);
       sseKeepaliveTimer.unref?.();
-    }
+    };
+    startSseKeepalive();
     const activity = owner && deployment.mode === "local"
       ? background.start(interactionMode === "work" ? "work" : "chat") : undefined;
     // Do not report completion before readback/rollback, or if the client
@@ -3071,6 +3100,18 @@ export async function createSavaletServer(
           compacted_checkpoint?: CompactionCheckpoint;
         }
       | undefined;
+    // Responses can stream concurrently. Publish whole pairs in the order
+    // accepted, after file verification and outside the workspace mutex.
+    if (ownerTurn?.previous && !disconnected()) {
+      startSseKeepalive();
+      const previous = ownerTurn.previous;
+      await new Promise<void>(resolve => {
+        const ready = () => { res.off("close", ready); resolve(); };
+        res.once("close", ready);
+        void previous.then(ready);
+      });
+      stopSseKeepalive();
+    }
     if (owner && !disconnected()) {
       try {
         const recordedMessage =
@@ -3080,6 +3121,7 @@ export async function createSavaletServer(
         // A grant covers this Work turn, not future automatic context or profile learning.
         const externalLookup = answer.trace?.some(step => step.tool_name === "dsh.search");
         const recorded = await sessionStore.recordExchange(ctx.session_id, {
+          expected_created_at: projectedSessionCreatedAt,
           user_message: recordedMessage,
           exclude_from_profile: !learnFromExchange || !!externalLookup,
           ...((command || externalLookup) && { exclude_from_context: true }),
@@ -6865,9 +6907,13 @@ export async function createSavaletServer(
         return;
       }
       if (req.method === "DELETE") {
+        let deleting: string | undefined;
         try {
-          const owner = ownerContext({ session_id: sessionId }, "");
-          if (!isIsolatedTestDataDir && work.busy(owner)) return sendFailure(res, 409, "WORK_TASK_BUSY");
+          const owner = ownerContext({ session_id: assertValidSessionId(sessionId) }, "");
+          if (deletingSessions.has(owner.session_id) || sessionTurns.busy(owner.session_id) ||
+              (!isIsolatedTestDataDir && work.busy(owner))) return sendFailure(res, 409, "WORK_TASK_BUSY");
+          deleting = owner.session_id;
+          deletingSessions.add(deleting);
           const deleted = await sessionStore.deleteSession(sessionId);
           if (!deleted) {
             sendFailure(res, 404, "SESSION_NOT_FOUND");
@@ -6882,6 +6928,8 @@ export async function createSavaletServer(
           } else {
             sendFailure(res, 500, "SESSION_DELETE_FAILED");
           }
+        } finally {
+          if (deleting) deletingSessions.delete(deleting);
         }
         return;
       }

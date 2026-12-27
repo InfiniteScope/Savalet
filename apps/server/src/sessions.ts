@@ -203,6 +203,8 @@ export interface SessionStore {
   recordExchange(
     sessionId: string,
     exchange: {
+      /** If this turn projected an existing session, never recreate or replace it. */
+      expected_created_at?: string;
       user_message: string;
       user_created_at: string;
       answer: Answer;
@@ -827,6 +829,10 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
     },
 
     recordExchange(sessionId, exchange) {
+      if (exchange.expected_created_at !== undefined &&
+          loadSession(assertValidSessionId(sessionId))?.created_at !== exchange.expected_created_at) {
+        throw new SessionStoreError(409, "SESSION_CONFLICT", "会话在回复期间已删除或替换");
+      }
       const previous = ensureSession(sessionId, {
         ...(exchange.partition_id !== undefined ? { partition_id: exchange.partition_id } : {}),
       });

@@ -1,4 +1,5 @@
 import type { CoreClient } from "@savalet/contracts";
+import { createSessionQueue } from "./session-queue.ts";
 import {
   assertValidSessionId, createSessionStore, SessionStoreError,
   type PersistedSession, type SessionStore, type SessionStoreOptions, type SessionSummaryItem,
@@ -25,6 +26,10 @@ export async function createCoreSessions(options: SessionStoreOptions, core: Cor
   };
   const key = (id: string) => `session:${assertValidSessionId(id)}` as const;
   const read = (id: string) => core.read<PersistedSession>(key(id));
+  // Only short read/modify/save pairs queue here. Different sessions, model
+  // calls and compaction work stay parallel. Rust still checks every revision.
+  const writes = createSessionQueue();
+  const write = <T>(id: string, action: () => Promise<T>) => writes.run(key(id), action);
   const snapshot = (store: SessionStore, session: PersistedSession): Snapshot => ({
     ...store.listSessions({ include_archived: true })[0]!, custom_threshold: session.auto_compact_tokens ?? null,
   });
@@ -89,56 +94,66 @@ export async function createCoreSessions(options: SessionStoreOptions, core: Cor
     async createSession(input) {
       const store = build();
       const result = store.createSession(input);
-      await save(store, result.session, null);
+      await write(result.session.session_id, () => save(store, result.session, null));
       return result;
     },
     async ensureSession(id, defaults) {
-      const { value } = await read(id);
-      if (value) return value;
-      const store = build();
-      const session = store.ensureSession(id, defaults);
-      await save(store, session, null);
-      return session;
+      return write(id, async () => {
+        const { value } = await read(id);
+        if (value) return value;
+        const store = build();
+        const session = store.ensureSession(id, defaults);
+        await save(store, session, null);
+        return session;
+      });
     },
     async updateSession(id, patch) {
-      const { value, revision } = await read(id);
-      const store = build(value);
-      const result = store.updateSession(id, patch);
-      await save(store, result.session, revision);
-      return result;
+      return write(id, async () => {
+        const { value, revision } = await read(id);
+        const store = build(value);
+        const result = store.updateSession(id, patch);
+        await save(store, result.session, revision);
+        return result;
+      });
     },
     async deleteSession(id) {
       const valid = assertValidSessionId(id);
-      const { revision } = await read(valid);
-      if (!revision) return false;
-      await core.deleteSession(valid, revision);
-      summaries.delete(valid);
-      recent.delete(valid);
-      return true;
+      return write(valid, async () => {
+        const { revision } = await read(valid);
+        if (!revision) return false;
+        await core.deleteSession(valid, revision);
+        summaries.delete(valid);
+        recent.delete(valid);
+        return true;
+      });
     },
     async projectContext(id, pending) {
       return build(await sessions.ensureSession(id)).projectContext(id, pending);
     },
     async recordExchange(id, exchange) {
-      const { value, revision } = await read(id);
-      const store = build(value);
-      const result = store.recordExchange(id, exchange);
-      await save(store, result.session, revision);
-      return result;
+      return write(id, async () => {
+        const { value, revision } = await read(id);
+        const store = build(value);
+        const result = store.recordExchange(id, exchange);
+        await save(store, result.session, revision);
+        return result;
+      });
     },
     async settleApproval(id, ...args) {
-      const { value, revision } = await read(id);
-      if (!value) return;
-      const store = build(value);
-      const result = store.settleApproval(id, ...args);
-      if (result) await save(store, store.getSession(id)!.session, revision);
-      return result;
+      return write(id, async () => {
+        const { value, revision } = await read(id);
+        if (!value) return;
+        const store = build(value);
+        const result = store.settleApproval(id, ...args);
+        if (result) await save(store, store.getSession(id)!.session, revision);
+        return result;
+      });
     },
     async compactSession(id, opts) {
       const { value, revision } = await read(id);
       const store = build(value);
       const result = await store.compactSession(id, opts);
-      if (result.compacted) await save(store, result.session, revision);
+      if (result.compacted) await write(id, () => save(store, result.session, revision));
       return result;
     },
     async exportMarkdown(id) {

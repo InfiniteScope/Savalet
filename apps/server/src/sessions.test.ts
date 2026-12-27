@@ -3,11 +3,12 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createMockSavaletdClient, type Answer } from "@savalet/contracts";
+import { createMockSavaletdClient, type Answer, type CoreClient } from "@savalet/contracts";
 import { MockLlmGateway, assembleOpenAiMessages } from "@savalet/llm-gateway";
 import { normalizeAppConfig } from "./config.ts";
 import { createSavaletServer } from "./server.ts";
 import { createSessionStore } from "./sessions.ts";
+import { createCoreSessions } from "./core-sessions.ts";
 
 function sampleAnswer(text: string, withEvidence = true): Answer {
   return {
@@ -46,6 +47,124 @@ function sampleAnswer(text: string, withEvidence = true): Answer {
     },
   };
 }
+
+function latch() {
+  let open!: () => void;
+  const wait = new Promise<void>(resolve => { open = resolve; });
+  return { open, wait };
+}
+
+test("parallel owner turns commit in admission order, survive cancellation and block deletion only for their session",
+  { timeout: 12_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(),"savalet-session-turns-"));
+  const token = "owner_session_parallel_test_token";
+  const env = { SAVALET_OWNER_TOKEN: token };
+  const first = latch(), release = latch(), aborted = latch(), last = latch();
+  const server = await createSavaletServer({
+    cwd: dir, sessions_dir: join(dir,"sessions"), env, ipc: createMockSavaletdClient(),
+    config: normalizeAppConfig({ deployment:{mode:"local"}, local_admin:{enabled:true} },env),
+    handler: async (ctx,deps) => {
+      if (ctx.message === "slow") { first.open(); await release.wait; }
+      if (ctx.message === "cancel") {
+        if (!deps.signal?.aborted) {
+          await new Promise<void>(resolve => deps.signal!.addEventListener("abort",() => resolve(),{once:true}));
+        }
+        aborted.open();
+      }
+      if (ctx.message === "failure") throw new Error("synthetic failure");
+      if (ctx.message === "last") last.open();
+      return sampleAnswer("reply-" + ctx.message,false);
+    },
+  });
+  const cancel = new AbortController();
+  t.after(async () => {
+    cancel.abort();
+    release.open();
+    await server.close();
+    rmSync(dir,{recursive:true,force:true});
+  });
+  await server.listen(0,"127.0.0.1");
+  const headers = { Authorization:"Bearer " + token, "Content-Type":"application/json" };
+  const send = (message: string, id?: string, stream=false, signal?: AbortSignal) =>
+    fetch(server.url + (stream ? "/api/chat/stream" : "/api/chat"), { headers, signal, method:"POST",
+      body:JSON.stringify({message,session_id:id,permission_mode:"read_only",interaction_mode:stream ? "work" : "chat"}) });
+  const session = (id: string,method="GET") =>
+    fetch(server.url + "/api/admin/sessions/" + encodeURIComponent(id),{headers,method});
+
+  const slow = send("slow","thread");
+  await first.wait;
+  const stream = await send("cancel","owner:thread",true,cancel.signal);
+  assert.equal(stream.status,200);
+  cancel.abort();
+  await aborted.wait;
+  assert.equal((await send("failure","thread")).status,500);
+  const tail = await send("last","owner:thread",true);
+  await last.wait;
+  for (const id of ["thread","owner:thread"]) {
+    const blocked = await session(id,"DELETE");
+    assert.equal(blocked.status,409);
+    assert.equal((await blocked.json()).error,"WORK_TASK_BUSY");
+  }
+  assert.equal((await (await session("thread")).json()).session.messages.length,0);
+  assert.equal((await send("independent","other")).status,200);
+  assert.equal((await session("other","DELETE")).status,200);
+  assert.equal((await send("fresh")).status,200);
+  release.open();
+  assert.ok((await (await slow).json()).session_context);
+  assert.match(await tail.text(),/event: done/);
+  const saved = (await (await session("thread")).json()).session;
+  assert.deepEqual(saved.messages.map((m:{text:string})=>m.text),["slow","reply-slow","last","reply-last"]);
+  assert.equal((await session("thread","DELETE")).status,200);
+  assert.equal((await session("thread")).status,404);
+});
+
+test("core queues same-session revisions, releases failed writes and never recreates a deleted projected session", async () => {
+  const records = new Map<string,{revision:string;value:unknown}>();
+  const entered = latch(), unlock = latch();
+  let revision = 0;
+  const core: CoreClient = {
+    async attach() { throw new Error("not used"); }, async runtime() { throw new Error("not used"); },
+    async list() { return {items:[]}; },
+    async read<T>(key:string) {
+      const row = records.get(key);
+      return {value:row ? structuredClone(row.value) as T : null,revision:row?.revision ?? null};
+    },
+    async save(key,expected,value) {
+      if (key === "session:thread" && expected === "1") {
+        entered.open();
+        await unlock.wait;
+      }
+      if ((records.get(key)?.revision ?? null) !== expected) throw new Error("STORE_CONFLICT");
+      const row = {revision:String(++revision),value:structuredClone(value)};
+      records.set(key,row);
+      return {revision:row.revision};
+    },
+    async deleteSession(id) { records.delete("session:"+id); },
+  };
+  let time = 0;
+  const sessions = await createCoreSessions({ persist:false, compaction:normalizeAppConfig({}).context_compaction,
+    now:() => new Date(++time * 1000) },core);
+  const original = await sessions.ensureSession("thread");
+  const append = (n:number) => sessions.recordExchange(n%2 ? "thread" : "owner:thread",{
+    expected_created_at:original.created_at, user_message:"question-"+n,
+    user_created_at:original.created_at, answer:sampleAnswer("answer-"+n,false),
+  });
+  const all = [1,2,3,4,5].map(append);
+  const update = sessions.updateSession("thread",{title:"edited"});
+  await entered.wait;
+  await sessions.ensureSession("other");
+  unlock.open();
+  await Promise.all([...all,update]);
+  const current = (await sessions.getSession("thread"))!.session;
+  assert.equal(current.title,"edited");
+  assert.deepEqual(current.messages.map(m=>m.text),[1,2,3,4,5].flatMap(i=>["question-"+i,"answer-"+i]));
+  await sessions.deleteSession("thread");
+  await assert.rejects(append(6),{code:"SESSION_CONFLICT"});
+  assert.equal(await sessions.getSession("thread"),null);
+  await sessions.ensureSession("thread");
+  await assert.rejects(append(7),{code:"SESSION_CONFLICT"});
+  assert.equal((await sessions.getSession("thread"))!.session.messages.length,0);
+});
 
 test("local tool exchanges survive reload but stay out of model history, compaction and profile learning", async t => {
   const dir = mkdtempSync(join(tmpdir(), "savalet-local-history-"));
