@@ -43,10 +43,12 @@ async function send(url: URL, requestBody: Json | undefined, headers: Record<str
     }
     const sid = typeof session === "string" && /^[!-~]{1,512}$/.test(session) ? { session } : {};
     if (session !== undefined && !sid.session) throw new Error("session");
-    if (type !== "application/json" && type !== "text/event-stream") {
-      if (status === 400) return { status, packet: null };
-      throw new Error("content-type");
+    // Legacy servers may reject discovery before producing any RPC body.
+    // Only this initial probe can negotiate initialize from status alone.
+    if (requestBody.method === "server/discover" && (status === 400 || status === 404)) {
+      return { status, packet: null };
     }
+    if (type !== "application/json" && type !== "text/event-stream") throw new Error("content-type");
     const decoder = new TextDecoder("utf-8", { fatal: true });
     let bytes = 0, text = "";
     for await (const chunk of res) {
