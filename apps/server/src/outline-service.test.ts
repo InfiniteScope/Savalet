@@ -3,9 +3,37 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createMockSavaletdClient } from "@savalet/contracts";
+import { createMockSavaletdClient, IpcClientError } from "@savalet/contracts";
 import { MockLlmGateway } from "@savalet/llm-gateway";
 import { createOutlineService } from "./outline-service.ts";
+
+test("outline denial stops before any offline lookup, retry or summary", async () => {
+  const params = { visible_scopes: ["ws:papers"], workspace_id: "ws_papers", doc_id: "doc_paper" };
+  for (const failure of [
+    new IpcClientError("IPC_HTTP_ERROR", "denied", { http_status: 401 }),
+    new IpcClientError("IPC_HTTP_ERROR", "denied", { http_status: 403 }),
+    new IpcClientError("IPC_HTTP_ERROR", "denied", { reason_code: "ACTION_FORBIDDEN" }),
+    new IpcClientError("AUTH_REQUIRED", "denied"),
+    new IpcClientError("SCOPE_FORBIDDEN", "denied"),
+    new IpcClientError("PATH_NOT_FOUND", "removed"),
+  ]) {
+    let reads = 0;
+    let offlineChecks = 0;
+    let summaries = 0;
+    const service = createOutlineService({
+      ipc: {
+        ...createMockSavaletdClient({ files: [], changes: [], evidences: [] }),
+        async getOutline() { reads++; throw failure; },
+      },
+      get sqlite_path() { offlineChecks++; return join(tmpdir(), "unused-outline-fixture.sqlite"); },
+      get_llm() { summaries++; return undefined; },
+    });
+    // Ignore the path binding during initialization. No file is created.
+    offlineChecks = 0;
+    await assert.rejects(service.getOutline(params, { use_llm: true }), error => error === failure);
+    assert.deepEqual({ reads, offlineChecks, summaries }, { reads: 1, offlineChecks: 0, summaries: 0 });
+  }
+});
 
 test("createOutlineService defaults to 0-LLM deterministic outline and caches optional LLM summaries by content_hash", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "savalet-outline-svc-"));

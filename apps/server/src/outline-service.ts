@@ -3,6 +3,7 @@ import { dirname } from "node:path";
 import {
   applyCachedOutlineSummaries,
   createSqliteReadonlySavaletdClient,
+  ipcDenialCode,
   resolveDocumentOutline,
   type CachedOutlineSummary,
   type DocumentOutline,
@@ -56,6 +57,13 @@ const MAX_LLM_OUTLINE_NODES = 36;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function stopsOutlineFallback(error: unknown): boolean {
+  if (ipcDenialCode(error)) return true;
+  const code = isRecord(error) ? error.code : undefined;
+  return code === "SCOPE_FORBIDDEN" || code === "PATH_FORBIDDEN" || code === "PATH_NOT_FOUND" ||
+    code === "AUTH_REQUIRED" || code === "ACTION_FORBIDDEN";
 }
 
 function cacheKey(docId: string, contentHash: string): string {
@@ -151,15 +159,11 @@ export function createOutlineService(options: OutlineServiceOptions): OutlineSer
   async function resolveBaseOutline(params: IndexOutlineParams): Promise<DocumentOutline> {
     if (typeof options.ipc.getOutline === "function") {
       try {
-        const res = await options.ipc.getOutline(params);
+        const res = await resolveDocumentOutline(options.ipc, params);
         return res.outline;
       } catch (error) {
-        const code =
-          error && typeof error === "object" && "code" in error
-            ? (error as { code?: unknown }).code
-            : undefined;
         // 权限错误或原文已不可用时，不能展示本地旧副本。
-        if (code === "SCOPE_FORBIDDEN" || code === "PATH_FORBIDDEN" || code === "PATH_NOT_FOUND") throw error;
+        if (stopsOutlineFallback(error)) throw error;
       }
     }
     if (sqliteClient && options.sqlite_path && existsSync(options.sqlite_path)) {
@@ -167,11 +171,7 @@ export function createOutlineService(options: OutlineServiceOptions): OutlineSer
         const res = await sqliteClient.getOutline!(params);
         return res.outline;
       } catch (error) {
-        const code =
-          error && typeof error === "object" && "code" in error
-            ? (error as { code?: unknown }).code
-            : undefined;
-        if (code === "SCOPE_FORBIDDEN" || code === "PATH_FORBIDDEN" || code === "PATH_NOT_FOUND") throw error;
+        if (stopsOutlineFallback(error)) throw error;
       }
     }
     const fallback = await resolveDocumentOutline(options.ipc, params);
