@@ -614,21 +614,6 @@ export interface PtySessionInfo {
   created_at: string;
 }
 
-export interface PtyOutputChunk {
-  seq: number;
-  data: string;
-}
-
-export interface PtyOutputPage {
-  session_id: string;
-  chunks: PtyOutputChunk[];
-  next_cursor: number;
-  first_seq?: number;
-  dropped?: boolean;
-  alive: boolean;
-  exit_code?: number | null;
-}
-
 export interface VerifierConfirmResult {
   approval_receipt?: ApprovalReceipt;
   status: "success" | "failed" | "denied";

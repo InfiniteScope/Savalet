@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ApiError, confirmNote, fetchAdminPlugins, fetchWorkspaces, previewDesktopFile, scanWorkspace, updateDefaultNotesWorkspace,
 } from "../lib/api.ts";
@@ -33,6 +33,10 @@ interface Props {
 }
 
 function code(error: unknown) { return error instanceof ApiError ? error.code : ""; }
+function accessFailure(error: unknown) {
+  if (code(error) === "NOTES_DISABLED") return "disabled";
+  if (!(error instanceof ApiError) || error.status === 401 || error.status === 403 || error.status >= 500) return "failed";
+}
 
 export function CompanionNotes({ en, active, mod, files, next, pick, plugins }: Props) {
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -48,38 +52,52 @@ export function CompanionNotes({ en, active, mod, files, next, pick, plugins }: 
   const paths = usePathActions(en);
   const [receipt, setReceipt] = useState<Receipt | null>(null);
   const [discarding, setDiscarding] = useState(false);
+  const [copy, setCopy] = useState<"copied" | "manual">();
   const titleInput = useRef<HTMLInputElement>(null);
   const editor = useRef<HTMLTextAreaElement>(null);
   const seq = useRef(0);
   const file = files[0];
+  const blocked = ready === "disabled" || ready === "failed";
+
+  const block = useCallback((reason: "disabled" | "failed") => {
+    setReady(reason);
+    setTargets([]);
+    setCanCreate(false);
+    // Retain only the selected ID for a retry. Never silently choose another folder.
+  }, []);
 
   const refresh = useCallback(async () => {
     const id = ++seq.current;
     setReady("loading");
+    setTargets([]);
     setError("");
     try {
       const [rows, status] = await Promise.all([fetchWorkspaces(true), fetchAdminPlugins()]);
       if (id !== seq.current) return;
+      if (!status.plugins.some(p => p.id === "local-notes" && p.enabled)) return block("disabled");
       const writable = captureTargets(rows);
       setTargets(writable);
       setCanCreate(!rows.some(row => row.is_default_notes || row.id === "ws_local_notes"));
       // A lost write grant must not move the draft into another library.
       setTargetId(old => old || writable[0]?.id || "");
-      setReady(status.plugins.some(p => p.id === "local-notes" && p.enabled) ? "ok" : "disabled");
+      setReady("ok");
     } catch {
-      if (id === seq.current) setReady("failed");
+      if (id === seq.current) block("failed");
     }
-  }, []);
-  useEffect(() => {
+  }, [block]);
+  useLayoutEffect(() => {
     setDiscarding(false);
     if (active) {
       void refresh();
       if (!file) editor.current?.focus();
-    }
+    } else setReady("idle");
+    return () => { seq.current++; };
   }, [active, refresh]);
 
+  useEffect(() => { setCopy(undefined); }, [active, ready, draft]);
+
   useEffect(() => {
-    if (!file || draft || ready !== "ok") return;
+    if (!active || !file || draft || ready !== "ok") return;
     setPreviewError("");
     if ("kind" in file) {
       setDraft({ file, title: file.name, text: file.content });
@@ -94,14 +112,16 @@ export function CompanionNotes({ en, active, mod, files, next, pick, plugins }: 
       setPreview("idle");
     }).catch(err => {
       if (controller.signal.aborted) return;
+      const failure = accessFailure(err);
+      if (failure) return block(failure);
       setPreviewError(code(err));
       setPreview("failed");
     });
     return () => controller.abort();
-  }, [file, ready, draft, retry]);
+  }, [active, file, ready, draft, retry, block]);
 
   async function createDefault() {
-    if (busy || !canCreate) return;
+    if (!active || ready !== "ok" || busy || !canCreate) return;
     setBusy(true);
     setError("");
     try {
@@ -110,6 +130,8 @@ export function CompanionNotes({ en, active, mod, files, next, pick, plugins }: 
       setTargetId(result.workspace_id);
       signalWorkbench("knowledge");
     } catch (err) {
+      const failure = accessFailure(err);
+      if (failure) return block(failure);
       setError(captureError(code(err), en));
     } finally { setBusy(false); }
   }
@@ -120,6 +142,31 @@ export function CompanionNotes({ en, active, mod, files, next, pick, plugins }: 
     setDraft(null);
     setPreview("idle");
     setError("");
+  }
+
+  function edit(field: "title" | "text", value: string) {
+    const nextDraft = { title: "", text: "", ...draft, [field]: value, edited: true };
+    // A completely erased free-form note no longer blocks the import queue.
+    // An attached file stays in the editor even when the user erases all text.
+    setDraft(nextDraft.file || nextDraft.title || nextDraft.text ? nextDraft : null);
+    setError("");
+    setReceipt(null);
+    setDiscarding(false);
+  }
+
+  async function copyDraft() {
+    const field = draft?.text ? editor.current : titleInput.current;
+    if (!field?.value) return;
+    const content = field.value;
+    try {
+      await navigator.clipboard.writeText(content);
+      if (field.isConnected && field.value === content && field.readOnly) setCopy("copied");
+    } catch {
+      if (!field.isConnected || field.value !== content || !field.readOnly) return;
+      field.focus();
+      field.select();
+      setCopy("manual");
+    }
   }
 
   async function index(item: Receipt) {
@@ -143,7 +190,7 @@ export function CompanionNotes({ en, active, mod, files, next, pick, plugins }: 
   const valid = allowedNoteTitle(title);
   const destination = valid && target ? fileDisplayPath(target.root_path, title + ".md") : "";
   const tooLong = !!draft && new TextEncoder().encode(draft.text).length > 256 * 1024;
-  const savable = !!draft?.text.trim() && !!target && valid && !tooLong && !busy && ready === "ok";
+  const savable = active && !!draft?.text.trim() && !!target && valid && !tooLong && !busy && ready === "ok";
   async function save() {
     if (!draft || !savable || !target) return;
     setBusy(true);
@@ -157,8 +204,13 @@ export function CompanionNotes({ en, active, mod, files, next, pick, plugins }: 
       });
       path = saved.rel_path ?? path;
     } catch (err) {
-      setError(captureError(code(err), en));
       setBusy(false);
+      const failure = accessFailure(err);
+      if (failure) {
+        if (failure === "failed") setError(en ? "Save not confirmed. Check the folder before retrying." : "无法确认保存结果，请核对目录后再试。");
+        return block(failure);
+      }
+      setError(captureError(code(err), en));
       if (code(err) === "TARGET_EXISTS") requestAnimationFrame(() => {
         titleInput.current?.focus();
         titleInput.current?.select();
@@ -170,7 +222,8 @@ export function CompanionNotes({ en, active, mod, files, next, pick, plugins }: 
   }
 
   const resolving = !!file && !draft;
-  const fallback = ready === "disabled" || ready === "failed" || resolving && preview === "failed";
+  const fallback = blocked && !draft || resolving && preview === "failed";
+  const copyLabel = draft?.text ? en ? "Copy text" : "复制正文" : en ? "Copy title" : "复制标题";
   return (
     <div className="sv-note" hidden={!active} onKeyDown={e => {
       if (e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -185,7 +238,7 @@ export function CompanionNotes({ en, active, mod, files, next, pick, plugins }: 
         void save();
       }
     }}>
-      {paths.menu}
+      {active && ready === "ok" && paths.menu}
       <div className="sv-mini-row sv-note-target">
         <FolderIcon width={15} height={15} />
         {targets.length ? <select {...(target?.root_path && paths.bind(target.root_path))} aria-label={en ? "Destination" : "保存位置"} value={targetId}
@@ -201,7 +254,7 @@ export function CompanionNotes({ en, active, mod, files, next, pick, plugins }: 
       {draft && waiting > 0 && <div className="sv-mini-queue" role="status">
         {en ? waiting + " waiting · Finish this note first" : "另有 " + waiting + " 份待处理，先保存或跳过当前笔记"}
       </div>}
-      {receipt && <div className="sv-mini-feedback" role="status" tabIndex={0} {...paths.bind(receipt.path)}>
+      {ready === "ok" && receipt && targets.some(row => row.id === receipt.workspace) && <div className="sv-mini-feedback" role="status" tabIndex={0} {...paths.bind(receipt.path)}>
         <span>{receipt.needsScan ? en ? "Saved, indexing failed" : "已保存，索引未完成" : en ? "Indexed" : "已入库"} · {receipt.name}</span>
         <button type="button" className="sv-mini-tool" title={en ? "Copy path" : "复制路径"}
           aria-label={en ? "Copy path" : "复制路径"} onClick={() => void paths.copy(receipt.path)}><CopyIcon width={14} height={14}/></button>
@@ -215,6 +268,20 @@ export function CompanionNotes({ en, active, mod, files, next, pick, plugins }: 
             (en ? "Enable writing on a private, indexed folder in Savalet." : "请在知识库中为已索引的私人目录开启写入。")}
         </div>
       )}
+      {blocked && draft && <div className="sv-note-blocked">
+        <span role="status">{ready === "disabled" ? (en ? "Writing is off. Draft kept in this window." : "写入插件已停用，草稿仅留在本窗口。")
+          : (en ? "Library unavailable. Draft kept in this window." : "无法读取知识库，草稿仅留在本窗口。")}</span>
+        {!!(draft.text || draft.title) && <button type="button" aria-label={copyLabel} title={copyLabel} onClick={() => void copyDraft()}>
+          {copy === "copied" ? <CheckIcon width={15} height={15}/> : <CopyIcon width={15} height={15}/>}
+        </button>}
+        <button type="button" onClick={ready === "disabled" ? plugins : () => void refresh()}>
+          {ready === "disabled" ? en ? "Plugins" : "打开插件" : en ? "Retry" : "重试"}
+        </button>
+      </div>}
+      {blocked && copy && <div className="sv-mini-queue" role="status">
+        {copy === "copied" ? en ? "Copied" : "已复制"
+          : en ? "Selected. Press " + mod + "C to copy." : "内容已选中，按 " + mod + "C 复制。"}
+      </div>}
       {fallback ? <div className="sv-mini-empty" role="alert">
         <strong>{file?.name}</strong>
         <p>{ready === "disabled" ? captureError("NOTES_DISABLED", en) : ready === "failed"
@@ -229,14 +296,10 @@ export function CompanionNotes({ en, active, mod, files, next, pick, plugins }: 
       </div> : (
         <div className="sv-note-paper">
           <input ref={titleInput} type="text" placeholder={hint || (en ? "Note title" : "笔记标题")} aria-label={en ? "Note title" : "笔记标题"}
-            disabled={busy} maxLength={100} value={draft?.title ?? ""} onChange={e => {
-              setDraft({ text: draft?.text ?? "", ...draft, title: e.target.value, edited: true }); setError(""); setReceipt(null); setDiscarding(false);
-            }} />
-          <textarea ref={editor} disabled={busy} spellCheck={false}
+            disabled={busy} readOnly={blocked} maxLength={100} value={draft?.title ?? ""} onChange={e => edit("title", e.target.value)} />
+          <textarea ref={editor} disabled={busy} readOnly={blocked} spellCheck={false}
             placeholder={en ? "Type here, or drop a document to review its text." : "写点什么，或把文件拖到这里预览正文。"}
-            aria-label={en ? "Note text" : "笔记正文"} value={draft?.text ?? ""} onChange={e => {
-              setDraft({ title: draft?.title ?? "", ...draft, text: e.target.value, edited: true }); setError(""); setReceipt(null); setDiscarding(false);
-            }}/>
+            aria-label={en ? "Note text" : "笔记正文"} value={draft?.text ?? ""} onChange={e => edit("text", e.target.value)}/>
         </div>
       )}
       {(error || title && !valid || tooLong) && <p role="alert" className="sv-mini-error">

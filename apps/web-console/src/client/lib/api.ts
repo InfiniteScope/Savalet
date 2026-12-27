@@ -84,7 +84,6 @@ import type {
   ProfileExportPayload,
   ProfileListPayload,
   ProfilePromptBudget,
-  PtyOutputPage,
   PtyPreset,
   PtySessionInfo,
   PublicEmbeddingConfig,
@@ -367,19 +366,6 @@ export async function pickWorkspaceFolder(): Promise<FolderPickResult> {
   };
 }
 
-export interface AddWorkspaceInput {
-  path: string;
-  name?: string;
-  allow_owner_write?: boolean;
-}
-
-export interface AddWorkspaceResult {
-  workspace: WorkspaceInfo | null;
-  workspace_id: string;
-  scanned_files: number;
-  changes_count: number;
-}
-
 function normalizeWorkspace(value: unknown): WorkspaceInfo | null {
   const record = asRecord(value);
   if (!record) return null;
@@ -487,41 +473,6 @@ export interface DesktopPtyFrame {
 
 export function openDesktopPtyStream(sessionId: string, cursor: number): WebSocket {
   return new WebSocket(`/api/admin/desktop/pty/sessions/${encodeURIComponent(sessionId)}/stream?cursor=${cursor}`);
-}
-
-export async function fetchDesktopPtyOutput(
-  sessionId: string,
-  cursor: number,
-): Promise<PtyOutputPage> {
-  return requestJson<PtyOutputPage>(
-    `/api/admin/desktop/pty/sessions/${encodeURIComponent(sessionId)}/output?cursor=${Math.max(0, Math.floor(cursor))}`,
-  );
-}
-
-/** 桌面端多标签终端坞：向 PTY 写入按键或命令。 */
-export async function sendDesktopPtyInput(sessionId: string, data: string): Promise<void> {
-  await requestJson<{ ok?: boolean }>(
-    `/api/admin/desktop/pty/sessions/${encodeURIComponent(sessionId)}/input`,
-    {
-      method: "POST",
-      body: JSON.stringify({ data }),
-    },
-  );
-}
-
-/** 桌面端多标签终端坞：调整 PTY 行列尺寸。 */
-export async function resizeDesktopPtySession(
-  sessionId: string,
-  cols: number,
-  rows: number,
-): Promise<void> {
-  await requestJson<{ ok?: boolean }>(
-    `/api/admin/desktop/pty/sessions/${encodeURIComponent(sessionId)}/resize`,
-    {
-      method: "POST",
-      body: JSON.stringify({ cols, rows }),
-    },
-  );
 }
 
 /** 桌面端多标签终端坞：终止并移除指定 PTY 会话。 */
@@ -681,43 +632,6 @@ export async function inspectWorkspace(path: string): Promise<WorkspaceInspectPa
       ? { embedding_mode: payload.embedding_mode } : {}),
     embedding_model: textOf(payload.embedding_model),
   };
-}
-
-/** 注册并索引本机工作区；服务端负责路径规范化与边界校验。 */
-export async function addWorkspace(input: AddWorkspaceInput): Promise<AddWorkspaceResult> {
-  const payload = await requestJson<Record<string, unknown>>("/api/admin/workspaces", {
-    method: "POST",
-    body: JSON.stringify({
-      path: input.path,
-      root_path: input.path,
-      name: input.name ?? "",
-      allow_owner_write: input.allow_owner_write === true,
-    }),
-  });
-  const workspace =
-    normalizeWorkspace(payload.workspace) ??
-    normalizeWorkspace(payload) ??
-    null;
-  const scan = asRecord(payload.scan);
-  return {
-    workspace,
-    workspace_id: textOf(payload.workspace_id) || workspace?.id || "",
-    scanned_files:
-      numberOf(payload.scanned_files) ??
-      numberOf(payload.indexed_files) ??
-      numberOf(scan?.scanned_files) ??
-      0,
-    changes_count:
-      numberOf(payload.changes_count) ?? numberOf(scan?.changes_count) ?? 0,
-  };
-}
-
-/** 移除本机工作区；公开博客工作区在 UI 层受保护，避免误删。 */
-export async function removeWorkspace(workspaceId: string): Promise<void> {
-  await requestJson<Record<string, unknown>>(
-    `/api/admin/workspaces/${encodeURIComponent(workspaceId)}`,
-    { method: "DELETE" },
-  );
 }
 
 // ---------- 知识库分区与分组 API ----------
@@ -1087,11 +1001,6 @@ export async function fetchProfileSnapshot(
   };
 }
 
-export async function fetchProfile(status?: string, scope?: string): Promise<ProfileEntry[]> {
-  const snapshot = await fetchProfileSnapshot(status, scope);
-  return snapshot.entries;
-}
-
 /** 原地编辑画像条目（内容、标题、分类、作用域、置顶或提升为手动固定）。 */
 export async function updateProfileEntry(
   entryId: string,
@@ -1283,17 +1192,6 @@ export async function fetchSessionDetail(sessionId: string): Promise<SessionDeta
   return requestJson<SessionDetailPayload>(
     `/api/admin/sessions/${encodeURIComponent(sessionId)}`,
   );
-}
-
-export async function createPersistedSession(input: {
-  session_id?: string;
-  title?: string;
-  partition_id?: string | null;
-} = {}): Promise<SessionDetailPayload> {
-  return requestJson<SessionDetailPayload>("/api/admin/sessions", {
-    method: "POST",
-    body: JSON.stringify(input),
-  });
 }
 
 export async function updatePersistedSession(
@@ -2398,11 +2296,12 @@ export interface AgentLearningStatus {
 // Settings can be closed and reopened before the save returns. A fresh view
 // must read the committed value even when no client is enabled (no polling).
 let learningSave: Promise<AgentLearningStatus> | undefined;
-export async function agentLearningApi(action?: LearningAction) {
+export async function agentLearningApi(action?: LearningAction, signal?: AbortSignal) {
   while (learningSave) await learningSave.catch(() => undefined);
+  if (!action) signal?.throwIfAborted();
   const saving = action?.action === "set_recent_default" || action?.action === "set_mode";
   const response = requestJson<AgentLearningStatus>("/api/admin/agent-learning",
-    action ? { method: "POST", body: JSON.stringify(action), keepalive: saving } : {});
+    action ? { method: "POST", body: JSON.stringify(action), keepalive: saving } : { signal });
   if (!saving) return response;
   learningSave = response;
   try { return await response; }

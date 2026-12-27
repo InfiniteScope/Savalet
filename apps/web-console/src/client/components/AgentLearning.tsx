@@ -1,7 +1,7 @@
 import { HISTORY_SOURCES, PROMPT_HOOKS, isHistorySource, isPromptHook, type HistorySource, type PromptHook } from "@savalet/contracts/agent-clients";
 import { hookConfigLocation, hookSnippet, type LocalLaunch } from "../lib/prompt-hooks.ts";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { agentLearningApi, type AgentLearningStatus, type LearningAction, type LearningMode } from "../lib/api.ts";
+import { agentLearningApi, ApiError, type AgentLearningStatus, type LearningAction, type LearningMode } from "../lib/api.ts";
 import { SettingHelp } from "./SettingHelp.tsx";
 import { ConfirmAction } from "./ActionMenu.tsx";
 import "./agent-learning.css";
@@ -10,21 +10,33 @@ const names = { ...HISTORY_SOURCES, ...PROMPT_HOOKS };
 type Source = AgentLearningStatus["clients"][number];
 type SetMode = Extract<LearningAction, { action: "set_mode" }>;
 
+function backfillKey(item: Source, status?: AgentLearningStatus) {
+  const review = item.mode && item.mode !== "local" ? item.mode : undefined;
+  const model = review && !item.model_changed && status?.model;
+  return JSON.stringify([item.client, item.since, review, model && model.id]);
+}
+
 function retentionNotice(en: boolean) {
   return en
     ? "With local embedding matching, Smart and Deep keep up to 128 behavior summaries per client on this device for up to 30 days. They contain no original messages. Turning off the source clears them. This does not extend access to chat history."
     : "同时使用本机向量匹配和智能或深度模式时，每个客户端在本机最多保留 128 条行为摘要，最长 30 天。摘要不含对话原文，关闭该来源即清除。不会扩大历史记录的读取范围。";
 }
 
-function ModePicker({ client, item, en, status, operation, apply }: {
+function ModePicker({ client, item, en, status, operation, apply, onConfirmChange }: {
   client: HistorySource; item: Source; en: boolean; status: AgentLearningStatus;
   operation?: LearningAction; apply: (action: SetMode) => Promise<AgentLearningStatus | undefined>;
+  onConfirmChange: (open: boolean) => void;
 }) {
   const tr = (zh: string, english: string) => en ? english : zh;
   const { model, available } = status;
   const [grant, setGrant] = useState<Extract<SetMode, { model_id: string }>>();
   const [result, setResult] = useState<{ mode: LearningMode; state: "saved" | "failed" | "changed" }>();
   const confirm = grant?.mode;
+  useEffect(() => {
+    if (!grant) return;
+    onConfirmChange(true);
+    return () => onConfirmChange(false);
+  }, [grant, onConfirmChange]);
   // Bind the prompt to the destination the user saw, even across status polls.
   useEffect(() => {
     if (grant && (!available || grant.model_id !== model?.id || grant.since !== item.since)) {
@@ -168,6 +180,8 @@ export function AgentLearning({ en, launch, onReviewSuggestions }: {
   const [loadFailed, setLoadFailed] = useState(false);
   const [retry, setRetry] = useState(0);
   const [confirmRead, setConfirmRead] = useState<string>();
+  const [confirmMode, setConfirmMode] = useState(false);
+  const confirming = confirmMode || !!confirmRead;
   const [saveResult, setSaveResult] = useState<"saved" | "failed">();
   const savingDefault = operation?.action === "set_recent_default";
   const includeRecent = savingDefault ? operation.recent : status?.recent_default === true;
@@ -175,32 +189,70 @@ export function AgentLearning({ en, launch, onReviewSuggestions }: {
   const sources = status?.clients.filter(item => isPromptHook(item.client) === hooks) ?? [];
   const historyEnabled = status?.clients.some(item => !isPromptHook(item.client) && item.enabled);
   const modelEnabled = sources.some(item => item.enabled && item.mode && item.mode !== "local");
+  const reading = useRef<AbortController | null>(null);
+  const hasSummary = useRef(false);
   useEffect(() => {
-    if (pending) return;
-    let live = true;
+    // Read the collapsed summary once. Derive the polling policy directly
+    // from the last response to avoid an extra GET when a source is enabled.
+    if (pending || (!open && hasSummary.current)) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    async function refresh() {
-      let running = false;
-      try {
-        const value = await agentLearningApi();
-        if (!live) return;
-        setStatus(value);
-        setLoadFailed(false);
-        running = value.running;
-      } catch {
-        if (live) setLoadFailed(true);
-      }
-      if (live && open && !hooks && historyEnabled) timer = setTimeout(refresh, running ? 800 : 3000);
+    function stop() {
+      clearTimeout(timer);
+      reading.current?.abort();
+      reading.current = null;
     }
+    async function refresh() {
+      if (document.hidden || reading.current) return;
+      clearTimeout(timer);
+      const controller = new AbortController();
+      reading.current = controller;
+      let delay = 0;
+      try {
+        const value = await agentLearningApi(undefined, controller.signal);
+        if (controller.signal.aborted) return;
+        hasSummary.current = true;
+        setStatus(value);
+        setConfirmRead(key => key && value.available && value.clients.some(item => item.enabled && item.can_backfill &&
+          !item.location_changed && backfillKey(item, value) === key) ? key : undefined);
+        setLoadFailed(false);
+        if (value.available && value.clients.some(item => !isPromptHook(item.client) && item.enabled)) {
+          // Re-check a visible consent prompt promptly if its destination changes.
+          delay = value.running ? 1500 : confirming ? 3000 : 12_000;
+        }
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        if (error instanceof ApiError && [401, 403].includes(error.status)) {
+          hasSummary.current = false;
+          setStatus(undefined);
+          setConfirmRead(undefined);
+        } else delay = 12_000;
+        setLoadFailed(true);
+      } finally {
+        if (reading.current === controller) {
+          reading.current = null;
+          if (open && !hooks && delay && !document.hidden) timer = setTimeout(refresh, delay);
+        }
+      }
+    }
+    function visibility() {
+      if (document.hidden) stop();
+      else if (open || !hasSummary.current) void refresh();
+    }
+    document.addEventListener("visibilitychange", visibility);
     void refresh();
-    return () => { live = false; clearTimeout(timer); };
-  }, [pending, open, hooks, historyEnabled, retry]);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", visibility);
+    };
+  }, [pending, open, hooks, retry, confirming]);
   async function apply(action: LearningAction) {
+    reading.current?.abort();
     setOperation(action);
     setConfirmRead(undefined);
     setFailed(false);
     try {
       const next = await agentLearningApi(action);
+      hasSummary.current = true;
       setStatus(next);
       setLoadFailed(false);
       if (action.action === "set_recent_default") {
@@ -277,7 +329,7 @@ export function AgentLearning({ en, launch, onReviewSuggestions }: {
         const sends = review && !item.model_changed && status?.model;
         const blocked = !!review && !sends;
         const readScope = sends ? { mode: review, model_id: sends.id } : {};
-        const readKey = JSON.stringify([client, item.since, review, sends && sends.id]);
+        const readKey = backfillKey(item, status);
         const extra = sends && <small className="agent-learning-alert">{en
           ? `This mode may send additional sanitized excerpts to ${sends.label} at ${sends.host}. Charges may apply.`
           : `当前模式可能将新增的脱敏片段发送给 ${sends.label}（${sends.host}），可能产生费用。`}</small>;
@@ -303,7 +355,8 @@ export function AgentLearning({ en, launch, onReviewSuggestions }: {
             <span className="v2-switch-thumb" />
           </button>
           {item.enabled && !item.location_changed && status && isHistorySource(client) && <>
-            <ModePicker client={client} item={item} en={en} operation={operation} apply={apply} status={status} />
+            <ModePicker client={client} item={item} en={en} operation={operation} apply={apply} status={status}
+              onConfirmChange={setConfirmMode} />
             <div className="agent-learning-read">
               <ReadStatus item={item} en={en} />
               {blocked && (item.can_backfill || (client === "codex" && item.stats?.limited)) &&

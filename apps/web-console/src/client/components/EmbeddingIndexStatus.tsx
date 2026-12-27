@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { getEmbeddingStatus } from "../lib/api.ts";
 import type { EmbeddingIndexStatus, KnowledgePartitionInfo, PublicEmbeddingConfig } from "../lib/types.ts";
 import { RefreshIcon } from "./icons.tsx";
+import { SettingHelp } from "./SettingHelp.tsx";
 
 interface Props {
   en: boolean;
@@ -69,7 +70,12 @@ export function EmbeddingStatusCard({ en, saved, partitions, onOpenPartition }: 
     <section className="v2-mc-card mc-index" aria-label={tr("向量索引状态", "Vector index status")}>
       <div className="v2-mc-card-head">
         <div>
-          <div className="v2-mc-card-title">{label}{disabled ? "" : tr(` · ${saved.dimensions} 维`, ` · ${saved.dimensions} dimensions`)}</div>
+          <div className="v2-mc-card-title">{label}{disabled ? "" : tr(` · ${saved.dimensions} 维`, ` · ${saved.dimensions} dimensions`)}{" "}
+            <SettingHelp label={tr("向量服务如何帮助发现工具", "How embeddings help find tools")}>
+              {tr("查找工具时，只有已启用且无需密钥的本机向量服务会参与排序。它只接收脱敏后的本轮需求和已授权工具的名称、简介，不接收历史对话。服务不可用时，按名称和关键词查找。",
+                "Tool discovery uses embeddings only when an enabled service runs on this device without an API key. It ranks authorized tools using the redacted current request and their names and descriptions. No chat history is sent. If unavailable, search uses names and keywords.")}
+            </SettingHelp>
+          </div>
           <div className="v2-mc-card-desc" aria-live="polite">
             {loading ? tr("核对运行状态…", "Checking the index…") : error === "changed" ? tr("其他窗口已更改模型，请重新打开设置。", "The model changed in another window. Reopen settings.")
               : error === "unavailable" ? tr("无法核对索引。请检查本地数据服务是否已启动并更新。", "Could not check the index. Check that the local data service is running and up to date.")

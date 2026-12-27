@@ -485,8 +485,8 @@ test("workbench keeps guest/owner views, auth flows and evidence interactions", 
   assert.match(app, /includeDrafts/);
   assert.match(app, /新会话/);
 
-  const ownerPanels = clientSource("components/OwnerPanels.tsx");
-  assert.match(ownerPanels, /ProfileView/);
+  assert.match(app, /import\("\.\/components\/ProfileView\.tsx"\)/);
+  assert.match(app, /<ProfileView\b/);
 
   const profileView = clientSource("components/ProfileView.tsx");
   assert.match(profileView, /用户画像/);
@@ -531,8 +531,9 @@ test("workbench keeps guest/owner views, auth flows and evidence interactions", 
   assert.match(catalog, /加载更多行/);
   assert.match(catalog, /已索引/);
 
-  assert.match(ownerPanels, /选择本机文件夹/);
-  assert.match(ownerPanels, /预览并确认添加/);
+  assert.match(app, /onPickFolder=\{handlePickFolder\}/);
+  assert.match(app, /await inspectWorkspace\(req\.root_path\)/);
+  assert.match(app, /inspection=\{pendingImport\.inspection\}/);
   assert.match(dialogs, /确认让 Savalet 开始阅读此目录/);
   assert.match(dialogs, /作为新的顶级分区根目录/);
   assert.match(dialogs, /添加到已有分区/);
