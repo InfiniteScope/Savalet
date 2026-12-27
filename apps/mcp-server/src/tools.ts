@@ -10,6 +10,7 @@ import {
 } from "@savalet/annotations";
 import {
   USER_PROFILE_CATEGORIES,
+  APPROXIMATE_MATCH_NOTE,
   createLocalKnowledgeClient,
   ipcDenialCode,
   formatOutlineMarkdown,
@@ -259,15 +260,17 @@ function createExecutor(
     if (!decision.allowed) return toolError(decision.reason_code);
 
     try {
+      let approximate = false;
       const hits = await searchContextEvidence(options.ipc, {
         ...evidenceRetrievalParams(options.retrieval),
         visible_scopes: allowedScopes, ...(workspaceId ? { workspace_id: workspaceId } : {}), query, mode,
       }, topK, () => policy(ctx, "catalog.read").allowed,
-      scope => policy(ctx, "knowledge.slice", { scope }).allowed);
+      scope => policy(ctx, "knowledge.slice", { scope }).allowed, () => { approximate = true; });
       const sanitized = distinctEvidenceWindows(hits).map(hit => sanitizeEvidence({
         ...hit, text: evidenceWindow(hit, query, MAX_EVIDENCE_CHARS).text,
       }));
-      return textResult({ hits: sanitized, count: sanitized.length, visible_scopes: allowedScopes });
+      return textResult({ hits: sanitized, count: sanitized.length, visible_scopes: allowedScopes,
+        ...(approximate && sanitized.length ? { match_note: APPROXIMATE_MATCH_NOTE } : {}) });
     } catch (error) {
       return toolError(knowledgeFailureCode(error));
     }

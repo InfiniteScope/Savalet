@@ -203,6 +203,50 @@ test("local correction and external literal suggestions are separate", () => {
   assert.ok(literals.every(s => s !== "NX-7" && input.includes(s) && !s.includes("不允许")));
 });
 
+test("short topic variants need distinct local anchors, one credible reading and a visible caveat",async()=>{
+  const related = hit("manual","A press technician calibrates the lens with an RSL finder.");
+  const calls: IndexSearchParams[]=[];
+  const read = async (query:string,extra:Evidence[],first:Evidence[]=[],mode:IndexSearchParams["mode"]="hybrid")=>{
+    calls.length=0;
+    let caution=0;
+    const page = await searchForCoverage({async searchIndex(p){
+      calls.push(p);
+      return {hits:calls.length===1?first:extra};
+    }},{...params,query,mode},undefined,undefined,undefined,()=>{caution++});
+    return {hits:page.hits,caution};
+  };
+  const usable={hits:[related],caution:1};
+  const miss={hits:[],caution:0};
+  const request="RLS lens finder";
+  assert.deepEqual(await read(request,[related]),usable);
+  assert.deepEqual(calls.map(x=>x.query),[request,"lens finder"]);
+  assert.equal(calls[1]?.mode,"lexical");
+  assert.equal(calls[1]?.workspace_id,params.workspace_id);
+  assert.deepEqual(calls[1]?.visible_scopes,params.visible_scopes);
+  assert.deepEqual(await read("R5L lens finder",[related]),usable);
+  assert.deepEqual(await read(request,[related,hit("other","LRS lens finder")]),miss);
+  assert.deepEqual(await read("CPU power consumption",[hit("other","GPU power consumption")]),miss);
+  assert.deepEqual(await read("T1LNK model status",[hit("other","TILNK model status")]),miss);
+  assert.deepEqual(await read(request,[related,{...hit("extra","LRS lens finder"),visibility:"ws:foreign"}]),usable);
+  assert.deepEqual(await read(request,[{...related,locator:{workspace_id:"other"}}]),miss);
+  assert.deepEqual(await read(request,[hit("far","lens finder " + " detail ".repeat(60) + " RSL")]),miss);
+  assert.deepEqual(await read(request,[related,hit("far","lens finder " + " detail ".repeat(60) + " RSL")]),usable);
+  assert.deepEqual(await read(request,[hit("serial","lens finder RSL-130")]),miss);
+  assert.deepEqual(await read(request,[hit("title","lens finder rsl")]),miss);
+  const exact=hit("literal","RLS lens finder");
+  assert.deepEqual(await read(request,[related,exact]),{hits:[exact],caution:0});
+  assert.deepEqual(await read(request,[related],[exact]),{hits:[exact],caution:0});
+  assert.equal(calls.length,1);
+  for (const protectedName of ['"RLS" lens finder',"型号 RLS lens finder","RLS model lens finder",
+    "RLS lens","RLS-310 lens finder","RLS 2.4 lens finder","RLS/lens finder"]) {
+    assert.deepEqual(await read(protectedName,[related]),miss,protectedName);
+  }
+  assert.deepEqual(await read(request,[related],[],"lexical"),miss);
+  let n=0;
+  await searchForCoverage({async searchIndex(){n++;return {hits:[]};}},{...params,query:request});
+  assert.equal(n,1,"this path requires a caller able to surface tentative matches");
+});
+
 test("co-occurring words beat path-only or disconnected matches without additional calls", async () => {
   const query = "filter spindle head";
   const good = hit("item","stainless filter spindle head");

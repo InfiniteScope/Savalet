@@ -5,7 +5,7 @@ export { ToolDiscovery, ToolVectorCache, type ToolDiscoveryOptions } from "./too
 export { textPage, tailPage } from "@savalet/contracts";
 import {
   formatOutlineMarkdown,
-  searchCandidateCount, orderEvidence, searchForCoverage, selectCoverage,
+  APPROXIMATE_MATCH_NOTE, searchCandidateCount, orderEvidence, searchForCoverage, selectCoverage,
   resolveDocumentOutline,
   type Evidence,
   type FileRecord,
@@ -826,6 +826,7 @@ export function createCoreToolAdapters(
             : "hybrid";
         const topK = integerOrDefault(args.top_k, 5);
         const retrieval = options.retrieval?.();
+        let approximate = false;
         const result = await searchForCoverage(ipc, {
           visible_scopes: scopes,
           ...(retrieval?.parent_child_enabled ? { parent_child_enabled: true } : {}),
@@ -834,7 +835,7 @@ export function createCoreToolAdapters(
           query,
           mode,
           top_k: searchCandidateCount(query, topK, mode),
-        });
+        }, undefined, undefined, undefined, () => { approximate = true; });
         const rawHits = Array.isArray(result.hits) ? result.hits : [];
         const usable = rawHits
           .filter(isUsableEvidence)
@@ -852,6 +853,7 @@ export function createCoreToolAdapters(
           call_id: "",
           status: "success",
           content: {
+            ...(approximate && compacted.length ? { match_note: APPROXIMATE_MATCH_NOTE } : {}),
             hits: compacted.map((item) => ({
               ...item.evidence,
               text_truncated: item.text_truncated,

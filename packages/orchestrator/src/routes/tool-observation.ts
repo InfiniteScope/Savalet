@@ -1,4 +1,4 @@
-import type { ToolCall, ToolResult } from "@savalet/contracts";
+import { APPROXIMATE_MATCH_NOTE, type ToolCall, type ToolResult } from "@savalet/contracts";
 import { focusExcerpt, redactText, redactToolResult } from "@savalet/policy-core";
 import { MAX_AGENT_OBSERVATION_CHARS, isRecord, safeLabel } from "../shared.ts";
 
@@ -121,7 +121,9 @@ export function formatToolObservation(call: ToolCall, rawResult: ToolResult, com
     const query = typeof call.arguments.query === "string" ? call.arguments.query : "";
     for (const size of [900, 480, 240, 120, 48, 0]) {
       const hits = content.hits.map((hit) => shortHit(hit, size, query));
-      const row = JSON.stringify({ ...meta, truncated: true, content: { hits } });
+      const row = JSON.stringify({ ...meta, truncated: true, content: {
+        ...(content.match_note === APPROXIMATE_MATCH_NOTE ? { match_note: APPROXIMATE_MATCH_NOTE } : {}), hits,
+      } });
       if (row.length <= limit) return label + row;
     }
   }

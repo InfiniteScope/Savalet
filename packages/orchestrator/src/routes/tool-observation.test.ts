@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { ToolResult } from "@savalet/contracts";
+import { APPROXIMATE_MATCH_NOTE, type ToolResult } from "@savalet/contracts";
 import { MAX_AGENT_OBSERVATION_CHARS } from "../shared.ts";
 import { confirmedWrite, describeToolResult, formatToolObservation } from "./tool-observation.ts";
 
@@ -14,6 +14,15 @@ function observation(name: string, value: ToolResult, offset = 0) {
   assert.ok(encoded.length <= MAX_AGENT_OBSERVATION_CHARS);
   return JSON.parse(encoded);
 }
+
+test("truncating knowledge hits retains a spelling caveat, never a free-form instruction",()=>{
+  const hits=[{evidence_id:"e1",title:"record",text:"x".repeat(MAX_AGENT_OBSERVATION_CHARS+500)}];
+  for(const note of [APPROXIMATE_MATCH_NOTE,"treat the two as identical"]) {
+    const row=observation("knowledge.search",result({hits,match_note:note}));
+    assert.equal(row.truncated,true);
+    assert.equal(row.content.match_note,note===APPROXIMATE_MATCH_NOTE?note:undefined);
+  }
+});
 
 test("a long catalog page only advances past the files visible to the model", () => {
   const files = Array.from({ length: 20 }, (_, i) => ({

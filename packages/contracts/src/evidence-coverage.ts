@@ -1,7 +1,9 @@
 import type { Evidence, IndexSearchParams, IndexSearchResult, SavaletdClient } from "./types.ts";
 import { exactReference, orderEvidence, searchWithReference } from "./evidence-order.ts";
 import { ipcDenialCode } from "./http-client.ts";
-import { planSearch, querySupport, orderBySupport, corroborated, weakCoverage, containsTerm, scanAlternative } from "./query-plan.ts";
+import { acronymProbe, planSearch, querySupport, orderBySupport, corroborated, weakCoverage, containsTerm, scanAlternative } from "./query-plan.ts";
+
+export const APPROXIMATE_MATCH_NOTE = "部分结果来自近似拼写。请核对原文中的实际写法，说明差异，不能据此认定对象相同。";
 
 const broad = /各自|分别|对比|比较|共同|之间|区别|历年|往年|多[份篇个]|跨[年章节文]|汇总|综合|[、与及].{1,24}[？?]|\b(?:compare|contrast|across|both|versus|vs)\b/iu;
 const normalize = (s: string) => s.normalize("NFKC").toLowerCase().replace(/\s+/gu, " ").trim();
@@ -97,7 +99,8 @@ export function selectCoverage(query: string, ordered: readonly Evidence[], limi
 
 /** At most one local lexical follow-up, retaining the original partition and visibility. */
 export async function searchForCoverage(ipc: Pick<SavaletdClient, "searchIndex">, params: IndexSearchParams,
-  literal = exactReference(params.query), lexicalTopK = params.top_k, allowRepair: () => boolean = () => true): Promise<IndexSearchResult> {
+  literal = exactReference(params.query), lexicalTopK = params.top_k, allowRepair: () => boolean = () => true,
+  onApproximate?: () => void): Promise<IndexSearchResult> {
   const result = await searchWithReference(ipc, params, literal, lexicalTopK);
   if (literal || params.mode === "vector" || !Array.isArray(result.hits)) return result;
   const visible = (hit: Evidence) => hit && !!hit.doc_id && !!hit.evidence_id && typeof hit.title === "string" && !!hit.locator &&
@@ -110,6 +113,7 @@ export async function searchForCoverage(ipc: Pick<SavaletdClient, "searchIndex">
   const plan = planSearch(params.query, pool);
   const rows = pool.map(hit => querySupport(plan, hit));
   const baseline = { ...result, hits: orderBySupport(plan, rows) };
+  if (plan.corrected && rows.length) onApproximate?.();
   const names = targets(params.query);
   const snippets = names.length >= 2 ? pool.map(content) : [];
   const missing = snippets.length ? names.find(k => !snippets.some(text => containsTerm(text, k))) : undefined;
@@ -120,34 +124,50 @@ export async function searchForCoverage(ipc: Pick<SavaletdClient, "searchIndex">
   const required = missing ? [...new Set([missing, ...plan.pins.filter(p =>
     !parallel || year(p) !== year(missing) || !names.includes(p))])] : [];
   const scan = scanAlternative(params.query, plan, rows);
-  const probe = scan?.probe ?? (missing ? required.join(" ") : plan.probe);
+  const acronym = !scan && !missing && params.mode === "hybrid" && onApproximate
+    ? acronymProbe(params.query,plan,rows) : undefined;
+  const probe = scan?.probe ?? acronym?.probe ?? (missing ? required.join(" ") : plan.probe);
   if (probe.length > 500) return baseline;
-  if (!probe || (!scan && !missing && !weakCoverage(plan, rows)) || !allowRepair()) return baseline;
+  if (!probe || (!scan && !acronym && !missing && !weakCoverage(plan, rows)) || !allowRepair()) return baseline;
 
   try {
     const repair = await ipc.searchIndex({ ...params, mode: "lexical", query: probe,
       top_k: missing && !scan ? Math.min(params.top_k ?? 3, 3) : Math.min(24, Math.max(params.top_k, 8)) });
     const extra = repair.hits.filter(visible);
     let ranking = plan;
-    if (scan) {
+    let supported: ReadonlySet<Evidence> | undefined;
+    if (acronym) {
+      // Prefer a literal found on the second page. Do not substitute when
+      // there is an exact result, or when alternatives disagree.
+      if (!extra.some(hit => querySupport(plan,hit).pins)) {
+        const alternative = acronym.resolve([...pool, ...extra]);
+        if (!alternative) return baseline;
+        ranking = alternative.plan;
+        supported = alternative.supported;
+      }
+    } else if (scan && !extra.some(hit => querySupport(plan,hit).pins === plan.pins.length)) {
+      // The requested spelling has priority, including in a retry.
       const credible = scan.variants.filter(option => [...pool, ...extra].some(hit => {
         const row = querySupport(option, hit);
         return row.inBody.includes(option.terms[0]!) && row.body >= 2 && corroborated(option, row);
       }));
       if (credible.length !== 1) return baseline;
       ranking = credible[0]!;
+    }
+    const alternative = ranking !== plan;
+    if (alternative) {
       rows.splice(0, rows.length, ...pool.map(hit => querySupport(ranking, hit)));
     }
     const seen = new Set(pool.map(h => h.evidence_id));
     for (const hit of extra) {
-      if (seen.has(hit.evidence_id)) continue;
+      if (seen.has(hit.evidence_id) || (supported && !supported.has(hit))) continue;
       const row = querySupport(ranking, hit);
-      if (scan && (!row.inBody.includes(ranking.terms[0]!) || row.body < 2)) continue;
+      if (alternative && (!row.inBody.includes(ranking.terms[0]!) || row.body < (acronym ? 3 : 2))) continue;
       if (!scan && missing ? !required.every(k => containsTerm(content(hit), k)) : !corroborated(ranking, row)) continue;
       seen.add(hit.evidence_id);
       rows.push(row);
     }
-    if (rows.length === pool.length && !scan) return baseline;
+    if (rows.length === pool.length && !alternative) return baseline;
     const cap = params.max_chunks_per_doc ?? 0;
     const counts = new Map<string, number>();
     const merged = orderEvidence(params.query, orderBySupport(ranking, rows)).filter(hit => {
@@ -157,7 +177,9 @@ export async function searchForCoverage(ipc: Pick<SavaletdClient, "searchIndex">
       counts.set(key, n + 1);
       return n < cap;
     });
-    return { ...result, hits: selectCoverage(params.query, merged, params.top_k ?? merged.length) };
+    const hits = selectCoverage(params.query, merged, params.top_k ?? merged.length);
+    if (hits.length && alternative) onApproximate?.();
+    return { ...result, hits };
   } catch (error) {
     if (ipcDenialCode(error)) throw error;
     return baseline;

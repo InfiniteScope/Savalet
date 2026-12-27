@@ -1,4 +1,4 @@
-import { searchForCoverage, selectCoverage, needsCoverage, containsReference, exactReference, orderEvidence } from "@savalet/contracts";
+import { APPROXIMATE_MATCH_NOTE, searchForCoverage, selectCoverage, needsCoverage, containsReference, exactReference, orderEvidence } from "@savalet/contracts";
 import { webAvailable } from "../web-intent.ts";
 import type { Evidence, RequestContext, RouteDecision } from "@savalet/contracts";
 import { effectiveVisibleScopes, redactText } from "@savalet/policy-core";
@@ -34,7 +34,6 @@ import {
   safeLabel,
   sanitizeReasoning,
   traceStep,
-  truncate,
   uniqueStrings,
   urlsMatch,
   versionFor,
@@ -444,6 +443,7 @@ export async function handleLocalRag(
     ? expandOwnerQueryWithAliases(baseSearchQuery, ownerProfile.active_aliases)
     : baseSearchQuery;
   let hits: Evidence[] = [];
+  let approximate = false;
   try {
     const result = await traceStep(
       deps,
@@ -486,7 +486,7 @@ export async function handleLocalRag(
         // alias or search unrelated words in a conversational follow-up.
         const result = await searchForCoverage(deps.ipc, params, reference, effectiveTopK, () =>
           !factQuestion && searchQuery === baseSearchQuery &&
-          !isConversationalFollowUp({ ...ctx, strict_grounding: false }));
+          !isConversationalFollowUp({ ...ctx, strict_grounding: false }), () => { approximate = true; });
         if (!factQuestion || result.hits?.length || reference || effectiveMode === "vector") return result;
         const key = baseFieldLabel(baseSearchQuery);
         if (!key) return result;
@@ -727,6 +727,7 @@ export async function handleLocalRag(
       `请求时间：${ctx.received_at}`,
       `当前位置：${redactText(locationLabel(ctx))}`,
       evidenceBlock,
+      ...(approximate ? [APPROXIMATE_MATCH_NOTE] : []),
       ...(hasField && strictGrounding && citations.records.length === 1
         ? ["若该字段有值，原样复制唯一可用的出处标记 [" + citations.records[0]!.evidence_id + "]。"]
         : []),

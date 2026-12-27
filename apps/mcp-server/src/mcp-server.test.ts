@@ -518,6 +518,28 @@ test("savalet_brief filters web sources and deduplicates identical evidence ids"
   assert.ok(!response.rendered_markdown.includes("ev_web"));
 });
 
+test("an uncertain reading is explicit in both MCP lookup surfaces and leaves source text intact",async()=>{
+  const ipc=makeIpc();
+  const citation={...PUBLIC_EVIDENCE,text:"For a cooling tower, the TWS inlet opens at 7."};
+  ipc.searchIndex=async p=>({hits:p.query==="cooling tower" ? [citation] : []});
+  const {server}=makeServer({ipc});
+  const query="TSW cooling tower";
+  const payload=toolPayload(await rpc(server,"tools/call",{
+    name:"savalet_search_evidence",arguments:{query},
+  }));
+  assert.equal(payload.count,1);
+  assert.match(payload.match_note,/近似拼写/);
+  assert.equal(payload.hits[0]?.text,citation.text);
+  const brief=await buildContextBrief({ipc,allowed_scopes:["blog-public"]},{query});
+  assert.match(brief.rendered_markdown,/近似拼写/);
+  assert.match(brief.rendered_markdown,/TWS inlet/);
+  assert.equal(brief.query,query);
+  const exact=toolPayload(await rpc(server,"tools/call",{
+    name:"savalet_search_evidence",arguments:{query:"cooling tower"},
+  }));
+  assert.equal(exact.match_note,undefined);
+});
+
 test("search evidence stays inside server-allowed scopes and ignores injected visible_scopes", async () => {
   const { server, audit } = makeServer();
   const response = await rpc(server, "tools/call", {

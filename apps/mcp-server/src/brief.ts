@@ -1,4 +1,4 @@
-import { IpcClientError, ipcDenialCode, needsCoverage, orderEvidence, searchForCoverage, selectCoverage } from "@savalet/contracts";
+import { APPROXIMATE_MATCH_NOTE, IpcClientError, ipcDenialCode, needsCoverage, orderEvidence, searchForCoverage, selectCoverage } from "@savalet/contracts";
 import { randomUUID } from "node:crypto";
 import { findDocumentSeries, hasHistoryQualifier, wantsSeriesOutline } from "./document-series.ts";
 import { roleForScopes } from "./access.ts";
@@ -321,6 +321,7 @@ export async function searchContextEvidence(
   ipc: SavaletdClient, params: Omit<IndexSearchParams, "top_k" | "max_chunks_per_doc">, limit: number,
   allowCatalog: () => boolean = () => false,
   allowSlice?: (scope: string) => boolean,
+  onApproximate?: () => void,
 ): Promise<Evidence[]> {
   const { query, workspace_id, visible_scopes } = params;
   const topic = query.trim().replace(/(?:\s+(?:原文|行号|文件名|出处|来源|页码)){2,}$/u, "");
@@ -342,7 +343,7 @@ export async function searchContextEvidence(
   const search = async (text: string) => {
     const result = await searchForCoverage(checked, {
       ...params, query: text, top_k: Math.max(6, limit * 2), max_chunks_per_doc: limit,
-    }, undefined, undefined, () => !hasHistoryQualifier(text));
+    }, undefined, undefined, () => !hasHistoryQualifier(text), onApproximate);
     return result.hits.filter(usable);
   };
   const focus = topic !== query && topic.length >= 4 ? topic : query;
@@ -503,12 +504,14 @@ export async function buildContextBrief(
   const profileBudget = Math.min(MAX_PROFILE_CHARS, Math.floor(maxChars * 0.3));
   let profileClip: Awaited<ReturnType<typeof loadProfileMarkdown>>;
   let hits: Evidence[] = [];
+  let approximate = false;
   try {
     [hits, profileClip] = await Promise.all([searchContextEvidence(options.ipc, {
       ...evidenceRetrievalParams(options.retrieval),
       visible_scopes: scopes, ...(workspaceId ? { workspace_id: workspaceId } : {}), query, mode,
     }, maxEvidence, () => policyFor(options, ctx, "catalog.read").allowed,
-    scope => policyFor(options, ctx, "knowledge.slice", { scope }).allowed),
+    scope => policyFor(options, ctx, "knowledge.slice", { scope }).allowed,
+    () => { approximate = true; }),
     includeProfile
       ? loadProfileMarkdown(options, ctx, scopes, query, profileBudget, { workspaceId, requestedDomain, allowImplicitWorkspace: true })
       : undefined]);
@@ -526,6 +529,7 @@ export async function buildContextBrief(
   // 2) 优先保留来源与续读定位，再按内容分配篇幅。
   const header = `# Savalet 上下文速览\n查询：${query}\n作用域：${scopes.length > 4 ? scopes.length + " 个可见范围" : scopes.join(", ")}\n`;
   let rendered = header;
+  if (approximate && hits.length) rendered += APPROXIMATE_MATCH_NOTE + "\n";
   if (userProfileMarkdown) {
     rendered += `\n## 用户偏好摘要\n${userProfileMarkdown}\n`;
   }

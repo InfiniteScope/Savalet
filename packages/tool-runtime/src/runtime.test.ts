@@ -398,6 +398,32 @@ test("a vanished source fails a slice without returning cached text or reporting
   assert.deepEqual(result.evidence_ids, []);
 });
 
+test("an alternate search spelling is not substituted into the actual evidence or query",async()=>{
+  const ipc=makeIpc();
+  const runtime=new ToolRuntime();
+  registerCoreToolAdapters(runtime,ipc);
+  const received:string[]=[];
+  let visibility="ws:notes";
+  ipc.searchIndex=async p=>{
+    received.push(p.query);
+    return {hits:p.mode==="lexical" ? [{...PRIVATE_EVIDENCE,visibility,text:"Survey the polar ice with an IRM instrument."}] : []};
+  };
+  const out=await runtime.invoke(ownerCtx(),{
+    call_id:"reader",tool_name:"knowledge.search",arguments:{query:"IMR polar ice"},
+  });
+  assert.equal(out.status,"success");
+  assert.deepEqual(received,["IMR polar ice","polar ice"]);
+  assert.match(String(out.content.match_note),/近似拼写/);
+  assert.equal((out.content.hits as Evidence[])[0]?.text,"Survey the polar ice with an IRM instrument.");
+  visibility="owner-private";
+  const hidden=await runtime.invoke(ownerCtx(),{
+    call_id:"blocked",tool_name:"knowledge.search",arguments:{query:"IMR polar ice"},
+  });
+  assert.equal(hidden.content.match_note,undefined);
+  assert.deepEqual(hidden.evidence_ids,[]);
+  assert.doesNotMatch(JSON.stringify(hidden.content),/IRM/);
+});
+
 test("core adapters reject attempts to supply visible_scopes", async () => {
   const runtime = new ToolRuntime();
   registerCoreToolAdapters(runtime, makeIpc());

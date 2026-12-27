@@ -2,7 +2,7 @@ export * from "./types.ts";
 export { textPage, tailPage } from "./text-page.ts";
 export { PARSED_DOCUMENT_NAME, PARSED_DOCUMENT_PATH } from "./document-formats.ts";
 export { exactReference, containsReference, orderEvidence, searchWithReference } from "./evidence-order.ts";
-export { needsCoverage, searchCandidateCount, searchForCoverage, selectCoverage } from "./evidence-coverage.ts";
+export { APPROXIMATE_MATCH_NOTE, needsCoverage, searchCandidateCount, searchForCoverage, selectCoverage } from "./evidence-coverage.ts";
 export { uniqueSpelling } from "./spelling.ts";
 export { querySuggestions } from "./query-plan.ts";
 export { catalogSnapshot } from "./catalog-snapshot.ts";

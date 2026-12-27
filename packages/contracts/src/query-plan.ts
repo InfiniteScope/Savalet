@@ -13,6 +13,7 @@ const skip = new Set([
 const quotes = /[《“"「\x60]([^》”"」\x60\r\n]{2,70})[》”"」\x60]/gu;
 const word = /[\p{Script=Han}]+|[a-zA-Z0-9]+(?:[._+-][a-zA-Z0-9]+)*/gu;
 const isPinned = (s: string) => /\d|[._+-]/.test(s) || /^[A-Z]{2,}$/.test(s);
+const identifierIntent = /编号|型号|代号|序列号|订单号|标识符|批号|版本|原样|精确|逐字|\b(?:id|sku|serial|ref(?:erence)?|model|version|exact(?:ly)?|literal|verbatim)\b/iu;
 let segmenter: Intl.Segmenter | undefined;
 
 function split(run: string) {
@@ -145,7 +146,7 @@ type Support = ReturnType<typeof querySupport>;
  * and any spelling the first authorized page actually supports. */
 export function scanAlternative(query: string, plan: SearchPlan, rows: readonly Support[]) {
   if (plan.terms.length < 2 || plan.pins.length > 4 || plan.corrected ||
-      /[\\/@]|https?:/iu.test(query)) return;
+      /[\\/@]|https?:/iu.test(query) || identifierIntent.test(query)) return;
   const quoted = [...query.matchAll(quotes)].map(m => normalize(m[1]!));
   const doubtful = plan.pins.filter(t => /^[a-z]+[0158][a-z]+$/.test(t) && t.length >= 5 && t.length <= 32);
   if (doubtful.length !== 1) return;
@@ -163,6 +164,56 @@ export function scanAlternative(query: string, plan: SearchPlan, rows: readonly 
     ...plan, pins: plan.pins.map(k => k === token ? t : k), terms: [t, ...rest], probe,
   }));
   return { probe, variants };
+}
+
+// A short acronym is far more ambiguous than a word. Do not generate a
+// dictionary of near neighbours. Look up only the remaining literal context,
+// and accept at most one spelling actually present with independent anchors
+// in an authorized passage. Exact searches and identifier fields opt out.
+export function acronymProbe(query: string, plan: SearchPlan, rows: readonly Support[]) {
+  if (plan.pins.length !== 1 || plan.terms.length < 3 || plan.corrected ||
+      /[\\/@《“"「\x60]/u.test(query) || identifierIntent.test(query)) return;
+  const token = plan.pins[0]!;
+  const letters = /^[a-z]{3,5}$/.test(token);
+  const scan = /^[a-z]+[0158][a-z]+$/.test(token) && token.length <= 4;
+  if ((!letters && !scan) || !query.normalize("NFKC").includes(token.toUpperCase()) || rows.some(r => r.pins)) return;
+  const rest = plan.terms.filter(t => t !== token);
+  const anchors = rest.filter(t => han.test(t) || t.length >= 3);
+  if (anchors.length < 2) return;
+  const matches = (s: string) => {
+    if (s.length !== token.length || rest.includes(s)) return false;
+    if (letters) {
+      // A single substitution often denotes a related but distinct entity.
+      // Only a transposition preserves every letter of the original term.
+      const i = [...token].findIndex((c,j) => s[j] !== c);
+      return i >= 0 && s[i] === token[i+1] && s[i+1] === token[i] && s.slice(i+2) === token.slice(i+2);
+    }
+    return s === token.replace("0","o").replace("5","s").replace("8","b").replace("1","i") ||
+      s === token.replace("1","l");
+  };
+  function resolve(hits: readonly Evidence[]) {
+    if (hits.some(hit => querySupport(plan,hit).pins)) return;
+    const alternatives = new Set<string>();
+    const supported = new Set<Evidence>();
+    for (const hit of hits) {
+      const text = hit.text.slice(0,8192).normalize("NFKC");
+      for (const m of text.matchAll(/(?<![\w.-])[A-Z]{3,5}(?![\w-]|\.\w)/g)) {
+        const term = m[0].toLowerCase();
+        if (!matches(term)) continue;
+        const nearby = readingText(text.slice(Math.max(0,m.index - 160),m.index + 160));
+        const found = anchors.filter(t => containsTerm(nearby,t));
+        // Substrings of one compound cannot corroborate one another.
+        if (!found.some(t => found.some(k => !k.includes(t) && !t.includes(k)))) continue;
+        alternatives.add(term);
+        supported.add(hit);
+        if (alternatives.size > 1) return;
+      }
+    }
+    const [replacement] = alternatives;
+    if (!replacement) return;
+    return { plan: { pins:[replacement], terms:[replacement,...rest], probe:"", corrected:true }, supported };
+  }
+  return {probe:rest.join(" "),resolve};
 }
 
 export function corroborated(plan: SearchPlan, row: Support) {
