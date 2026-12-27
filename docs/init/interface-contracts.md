@@ -614,6 +614,7 @@ rendered_markdown: "可直接注入宿主 Agent 上下文的精炼 Markdown（�
 | `POST /api/admin/catalog/exclusion` | 本机直连主人，同源或主人令牌。提交 `workspace_id`、`file_id`、`doc_id`、`rel_path`、`excluded`。服务端按注册信息指定作用域，调用 `catalog.set_excluded` 并审计。失配返回 409 `DOCUMENT_UNAVAILABLE`，离线只读适配器不写入 |
 | `GET /api/admin/workspaces?include_paths=1` | 本机直连主人可为随手记获取可写私人目录的 `root_path`。默认列表不携带路径 |
 | `GET /api/admin/background-tasks` | 本地版直连主人可读，拒绝代理与异源浏览器请求。返回 `observed_at`、`tasks[]` 和可选的 `unavailable[]`。每项仅含进程内标识、任务类型、状态、时间、可选计数 `progress` 与当前批次 `current_progress` 及问题枚举。任务计数含 `done`、`total` 和单位。没有可靠分母时省略计数。不可用与没有任务分开展示。读取不会触发扫描或调用模型 |
+| 后台任务 `tool_catalog` | 本机工具用途索引，`progress.unit = items`，只计本次需准备的不同向量输入。索引取消或降级到词法时移除临时任务，不发布未完成的排名 |
 | `GET /api/admin/knowledge` | 用一次 [catalog.summary](#ipc-v1) 汇总每个已挂载目录和分区的 `file_count` 与 `indexed_count`。旧版服务按目录分别计数。本机直连主人会收到各来源的 `resolved_path`，仅用于显示和复制 |
 | `GET /api/admin/context-pack/preview` | 默认合并生效偏好与全部可见分区的地图。`profile_only=1` 排除知识库与工作区偏好，和 `partition_id` 互斥。可设 `domain` 仅带全局和指定场景，`include_drafts=1` 附带待审项。返回本次选择、`combined_markdown`、文件清单、统计及 `preview_hash`。文件示例按目录轮选，授权范围与全量指纹一致才复用摘要 |
 | `POST /api/admin/context-pack/export` | 仅本机直连主人。JSON 提交相同选项（开关用布尔值）和 `target_dir`。设置页同时提交 `preview_hash`，内容变化返回 409 `CONTEXT_PACK_CHANGED`，旧调用方可省略。分区不可用返回 404，同名冲突或改过的旧包返回 409 `CONTEXT_PACK_CONFLICT`。两端均不触发模型生成 |

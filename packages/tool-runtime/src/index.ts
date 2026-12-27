@@ -1,6 +1,7 @@
 import { documentFailure, hasDocumentText, readDocumentPage } from "./document-read.ts";
 export { documentFailure, hasDocumentText, readDocumentPage } from "./document-read.ts";
 export { ToolIndex, rankTools, type ToolLabel, type ToolMatch } from "./tool-ranking.ts";
+export { ToolDiscovery, ToolVectorCache, type ToolDiscoveryOptions } from "./tool-semantics.ts";
 export { textPage, tailPage } from "@savalet/contracts";
 import {
   formatOutlineMarkdown,
@@ -300,6 +301,8 @@ export interface ToolRuntimeOptions {
 }
 
 export class ToolRuntime {
+  /** Optional, per-turn ranking of private child catalogs. This cannot add a grant. */
+  prepareDiscovery?: (discovery: import("./tool-semantics.ts").ToolDiscovery) => Promise<void>;
   private readonly tools = new Map<string, RegisteredTool>();
   private readonly options: ToolRuntimeOptions;
 

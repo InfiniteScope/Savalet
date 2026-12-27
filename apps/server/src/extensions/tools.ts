@@ -364,7 +364,7 @@ export function withExtensions(delegate: ToolRuntime, store: ExtensionStore, own
   const search = dsh && !declinesBridge(message) && dshTool(store, dsh, source, signal);
   if (!search && items.every(item => item.kind === "dsh")) return delegate;
   // A turn can only lose capabilities. Re-enabling an item requires a new turn.
-  return new ExtensionRuntime(delegate, owner, audit, seen => {
+  const runtime = new ExtensionRuntime(delegate, owner, audit, seen => {
     const active = signal.aborted ? [] : items.filter(item => store.active(item));
     // Revocation cannot renumber handles or retarget a pending tool call.
     return [
@@ -373,4 +373,8 @@ export function withExtensions(delegate: ToolRuntime, store: ExtensionStore, own
       ...(readers.live().length ? [mcpTool(store, readers, allowsQuery, signal, seen)] : []),
     ];
   }, allowsQuery, message);
+  runtime.prepareDiscovery = async discovery => {
+    await Promise.all([skills.prepare(discovery), readers.prepare(discovery)]);
+  };
+  return runtime;
 }

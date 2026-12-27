@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { ToolResult } from "@savalet/contracts";
 import { redactText } from "@savalet/policy-core";
-import { ToolIndex } from "@savalet/tool-runtime";
+import { ToolIndex, type ToolDiscovery } from "@savalet/tool-runtime";
 import type { Reader } from "./mcp.ts";
 import type { Connection, ExtensionStore, Skill, Vendor } from "./store.ts";
 import type { TextResource } from "./text-resources.ts";
@@ -76,7 +76,26 @@ export function extensionCatalog<T extends Item>(items: T[], store: ExtensionSto
   let cache: {
     index: ToolIndex; byName: Map<string, T>; initial?: Row<T>[]; query?: string; filtered?: Row<T>[];
   } | undefined;
-  function rank(query = message) {
+  let semantic: { snapshot: T[]; scores: ReadonlyMap<string, number> } | undefined;
+  let local: ToolDiscovery | undefined;
+  async function prepare(discovery: ToolDiscovery) {
+    local = discovery;
+    const snapshot = live();
+    if (!snapshot.length) return;
+    const query = message.trim().normalize("NFKC").toLowerCase();
+    const labels = snapshot.map(label);
+    // A shared literal without any disambiguator stays ambiguous. Don't
+    // let a vector turn a request for a service into one for a specific tool.
+    if (query && labels.filter(row =>
+      (row.name + " " + row.description).normalize("NFKC").toLowerCase().includes(query)).length > 1) return;
+    const scores = await discovery.score(message, labels, () => live() === snapshot,
+      { descriptionOnly: "reader" in snapshot[0]! });
+    if (scores?.size && live() === snapshot) {
+      semantic = { snapshot, scores };
+      cache = undefined;
+    }
+  }
+  function rank(query = message, refined?: ReadonlyMap<string, number>) {
     const active = live();
     if (!cache || cache.byName.size !== active.length) {
       const labels = active.map(label);
@@ -95,7 +114,8 @@ export function extensionCatalog<T extends Item>(items: T[], store: ExtensionSto
       const key = name.normalize("NFKC").toLowerCase();
       return /^[a-z0-9._-]+$/.test(key) ? ids.has(key) : normalized.includes(key);
     };
-    const rows = state.index.rank(text).map(({ name, score, exact: idMatch }) => {
+    const scores = semantic?.snapshot === active && query === message ? semantic.scores : refined;
+    const rows = state.index.rank(text, "request", scores).map(({ name, score, exact: idMatch }) => {
       const item = state.byName.get(name)!;
       const exact = "reader" in item
         ? Number(named(item.grant.name)) * 2 + Number(named(item.reader.name))
@@ -117,8 +137,16 @@ export function extensionCatalog<T extends Item>(items: T[], store: ExtensionSto
     return rows;
   }
 
-  function discover(args: Record<string, unknown>): ToolResult {
-    const rows = rank(typeof args.query === "string" ? args.query : message);
+  async function discover(args: Record<string, unknown>): Promise<ToolResult> {
+    const query = typeof args.query === "string" ? args.query : message;
+    let refined: ReadonlyMap<string, number> | undefined;
+    const snapshot = live();
+    if (local && snapshot.length && local.includesPhrase(message, query) && query !== message && cache?.query !== query) {
+      refined = await local.score(query, snapshot.map(label), () => live() === snapshot,
+        { descriptionOnly: "reader" in snapshot[0]! });
+      if (live() !== snapshot) refined = undefined;
+    }
+    const rows = rank(query, refined);
     const offset = Number(args.offset ?? 0);
     const candidates = rows.slice(offset, offset + batch).map(candidate);
     const next = offset + candidates.length;
@@ -129,7 +157,7 @@ export function extensionCatalog<T extends Item>(items: T[], store: ExtensionSto
         matched: rows.filter(row => row.relevant).length, candidates, ...(more ? { next_offset: next } : {}) },
     };
   }
-  return { live, rank, discover };
+  return { live, rank, discover, prepare };
 }
 
 export type SkillCatalog = ReturnType<typeof extensionCatalog<Text>>;

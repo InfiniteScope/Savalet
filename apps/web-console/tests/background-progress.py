@@ -251,6 +251,12 @@ def exercise(browser, lang, theme, size, width, desktop, capture=False, live=Fal
             assert trigger.locator(".sv-task-arc").evaluate("e=>getComputedStyle(e).animationName") == "none"
         check_layout(page)
         save(page, "main")
+        current = snapshot([row("warm", "tool_catalog", completed=32, total=128, unit="items")])
+        refresh.click()
+        expect(panel).to_contain_text("Preparing tool catalog" if en else "准备工具目录")
+        expect(trigger.locator(".sv-task-arc")).to_have_attribute("stroke-dasharray", "25 100")
+        check_layout(page)
+        save(page, "catalog")
         current = snapshot([row("a", "embedding", "failed", 5, 5, issue="incomplete_vectors"),
                             row("b", "indexing", "failed", 6, 6, issue="failed_files"),
                             row("c", "import", "completed", 2, 3),

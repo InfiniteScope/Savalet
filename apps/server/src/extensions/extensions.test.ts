@@ -8,7 +8,7 @@ import test, { type TestContext } from "node:test";
 import { createMockSavaletdClient, type RequestContext } from "@savalet/contracts";
 import { MockLlmGateway } from "@savalet/llm-gateway";
 import { AuditTrail, evaluatePolicy } from "@savalet/policy-core";
-import { ToolRuntime } from "@savalet/tool-runtime";
+import { ToolDiscovery, ToolRuntime } from "@savalet/tool-runtime";
 import { createSavaletServer, normalizeAppConfig } from "../index.ts";
 import { endpoint, withMcp } from "./mcp.ts";
 import { ExtensionStore } from "./store.ts";
@@ -220,6 +220,38 @@ test("MCP discovery is local, distinguishes same-name readers and rechecks alias
   assert.doesNotMatch(JSON.stringify(remaining), /Orchard|@s2|@t2/);
   assert.equal((await run(choice)).status, "denied");
   assert.equal(b.calls.length, 1);
+});
+
+test("meaning reorders authorized child catalogs without exposing skill bodies or authorizing generated queries", async t => {
+  const store = new ExtensionStore(temp(t));
+  const { url, calls } = await fixture(t);
+  const { preview } = await store.manage({ action: "discover", url, name: "Library" });
+  await store.manage({ action: "grant", id: preview!.id, confirm: true, tools: ["search_books"] });
+  for (const name of ["first-aid", "study-lab"]) {
+    const result = await store.manage({ action: "preview_skill", markdown: markdown.replace("study-lab", name) });
+    await store.manage({ action: "grant", id: result.preview!.id, confirm: true });
+  }
+  const context = { ...owner, interaction_mode: "work" as const };
+  const runtime = withExtensions(new ToolRuntime(), store, context, new AuditTrail(), context.message, new AbortController().signal);
+  const probes: string[] = [];
+  const discovery = new ToolDiscovery({ owner: "owner", endpoint: { url: "http://localhost/api/embed", model: "test" },
+    fetchImpl: async (_url, options) => {
+      const input = JSON.parse(String(options?.body)).input as string[];
+      probes.push(...input);
+      return Response.json({ embeddings: input.map(s => /study-lab|books|电池/u.test(s) ? [1, 0] : [0, 1]) });
+    } });
+  await runtime.prepareDiscovery!(discovery);
+  assert.equal(probes.filter(s => s === context.message).length, 1);
+  assert.doesNotMatch(JSON.stringify(probes), /Only Skill|allowed-tools|\/mcp|127\.0\.0\.1/);
+  const run = (name: string, args: Record<string, unknown>) =>
+    runtime.invoke(context, { call_id: "q", tool_name: name, arguments: args });
+  const skills = await run("skill.read", { discover: true });
+  assert.equal((skills.content.candidates as { label: string }[])[0]!.label, "study-lab");
+  assert.equal((await run("mcp.read", { discover: true })).content.matched, 1);
+  assert.equal((await run("mcp.read", { service: "Library", tool: "search_books", query: "battery" })).status, "failed");
+  assert.equal(calls.length, 0);
+  await store.manage({ action: "toggle", id: preview!.id, enabled: false });
+  assert.equal(runtime.has("mcp.read"), false);
 });
 
 test("revocation aborts in-flight discovery and old turns never regain access", { timeout: 3000 }, async t => {

@@ -1,5 +1,5 @@
 import { createToolNameCodec, type GatewayToolSpec } from "@savalet/llm-gateway";
-import { ToolIndex, type ToolMatch } from "@savalet/tool-runtime";
+import { ToolIndex, type ToolDiscovery, type ToolMatch } from "@savalet/tool-runtime";
 
 // Never defer the agent's read/edit/verify cycle, or the entry points whose
 // private sub-catalogs are resolved locally by the extension runtime.
@@ -40,7 +40,10 @@ interface Page {
  * Discovery is a model protocol control. It cannot dispatch a runtime tool. */
 export class ToolMenu {
   private readonly index?: ToolIndex;
-  private readonly ranked: ToolMatch[] = [];
+  private ranked: ToolMatch[] = [];
+  private readonly extra: readonly GatewayToolSpec[] = [];
+  private readonly message: string;
+  private semantics?: { discovery: ToolDiscovery; current: () => readonly GatewayToolSpec[] };
   private readonly recent = new Set<string>();
   private clues: string[] = [];
   private readonly seen = new Set<string>();
@@ -49,6 +52,7 @@ export class ToolMenu {
   private issue = "";
 
   constructor(message: string, catalog: readonly GatewayToolSpec[]) {
+    this.message = message;
     const extra = catalog.filter(t => !essential.has(t.name));
     if (extra.length <= pageSize) return;
     // Removing one side of a protocol alias collision can silently change
@@ -62,10 +66,41 @@ export class ToolMenu {
       this.wire.set(tool.name, id);
     }
     this.index = new ToolIndex(extra);
+    this.extra = extra;
     this.ranked = this.index.rank(message);
   }
 
   get active() { return !!this.index; }
+
+  async prepare(discovery: ToolDiscovery, current: () => readonly GatewayToolSpec[]) {
+    if (!this.index) return;
+    this.semantics = { discovery, current };
+    const active = () => {
+      const live = new Map(current().map(t => [t.name, t.description]));
+      return this.extra.every(t => live.get(t.name) === t.description);
+    };
+    const scores = await discovery.score(this.message, this.extra, active);
+    if (scores?.size && active()) this.ranked = this.index.rank(this.message, "request", scores);
+  }
+
+  /** Follow-up searches can focus one part of a compound request. Invented
+   * terms, results and prior messages must never reach the local encoder. */
+  async lookup(args: Record<string, unknown>, eligible: readonly GatewayToolSpec[]) {
+    const { query, offset = 0 } = args;
+    let scores: ReadonlyMap<string, number> | undefined;
+    if (this.semantics && typeof query === "string" && query.trim() && query.length <= 180 &&
+        typeof offset === "number" && Number.isSafeInteger(offset) && offset >= 0 &&
+        !Object.keys(args).some(k => k !== "query" && k !== "offset") &&
+        query !== this.message && this.semantics.discovery.includesPhrase(this.message, query) && !this.wire.has(query)) {
+      const { discovery, current } = this.semantics;
+      const extra = eligible.filter(t => this.isOptional(t.name));
+      scores = await discovery.score(query, extra, () => {
+        const visible = new Map(current().map(t => [t.name, t.description]));
+        return extra.every(t => visible.get(t.name) === t.description);
+      });
+    }
+    return this.expand(args, eligible, scores);
+  }
 
   isOptional(name: string) {
     return this.active && this.wire.has(name) && !essential.has(name);
@@ -141,7 +176,7 @@ export class ToolMenu {
 
   /** Resolve only against this step's subset. The next step intersects again
    * so expiry, revoked entries and focused edit phases cannot gain tools. */
-  expand(args: Record<string, unknown>, eligible: readonly GatewayToolSpec[]) {
+  expand(args: Record<string, unknown>, eligible: readonly GatewayToolSpec[], scores?: ReadonlyMap<string, number>) {
     const { query = "", offset = 0 } = args;
     if (!this.index || Object.keys(args).some(k => k !== "query" && k !== "offset") ||
         typeof query !== "string" || query.length > 180 || typeof offset !== "number" ||
@@ -150,14 +185,20 @@ export class ToolMenu {
       return { count: 0, advanced: false, valid: false };
     }
     const allowed = new Set(eligible.map(t => t.name));
-    const ranked = query.trim() ? this.index.rank(query) : this.ranked;
+    const ranked = query.trim() && query !== this.message ? this.index.rank(query, "request", scores) : this.ranked;
     const rows = ranked.filter(row => allowed.has(row.name));
     const page = rows.slice(offset, offset + pageSize).map(r => r.name);
-    this.issue = !page.length ? "此页为空，请更换检索词或重置 offset。" :
-      query.trim() && !rows[0]?.exact && !rows[0]?.score ? "没有直接匹配，已按目录顺序展开。" : "";
     this.page = page.length ? { rows: page, total: rows.length, offset } : undefined;
     const advanced = page.some(name => !this.seen.has(name));
     for (const name of page) this.seen.add(name);
+    const unseen = rows.findIndex(row => !this.seen.has(row.name));
+    const noMatch = query.trim() && !rows[0]?.exact && !rows[0]?.score;
+    this.issue = [
+      !page.length && "此页为空。",
+      noMatch && "没有直接匹配，按目录顺序展开。",
+      unseen < 0 ? "已展示所有可用工具。请用已找到的能力完成可核实的部分。若仍缺少能力，说明具体缺口，不要重复查找。" :
+        !advanced && "本页没有新工具。请使用当前工具，或换用途词；继续同一查询请传 offset=" + unseen + "。",
+    ].filter(Boolean).join("");
     return { count: page.length, advanced, valid: true };
   }
 }

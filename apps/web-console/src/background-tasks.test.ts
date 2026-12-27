@@ -16,6 +16,11 @@ test("task display uses only known statuses and never returns raw paths, credent
   assert.doesNotMatch(JSON.stringify(snapshot), /private/);
   assert.equal(taskLabel(snapshot.tasks[0]!.kind, true), "Indexing & embeddings");
   assert.equal(taskLabel(snapshot.tasks[0]!.kind, false), "索引与向量化");
+  const preparation = readBackgroundSnapshot({ observed_at, tasks: [{ ...scan, kind: "tool_catalog",
+    progress: { done: 12, total: 48, unit: "items" } }] });
+  assert.equal(taskLabel(preparation.tasks[0]!.kind, false), "准备工具目录");
+  assert.equal(taskLabel(preparation.tasks[0]!.kind, true), "Preparing tool catalog");
+  assert.equal(ringFraction(preparation.tasks), 0.25);
   assert.equal(readBackgroundSnapshot({ observed_at, tasks: [scan, { ...scan, kind: "embedding" }] }).tasks.length, 1);
   for (const raw of [null, {}, { observed_at: null, tasks: [] }, { observed_at, unavailable: ["toString"], tasks: [] },
       { observed_at, tasks: [{ ...scan, state: "unknown" }] }, { observed_at, tasks: [{ ...scan, kind: "constructor" }] }]) {

@@ -1,7 +1,7 @@
 import type { IndexActivity, SavaletdClient } from "@savalet/contracts";
 
 type Kind = "indexing" | "embedding" | "agent_learning" | "agent_review" | "profile" | "chat" | "work"
-  | "translation" | "backup" | "migration" | "discovery" | "import" | "compression" | "verification";
+  | "translation" | "backup" | "migration" | "discovery" | "import" | "compression" | "verification" | "tool_catalog";
 type Unit = "files" | "chunks" | "clients" | "messages" | "bytes" | "steps" | "items" | "documents";
 type Progress = { done: number; total: number; unit: Unit };
 type Task = {

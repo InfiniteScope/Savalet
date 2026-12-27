@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createMockSavaletdClient, type RequestContext } from "@savalet/contracts";
 import { MockLlmGateway, type GatewayToolSpec } from "@savalet/llm-gateway";
-import { ToolRuntime } from "@savalet/tool-runtime";
+import { ToolDiscovery, ToolRuntime } from "@savalet/tool-runtime";
 import { handleRequest } from "../index.ts";
 import { DISCOVER, ToolMenu } from "./tool-menu.ts";
 
@@ -99,6 +99,48 @@ function setup() {
   }
   return { log, runtime };
 }
+
+test("semantic menu supplies an authorized implicit match on step one without a discovery generation", async () => {
+  const { runtime, log } = setup();
+  const target = extras[125]!.name;
+  const queries: string[] = [];
+  const toolDiscovery = new ToolDiscovery({ endpoint: { url: "http://localhost/api/embed", model: "fake" },
+    owner: "owner", fetchImpl: async (_url, options) => {
+      const input = JSON.parse(String(options?.body)).input as string[];
+      queries.push(...input);
+      return Response.json({ embeddings: input.map(s => s.includes(target) || s === request.message ? [1, 0] : [0, 1]) });
+    } });
+  const llm = new MockLlmGateway({ handler: ({ call_index, options }) => {
+    if (call_index) return { text: "设备已到货" };
+    assert.ok(names(options.tools ?? []).has(target));
+    return { tool_calls: [{ call_id: "first", tool_name: target, arguments: {} }] };
+  } });
+  const answer = await handleRequest(request, { ipc: createMockSavaletdClient(), tools: runtime, llm, toolDiscovery });
+  assert.deepEqual(log, [target], JSON.stringify(answer.trace));
+  assert.equal(queries.filter(text => text === request.message).length, 1);
+  assert.equal(queries.includes("已到货"), false);
+  assert.equal(answer.trace?.some(t => t.tool_name === DISCOVER), false);
+});
+
+test("a changing tool catalog invalidates an in-flight rank; a repeated search points to unseen pages", async () => {
+  const menu = new ToolMenu("different meaning", extras);
+  let live = extras;
+  const recalled = extras.at(-1)!;
+  const discovery = new ToolDiscovery({ endpoint: { url: "http://localhost/api/embed", model: "fake" },
+    owner: "owner", fetchImpl: async (_url, options) => {
+      live = extras.slice(0, -1);
+      const input = JSON.parse(String(options?.body)).input as string[];
+      return Response.json({ embeddings: input.map(s => s.includes(recalled.name) ? [1, 0] : [0, 1]) });
+    } });
+  await menu.prepare(discovery, () => live);
+  assert.ok(!JSON.stringify(menu.select(live)).includes(recalled.name));
+  menu.expand({ query: "not present" }, live);
+  menu.select(live);
+  assert.equal(menu.expand({ query: "not present" }, live).advanced, false);
+  assert.match(menu.select(live).hint, /没有新工具.*offset=8/);
+  for (let offset = 8; offset < live.length; offset += 8) menu.expand({ offset }, live);
+  assert.match(menu.select(live).hint, /已展示所有可用工具/);
+});
 
 test("actual AgentLoop can request an unseen schema and use it next round; a guessed parallel call never executes", async () => {
   const { runtime, log } = setup();

@@ -113,7 +113,8 @@ import {
   type NotePatchArgs,
   type ResearchAgentServices,
 } from "@savalet/plugin-research-agent";
-import { profileEmbeddingEndpoint } from "@savalet/contracts/embedding";
+import { localSemanticEndpoint, profileEmbeddingEndpoint } from "@savalet/contracts/embedding";
+import { ToolDiscovery, ToolVectorCache } from "@savalet/tool-runtime";
 import {
   createContextBriefHttpHandler,
   createMcpHttpHandler,
@@ -1241,6 +1242,7 @@ export async function createSavaletServer(
   });
   const isIsolatedTestDataDir = isNodeTest && !insideTestDirectory(resolvedDataDir, sysTmp);
   const background = new BackgroundTasks(options.ipc, now);
+  const toolVectors = new ToolVectorCache();
   const extensions = deployment.mode === "local" && !isIsolatedTestDataDir
     ? new ExtensionStore(resolvedDataDir, { home: options.agent_home_dir, env }) : undefined;
   const offline = deployment.mode === "local" && !isIsolatedTestDataDir
@@ -2620,6 +2622,19 @@ export async function createSavaletServer(
     if (requestedSkill.stillAllowed && !requestedSkill.stillAllowed(effectiveTools)) {
       return sendFailure(res, 400, "SKILL_UNAVAILABLE");
     }
+    const modelForTools = allowedStore && !delegation && !followUp && !command && !requestedSkill.name
+      ? modelRegistry.getActiveEmbeddingTarget() : undefined;
+    const endpointForTools = modelForTools && !modelForTools.api_key && localSemanticEndpoint(modelForTools);
+    const toolDiscovery = endpointForTools && modelForTools ? new ToolDiscovery({
+      owner: ctx.viewer.user_id, signal: turnAbort.signal, cache: toolVectors, endpoint: endpointForTools,
+      startIndex: () => background.start("tool_catalog"),
+      isCurrent: () => {
+        if (serverClosed) return false;
+        const current = modelRegistry.getActiveEmbeddingTarget();
+        return !current.api_key && current.protocol === modelForTools.protocol && current.base_url === modelForTools.base_url &&
+          current.model_id === modelForTools.model_id && current.dimensions === modelForTools.dimensions;
+      },
+    }) : undefined;
     const activeBaseLlm =
       options.llm ?? (modelRegistry.getRoutingSummary().configured ? dynamicLlm : baseDeps.llm);
     let effectiveLlm: LlmGateway | undefined = activeBaseLlm;
@@ -2818,6 +2833,7 @@ export async function createSavaletServer(
         ? profileEmbeddingEndpoint(modelRegistry.getActiveEmbeddingTarget()) : null,
       ...(activeRerankExecutor ? { rerank: activeRerankExecutor } : {}),
       tools: effectiveTools,
+      ...(toolDiscovery && { toolDiscovery }),
       ...(requestedSkill.name && { requestedSkill: requestedSkill.name }),
       ...(command && { requestedPlugin: true }),
       signal: turnAbort.signal,
@@ -8595,7 +8611,7 @@ export async function createSavaletServer(
   let closing: Promise<void> | undefined;
   const instance: SavaletServer = {
     historyChanged: id => agentLearning?.notify(id),
-    canSleep: () => inFlightRoutes === 0 && !approvalRegistry.hasPending() && !agentBridge.hasPending() && !agentLearning?.blocksSleep &&
+    canSleep: () => inFlightRoutes === 0 && !toolVectors.pending && !approvalRegistry.hasPending() && !agentBridge.hasPending() && !agentLearning?.blocksSleep &&
       !profileSyncInFlight && profileJobs.size === 0 && !discovery?.isBusy() && !offline?.isBusy(),
     server,
     config,
@@ -8627,6 +8643,7 @@ export async function createSavaletServer(
     close(): Promise<void> {
       if (closing) return closing;
       serverClosed = true;
+      const stoppedCatalog = toolVectors.close();
       const stoppedAgents = agentBridge.close();
       closeTerminalStreams?.();
       discovery?.close();
@@ -8652,6 +8669,7 @@ export async function createSavaletServer(
         sessionStore.flushIndex();
         await closedTranslation;
         await stoppedAgents;
+        await stoppedCatalog;
         await drainProfileJobs();
       });
       return closing;

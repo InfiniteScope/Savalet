@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { isIPv4 } from "node:net";
 import type { SqliteEmbeddingEndpoint, UserProfileEntry } from "@savalet/contracts";
-import { embeddingQuotaError, prepareEmbeddingInput, validDimensions, validEmbedding } from "@savalet/contracts/embedding";
+import { encodeLocalBatch, prepareEmbeddingInput, unitDot as similarity } from "@savalet/contracts/embedding";
+export { localEmbeddingUrl, unitDot as similarity } from "@savalet/contracts/embedding";
 import { redactText } from "@savalet/policy-core";
 import { activityTopic, products, requestSituation, teachingSubject, type PreferenceCondition, type RequestSituation } from "./preference-condition.ts";
 
@@ -44,85 +44,8 @@ export function forProfileTask(endpoint?: SqliteEmbeddingEndpoint | null): Sqlit
   return task;
 }
 
-function unit(row: number[]): Float32Array {
-  const norm = Math.sqrt(row.reduce((acc, n) => acc + n * n, 0));
-  if (!norm || !Number.isFinite(norm)) throw new Error("invalid vector");
-  return Float32Array.from(row, n => n / norm);
-}
-export function similarity(a: Float32Array, b: Float32Array): number {
-  if (a.length !== b.length) throw new Error("mixed vector dimensions");
-  let score = 0;
-  for (let i = 0; i < a.length; i++) score += a[i]! * b[i]!;
-  return score;
-}
-
-export function localEmbeddingUrl(endpoint: SqliteEmbeddingEndpoint): URL | undefined {
-  if (endpoint.api_key || !URL.canParse(endpoint.url)) return;
-  const url = new URL(endpoint.url);
-  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash ||
-      !(url.hostname === "localhost" || url.hostname === "[::1]" ||
-        (isIPv4(url.hostname) && url.hostname.startsWith("127."))) ||
-      !/\/(?:embeddings|api\/embed)\/?$/i.test(url.pathname)) return;
-  return url;
-}
-
-async function responseText(response: Response, limit: number): Promise<string> {
-  if (!response.body) return "";
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
-    if (size > limit) {
-      void reader.cancel().catch(() => {});
-      throw new Error("oversize embedding response");
-    }
-    chunks.push(value);
-  }
-  return Buffer.concat(chunks).toString("utf8");
-}
-
-async function encode(endpoint: SqliteEmbeddingEndpoint, input: string[], fetchImpl: typeof fetch, cancel?: AbortSignal): Promise<Float32Array[]> {
-  const url = localEmbeddingUrl(endpoint);
-  if (!url || endpoint.dimensions !== undefined && !validDimensions(endpoint.dimensions)) throw new Error("invalid local embedding endpoint");
-  const task = tasks.get(endpoint);
-  const now = Date.now();
-  const deadline = task?.deadline ?? now + Math.min(1500, Math.max(50, endpoint.timeout_ms || 1200));
-  if (task) task.deadline = deadline;
-  if (deadline <= now) throw new Error("embedding deadline reached");
-  const timeout = AbortSignal.timeout(deadline - now);
-  const signal = cancel ? AbortSignal.any([timeout, cancel]) : timeout;
-  const post = (dimensions?: number) => {
-    if (Date.now() >= deadline) throw new Error("embedding deadline reached");
-    signal.throwIfAborted();
-    return fetchImpl(url, {
-      method: "POST", redirect: "error", signal, headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model: endpoint.model, input, dimensions }),
-    });
-  };
-  let expected = task?.nativeDimensions ?? endpoint.dimensions;
-  const requested = !task?.nativeDimensions && /\/embeddings\/?$/iu.test(url.pathname) ? endpoint.dimensions : undefined;
-  let response = await post(requested);
-  // Some OpenAI-compatible local servers only expose their native size.
-  // Both attempts and any later stage of this task share one deadline.
-  if (requested && (response.status === 400 || response.status === 422) &&
-      !embeddingQuotaError(await responseText(response, 8192))) {
-    response = await post();
-    expected = undefined;
-  }
-  if (!response.ok) throw new Error("embedding unavailable");
-  const body = JSON.parse(await responseText(response, 8 * 1024 * 1024));
-  const indexed = Array.isArray(body?.data) && body.data.some((item: { index?: number }) => item?.index !== undefined);
-  const rows = body?.embeddings ?? body?.data?.slice().sort(
-    (a: { index: number }, b: { index: number }) => a.index - b.index,
-  ).map((item: { index?: number; embedding: unknown }, index: number) =>
-    !indexed || item.index === index ? item.embedding : null);
-  if (!Array.isArray(rows) || rows.length !== input.length ||
-      !rows.every(row => validEmbedding(row, expected ?? rows[0]?.length))) throw new Error("invalid embedding");
-  if (task && requested && expected === undefined) task.nativeDimensions = rows[0]!.length;
-  return rows.map(unit);
+function encode(endpoint: SqliteEmbeddingEndpoint, input: string[], fetchImpl: typeof fetch, cancel?: AbortSignal) {
+  return encodeLocalBatch(endpoint, input, fetchImpl, cancel, tasks.get(endpoint));
 }
 
 /** Private history is never inserted into the cache of approved profile entries. */

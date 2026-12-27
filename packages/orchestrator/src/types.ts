@@ -20,7 +20,7 @@ import type {
 } from "@savalet/contracts";
 import type { AuditTrail, SlidingWindowRateLimiter } from "@savalet/policy-core";
 import type { LlmGateway, UsageMeter } from "@savalet/llm-gateway";
-import type { ToolRuntime } from "@savalet/tool-runtime";
+import type { ToolDiscovery, ToolRuntime } from "@savalet/tool-runtime";
 
 export interface CorpusProfileProvider {
   load(ctx: RequestContext): Promise<CorpusProfile | null>;
@@ -187,6 +187,8 @@ export interface OrchestratorDeps {
   llm?: LlmGateway;
   images?: import("@savalet/llm-gateway").GatewayRequestOptions["images"];
   tools?: ToolRuntime;
+  /** Transient local-owner ranking context. Never persisted or forwarded to a gateway. */
+  toolDiscovery?: ToolDiscovery;
   /** Local owner Work only. The host resolves a literal /skill request against this turn's active grants. */
   requestedSkill?: string;
   /** Direct /plugin invocation. The server owns all arguments and the grant. */

@@ -488,7 +488,7 @@ export async function handleAgentLoop(
   if (!projectEdit) {
     for (const name of ["catalog.query", "knowledge.search", "knowledge.slice", "knowledge.outline"]) localTools.add(name);
   }
-  const toolSpecs = descriptors.filter(tool => !suppressedEdit(tool.name) &&
+  const availableSpecs = (descriptors: ToolDescriptor[]) => descriptors.filter(tool => !suppressedEdit(tool.name) &&
     (!localDelivery || localTools.has(tool.name) || isPatchTool(tool.name)) &&
     (tabular || tool.name !== "workspace.aggregate") &&
     !(legacyPatch && tool.name === "local_notes.patch")).map((tool) => ({
@@ -496,7 +496,20 @@ export async function handleAgentLoop(
     description: tool.description,
     parameters: { ...tool.parameters },
   }));
+  let toolSpecs = availableSpecs(descriptors);
   const catalog = new ToolMenu(ctx.message, ctx.viewer.role === "owner" && !deps.agentDelegation ? toolSpecs : []);
+  const discovery = ctx.viewer.role === "owner" && ctx.interaction_mode === "work" && !ctx.strict_grounding &&
+    !deps.agentDelegation && !explicitInstruction && !deps.requestedPlugin && !deps.requestedSkill &&
+    !localReadTools && deps.toolDiscovery;
+  if (discovery) {
+    await Promise.all([
+      catalog.prepare(discovery, () => availableSpecs(runtime.listTools())),
+      deps.tools?.prepareDiscovery?.(discovery),
+    ]);
+    // Recheck revocations and rebuild the permission-filtered descriptors
+    // after asynchronous local ranking, without changing the loop budget.
+    toolSpecs = availableSpecs(runtime.listTools());
+  }
   const readerPairs = new Set<string>();
   const office = plan.change && toolSpecs.some(t => t.name === "local_notes.write") &&
     (!!limits?.proposedFormat || /\.(?:xlsx|docx|pptx)\b|\b(?:Word|Excel|PowerPoint)\b|工作簿|演示文稿/i.test(ctx.message));
@@ -1279,7 +1292,7 @@ export async function handleAgentLoop(
           summary: "查找本轮已授权的工具",
           status: value => value.valid ? "success" : "failed",
           result_summary: value => value.valid ? "展开 " + value.count + " 个工具" : "目录参数无效",
-        }, async () => catalog.expand(args, eligible));
+        }, () => catalog.lookup(args, eligible));
         toolCalls = toolCalls.filter(c => c.tool_name !== DISCOVER && !selection.deferred.has(c.tool_name));
         // Only fresh pages earn a step under automatic planning. A fixed
         // ceiling, deadline, tool-call limit or terminal review still wins.

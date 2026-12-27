@@ -50,7 +50,7 @@ export class ToolIndex {
     });
   }
 
-  rank(text: string, mode: "request" | "clue" = "request"): ToolMatch[] {
+  rank(text: string, mode: "request" | "clue" = "request", affinity?: ReadonlyMap<string, number>): ToolMatch[] {
     const { terms, names, query } = indexedQuery(text);
     const n = this.labels.length;
     const scores = new Float64Array(n);
@@ -68,7 +68,11 @@ export class ToolIndex {
     }
     return this.labels.map(({ name, id }, i) => {
       const exact = mode === "request" && (/^[a-z0-9._-]+$/.test(id) ? names.has(id) : !!id && query.includes(id));
-      return { name, exact, score: scores[i]! };
+      // A strong meaning match can outweigh a rare description word, but
+      // not a rare identifier (which receives a double weight above).
+      // Explicit tool IDs remain the first sort key regardless of the model.
+      const semantic = mode === "request" && affinity?.get(name) || 0;
+      return { name, exact, score: scores[i]! + semantic * 1.5 * Math.log1p(n) };
     }).sort((a, b) => Number(b.exact) - Number(a.exact) || b.score - a.score);
   }
 }

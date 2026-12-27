@@ -3,6 +3,7 @@
 const labels = {
   indexing: ["知识库索引", "Indexing the library"],
   embedding: ["索引与向量化", "Indexing & embeddings"],
+  tool_catalog: ["准备工具目录", "Preparing tool catalog"],
   agent_learning: ["整理外部对话", "Processing agent conversations"],
   agent_review: ["归纳偏好", "Reviewing preferences"],
   profile: ["更新画像", "Updating profile"],
