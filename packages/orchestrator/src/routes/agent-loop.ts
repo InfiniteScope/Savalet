@@ -1,6 +1,6 @@
 import { fileExcerpt, listingReceipt, renderObservations, repeatedRead, SourceMemory, visibleFullReads, type Observation } from "./observation-memory.ts";
 import { ReadCoverage } from "./read-coverage.ts";
-import { LookupReview } from "./lookup-review.ts";
+import { LookupReview, answerReviewOnly } from "./lookup-review.ts";
 import { referenceChain, type ReferencePage } from "./reference-chain.ts";
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -1499,7 +1499,7 @@ export async function handleAgentLoop(
       if (malformed) warnings.push("TOOL_ARGS_INVALID:unstructured");
       const lookupIssue = !malformed && responseText && lookupGap(responseText);
       if (lookupIssue && lookups) {
-        const summarize = lookupIssue === "fields" || lookupIssue === "answer";
+        const summarize = answerReviewOnly(lookupIssue);
         const remaining = summarize ? 1 : 2;
         const canGrow = !deps.harnessConfig?.max_agent_steps && steps >= plan.steps && lookups.count > 0 &&
           step + remaining < MAX_AUTOMATIC_STEPS;

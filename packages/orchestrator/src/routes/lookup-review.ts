@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { ToolCall, ToolResult } from "@savalet/contracts";
 import type { ToolDescriptor } from "@savalet/tool-runtime";
 import { receiptParts, requestedValues, typedValues } from "./lookup-receipt.ts";
+import { DeliveryFormat } from "./delivery-format.ts";
 
 const reading = new Set(["catalog.read", "index.read", "knowledge.search", "knowledge.slice",
   "annotation.read", "dsh.search", "skill.read", "mcp.read", "mcp.discover"]);
@@ -23,9 +24,14 @@ function identifiers(text: string) {
   return new Set(normalize(text).match(codes) ?? []);
 }
 
-export type LookupGap = "source" | "empty" | "description" | "fields" | "answer";
+export type LookupGap = "source" | "empty" | "description" | "fields" | "answer" | "format";
+
+export function answerReviewOnly(gap: LookupGap) {
+  return gap === "fields" || gap === "answer" || gap === "format";
+}
 
 export function correctionHint(gap: LookupGap) {
+  if (gap === "format") return "刚才的草稿可能缺少用户要求的格式。沿用已核实的内容，只调整答复，不执行操作。";
   if (gap === "fields") return "按用户指定的字段逐项对照已有回执，刚才的答复可能遗漏或写错了原始编号、数值或时间。只写相关且可核实的值，冲突或缺失要说明。";
   if (gap === "answer") return "请直接回答用户点名的事项，逐项核对已有工具结果。不要只说已完成。";
   const reason = gap === "description" ? "刚才只浏览了工具目录，尚未取到实际结果。" :
@@ -45,6 +51,7 @@ export class LookupReview {
   private readonly identifiers = new Set<string>();
   private readonly values = new Map<string, string | undefined>();
   private readonly request: string;
+  private readonly format: DeliveryFormat;
   private readonly provided: Set<string>;
   private readonly requestedCodes: boolean;
   private readonly enumerate: boolean;
@@ -62,6 +69,7 @@ export class LookupReview {
 
   constructor(message: string, tools: readonly ToolDescriptor[]) {
     const request = this.request = normalize(message);
+    this.format = new DeliveryFormat(request);
     this.factual = (ask.test(request) || codeRequest.test(request)) && !inventory.test(request);
     this.requestedCodes = this.factual && codeRequest.test(request);
     this.enumerate = /逐(?:项|条|个)|全部|分别|所有|每(?:件|个|项|条)|\b(?:all|each|both|every)\b/iu.test(request);
@@ -136,6 +144,9 @@ export class LookupReview {
     }
     this.repeats = 0;
     this.responses.add(digest);
+    if (name === "skill.read") {
+      this.format.readGuide(passages.length === 1 && !result.truncated && !result.content.truncated ? passages[0]! : "");
+    }
     if (name !== "skill.read") this.data++;
     if (this.factual && name !== "skill.read" && passages.length === 1 && !result.truncated && !result.content.truncated) {
       const passage = passages[0]!;
@@ -161,18 +172,22 @@ export class LookupReview {
     if (this.lastWasPage) return "上一步是工具目录。取事实需实际调用相符的读取工具。若目录无合适项或用户仅问清单，直接说明。";
     if (this.read.has("skill.read") && !this.data && this.factual && (this.requestedCodes || this.required.size > 1)) return "已读的是技能说明。需要核实的事实仍应从获准的实际资料取得，不要把范例当作个人记录。";
     if ([...this.values.values()].includes(undefined)) return "同名字段出现不同值，请核对对象、来源和时序。无法判定时列出差异，不要自行取舍。";
+    const format = this.responses.size ? this.format.hint() : "";
+    if (format) return format;
     if (this.responses.size >= 2) return "已取得 " + this.responses.size + " 份不同的工具回执。逐项核对用户需要的对象和字段，整合回答，注明缺口。";
     return "";
   }
 
   gap(answer: string, otherSource: boolean): LookupGap | undefined {
-    if (!this.engaged || !this.factual) return;
+    if (!this.engaged) return;
     const text = normalize(answer);
     const limited = qualified.test(text);
     const unsupportedCode = !this.data && !otherSource && this.requestedCodes &&
       text.split(/[。.！!?？;\n]/u).some(sentence => !qualified.test(sentence) &&
         [...identifiers(sentence)].some(id => !this.provided.has(id)));
     if ((limited || /[?？]$/.test(text)) && !unsupportedCode) return;
+    const missingFormat = this.responses.size > 0 && this.format.missing(answer);
+    if (!this.factual) return missingFormat ? "format" : undefined;
     if ([...this.required].some(name => !this.read.has(name))) return "source";
     if (!this.data && !otherSource &&
         (unsupportedCode || bare.test(text) || (!this.read.has("skill.read") && affirmative.test(text)))) {
@@ -190,6 +205,7 @@ export class LookupReview {
       const missing = [...this.identifiers].filter(id => !included.has(id));
       if (missing.length && (this.enumerate || missing.length === this.identifiers.size)) return "fields";
     }
+    if (missingFormat) return "format";
     return;
   }
 
@@ -210,15 +226,17 @@ export class LookupReview {
   }
 
   retry(gap: LookupGap, hasAction: boolean) {
-    const summarize = gap === "fields" || gap === "answer";
+    const summarize = answerReviewOnly(gap);
     if (summarize ? this.retriedAnswer : (this.verifying || this.unavailable.size || !hasAction)) return false;
     this.retriedAnswer = summarize;
     this.retriedRead = !summarize;
-    this.answerHint = correctionHint(gap);
+    this.answerHint = correctionHint(gap) + (gap === "format" ? this.format.hint() : "");
     return true;
   }
 
   finish(gap: LookupGap, text: string, english: boolean, otherSource: boolean) {
+    // Preserve a usable draft. WORK_INCOMPLETE is reported outside it.
+    if (gap === "format") return text;
     // Do not let a conclusion grounded only in a catalog escape. Preserve
     // other useful, independently verified work on partial completion.
     const unsupported = (gap === "description" || gap === "empty" || gap === "source") && !this.data && !otherSource;
