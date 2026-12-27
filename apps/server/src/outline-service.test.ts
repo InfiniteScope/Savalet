@@ -35,6 +35,27 @@ test("outline denial stops before any offline lookup, retry or summary", async (
   }
 });
 
+test("cancelled outline lookup skips fallback and never starts a new summary", async () => {
+  const controller = new AbortController();
+  const params = { visible_scopes: ["ws:papers"], doc_id: "doc_paper" };
+  let reads = 0, summaries = 0;
+  const service = createOutlineService({
+    ipc: {
+      ...createMockSavaletdClient(),
+      async getOutline(request, signal) {
+        reads++;
+        assert.deepEqual(request, params);
+        assert.equal(signal, controller.signal);
+        controller.abort();
+        throw new Error("cancelled");
+      },
+    },
+    get_llm() { summaries++; return undefined; },
+  });
+  await assert.rejects(service.getOutline(params, { use_llm: true, signal: controller.signal }), { name: "AbortError" });
+  assert.deepEqual({ reads, summaries }, { reads: 1, summaries: 0 });
+});
+
 test("createOutlineService defaults to 0-LLM deterministic outline and caches optional LLM summaries by content_hash", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "savalet-outline-svc-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

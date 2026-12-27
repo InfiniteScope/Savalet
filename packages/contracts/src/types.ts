@@ -725,7 +725,8 @@ export interface SavaletdClient {
   recentChanges(params: ChangesRecentParams): Promise<ChangesRecentResult>;
   searchIndex(params: IndexSearchParams): Promise<IndexSearchResult>;
   sliceDocument(params: IndexSliceParams): Promise<IndexSliceResult>;
-  getOutline?(params: IndexOutlineParams): Promise<IndexOutlineResult>;
+  /** Local cancellation only. Never include the signal in an IPC payload. */
+  getOutline?(params: IndexOutlineParams, signal?: AbortSignal): Promise<IndexOutlineResult>;
   checkPath(params: SecurityCheckPathParams): Promise<SecurityCheckPathResult>;
 }
 

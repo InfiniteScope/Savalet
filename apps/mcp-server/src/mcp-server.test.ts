@@ -1445,6 +1445,44 @@ test("createContextBriefHttpHandler returns ContextBriefResponse and enforces gu
   });
 });
 
+test("disconnected HTTP readers skip follow-up queries and success telemetry on both routes", { timeout: 10000 }, async () => {
+  for (const path of ["/mcp", "/api/context/brief"]) {
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const closed = Promise.withResolvers<void>(), finished = Promise.withResolvers<void>();
+    const ipc = makeIpc([]);
+    let reads = 0, records = 0;
+    ipc.searchIndex = async () => {
+      reads++;
+      entered.resolve();
+      await release.promise;
+      return { hits: [] };
+    };
+    const handler = (path === "/mcp" ? createMcpHttpHandler : createContextBriefHttpHandler)({
+      ipc, allowed_scopes: ["blog-public"], on_telemetry: () => { records++; },
+    });
+    await withHttpServer(async (req, res) => {
+      res.once("close", closed.resolve);
+      try { return await handler(req, res); } finally { finished.resolve(); }
+    }, async base => {
+      const args = { query: "摄影作品集 原文 页码", mode: "lexical", include_profile: false };
+      const payload = path === "/mcp"
+        ? { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "savalet_brief", arguments: args } }
+        : args;
+      const controller = new AbortController();
+      const request = assert.rejects(fetch(base + path, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload), signal: controller.signal,
+      }), { name: "AbortError" });
+      await entered.promise;
+      controller.abort();
+      await closed.promise;
+      release.resolve();
+      await Promise.all([request, finished.promise]);
+      assert.deepEqual({ reads, records }, { reads: 1, records: 0 });
+    });
+  }
+});
+
 test("HTTP brief distinguishes upstream failures for the authenticated owner and keeps guest errors minimal", async () => {
   const ipc = makeIpc([]);
   let failure: Error | undefined;

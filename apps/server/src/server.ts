@@ -8457,8 +8457,9 @@ export async function createSavaletServer(
     ...(services.profile_user ? { profile_user: services.profile_user } : {}),
     annotations: annotationStore,
     sqlite_path: resolvedSqlitePath,
-    outline_resolver: (params) =>
+    outline_resolver: (params, signal) =>
       outlineService.getOutline(params, {
+        signal,
         use_llm: ragSettings.getPublicSnapshot().retrieval.outline_llm_summary_enabled,
       }),
     auto_approve_annotations: () =>

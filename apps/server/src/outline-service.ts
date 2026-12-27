@@ -41,6 +41,7 @@ export interface OutlineServiceOptions {
 }
 
 export interface GetOutlineOptions {
+  signal?: AbortSignal;
   /** 是否允许在未命中缓存时调用快模型生成章节摘要。 */
   use_llm?: boolean;
   /** 强制重新用快模型刷新摘要（忽略已有同哈希缓存）。 */
@@ -156,12 +157,14 @@ export function createOutlineService(options: OutlineServiceOptions): OutlineSer
     return null;
   }
 
-  async function resolveBaseOutline(params: IndexOutlineParams): Promise<DocumentOutline> {
+  async function resolveBaseOutline(params: IndexOutlineParams, signal?: AbortSignal): Promise<DocumentOutline> {
+    signal?.throwIfAborted();
     if (typeof options.ipc.getOutline === "function") {
       try {
-        const res = await resolveDocumentOutline(options.ipc, params);
+        const res = await resolveDocumentOutline(options.ipc, params, signal);
         return res.outline;
       } catch (error) {
+        signal?.throwIfAborted();
         // 权限错误或原文已不可用时，不能展示本地旧副本。
         if (stopsOutlineFallback(error)) throw error;
       }
@@ -171,14 +174,15 @@ export function createOutlineService(options: OutlineServiceOptions): OutlineSer
         const res = await sqliteClient.getOutline!(params);
         return res.outline;
       } catch (error) {
+        signal?.throwIfAborted();
         if (stopsOutlineFallback(error)) throw error;
       }
     }
-    const fallback = await resolveDocumentOutline(options.ipc, params);
+    const fallback = await resolveDocumentOutline(options.ipc, params, signal);
     return fallback.outline;
   }
 
-  async function synthesizeLlmSummary(outline: DocumentOutline): Promise<CachedOutlineSummary | null> {
+  async function synthesizeLlmSummary(outline: DocumentOutline, signal?: AbortSignal): Promise<CachedOutlineSummary | null> {
     const llm = options.get_llm?.();
     if (!llm) return null;
 
@@ -211,8 +215,9 @@ export function createOutlineService(options: OutlineServiceOptions): OutlineSer
           max_output_tokens: 1800,
           timeout_ms: 25_000,
         },
+        signal ? { signal } : undefined,
       );
-
+      signal?.throwIfAborted();
       const parsed = parseJsonPayload(response.text);
       if (!parsed) return null;
 
@@ -243,6 +248,7 @@ export function createOutlineService(options: OutlineServiceOptions): OutlineSer
       persist();
       return cached;
     } catch {
+      signal?.throwIfAborted();
       return null;
     }
   }
@@ -254,14 +260,15 @@ export function createOutlineService(options: OutlineServiceOptions): OutlineSer
       params: IndexOutlineParams,
       opts: GetOutlineOptions = {},
     ): Promise<DocumentOutline> {
-      const base = await resolveBaseOutline(params);
+      const base = await resolveBaseOutline(params, opts.signal);
+      opts.signal?.throwIfAborted();
       const cached = opts.force_refresh ? null : getCachedSummary(base.doc_id, base.content_hash);
       if (cached) {
         return applyCachedOutlineSummaries(base, cached);
       }
 
       if (opts.use_llm || opts.force_refresh) {
-        const fresh = await synthesizeLlmSummary(base);
+        const fresh = await synthesizeLlmSummary(base, opts.signal);
         if (fresh) {
           return applyCachedOutlineSummaries(base, fresh);
         }

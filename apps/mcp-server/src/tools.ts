@@ -236,6 +236,7 @@ function createExecutor(
 
   async function searchEvidence(
     args: Record<string, unknown>,
+    signal?: AbortSignal,
   ): Promise<McpToolCallResult> {
     const query = stringArg(args, "query", { required: true, min: 1, max: 500 });
     if (typeof query !== "string" || !query.trim()) return toolError("INVALID_ARGUMENTS");
@@ -265,7 +266,7 @@ function createExecutor(
         ...evidenceRetrievalParams(options.retrieval),
         visible_scopes: allowedScopes, ...(workspaceId ? { workspace_id: workspaceId } : {}), query, mode,
       }, topK, () => policy(ctx, "catalog.read").allowed,
-      scope => policy(ctx, "knowledge.slice", { scope }).allowed, () => { approximate = true; });
+      scope => policy(ctx, "knowledge.slice", { scope }).allowed, () => { approximate = true; }, signal);
       const sanitized = distinctEvidenceWindows(hits).map(hit => sanitizeEvidence({
         ...hit, text: evidenceWindow(hit, query, MAX_EVIDENCE_CHARS).text,
       }));
@@ -278,6 +279,7 @@ function createExecutor(
 
   async function sliceEvidence(
     args: Record<string, unknown>,
+    signal?: AbortSignal,
   ): Promise<McpToolCallResult> {
     const docId = stringArg(args, "doc_id", {
       required: true,
@@ -308,6 +310,7 @@ function createExecutor(
         start_line: startLine,
         end_line: endLine,
       });
+      signal?.throwIfAborted();
       if (!isRecord(result?.evidence) || typeof result.evidence.text !== "string") return toolError("IPC_PROTOCOL_ERROR");
       if (!isUsableEvidence(result?.evidence, allowedScopes) || result.evidence.doc_id !== docId) {
         return toolError("SCOPE_FORBIDDEN");
@@ -357,7 +360,7 @@ function createExecutor(
     }
   }
 
-  async function getOutline(args: Record<string, unknown>): Promise<McpToolCallResult> {
+  async function getOutline(args: Record<string, unknown>, signal?: AbortSignal): Promise<McpToolCallResult> {
     const docId = stringArg(args, "doc_id", {
       required: true,
       min: 1,
@@ -380,8 +383,9 @@ function createExecutor(
         max_depth: maxDepth,
       };
       const outline = options.outline_resolver
-        ? await options.outline_resolver(outlineParams)
-        : (await resolveDocumentOutline(options.ipc, outlineParams)).outline;
+        ? await options.outline_resolver(outlineParams, signal)
+        : (await resolveDocumentOutline(options.ipc, outlineParams, signal)).outline;
+      signal?.throwIfAborted();
       if (!isRecord(outline) || typeof outline.doc_id !== "string") return toolError("IPC_PROTOCOL_ERROR");
       if (outline.doc_id !== docId || !allowedScopes.includes(outline.visibility)) {
         return toolError("SCOPE_FORBIDDEN");
@@ -429,6 +433,7 @@ function createExecutor(
 
   async function getUserProfile(
     args: Record<string, unknown>,
+    signal?: AbortSignal,
   ): Promise<McpToolCallResult> {
     const service = options.profile_user;
     if (!service) return toolError("PROFILE_SERVICE_UNAVAILABLE");
@@ -440,7 +445,7 @@ function createExecutor(
       }
       const ctx = contextFor("savalet_get_user_profile");
       const brief = await loadProfileMarkdown(options, ctx, ctx.viewer.visible_scopes,
-        query, 500);
+        query, 500, { signal });
       if (!brief) return toolError("PROFILE_SERVICE_UNAVAILABLE");
       return { content: [{ type: "text", text: brief.text || "没有相关偏好，按本轮要求回答。" }] };
     }
@@ -508,7 +513,7 @@ function createExecutor(
     }
   }
 
-  async function brief(args: Record<string, unknown>): Promise<McpToolCallResult> {
+  async function brief(args: Record<string, unknown>, signal?: AbortSignal): Promise<McpToolCallResult> {
     if (args.domain !== undefined && (typeof args.domain !== "string" || !args.domain.trim() || args.domain.length > 64)) {
       return toolError("INVALID_ARGUMENTS", "domain 应为场景 ID 或 global。无需指定时请省略。");
     }
@@ -532,6 +537,7 @@ function createExecutor(
           ...(options.now ? { now: options.now } : {}),
         },
         args as unknown as ContextBriefRequest,
+        signal,
       );
       // content 仅输出按预算裁剪的 rendered_markdown，避免与 structuredContent 双重序列化造成 2x+ Token 膨胀；
       // MCP 2025-06-18 及以上的客户端可直接读取 structuredContent 获取 evidences / doc_id / estimated_tokens。
@@ -799,15 +805,15 @@ function createExecutor(
     if (options.preferences_only && name === MCP_DRAFT_TOOL_NAME) return collectFeedback(args);
     switch (name) {
       case "savalet_brief":
-        return brief(args);
+        return brief(args, signal);
       case "savalet_get_outline":
-        return getOutline(args);
+        return getOutline(args, signal);
       case "savalet_get_user_profile":
-        return getUserProfile(args);
+        return getUserProfile(args, signal);
       case "savalet_search_evidence":
-        return searchEvidence(args);
+        return searchEvidence(args, signal);
       case "savalet_slice_evidence":
-        return sliceEvidence(args);
+        return sliceEvidence(args, signal);
       case MCP_DRAFT_TOOL_NAME:
         return proposeProfileDraft(args);
       case MCP_ANNOTATION_TOOL_NAME:

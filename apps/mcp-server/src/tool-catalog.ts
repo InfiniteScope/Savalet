@@ -49,7 +49,7 @@ export interface McpServerOptions extends ContextBriefOptions {
   /** 可选的局部用户画像服务；未提供时画像工具返回明确错误，不影响其余只读能力。 */
   profile_user?: UserProfileService;
   /** 可选自定义分层大纲解析器（例如接入服务端的快模型摘要缓存）。 */
-  outline_resolver?: (params: IndexOutlineParams) => Promise<DocumentOutline>;
+  outline_resolver?: (params: IndexOutlineParams, signal?: AbortSignal) => Promise<DocumentOutline>;
   /** 是否允许本机已鉴权主人的外部 Agent 批注免审直接 active（默认严格为 false）。 */
   auto_approve_annotations?: boolean | (() => boolean);
   /** 当前调用视角；stdio 默认主人，HTTP 入口按鉴权结果传入。 */

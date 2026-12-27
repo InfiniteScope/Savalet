@@ -292,6 +292,34 @@ test("a failing retrieval returns a safe classification, never a successful empt
   assert.deepEqual(errorPayload(await server.handleMessage(call(1))), { error: "IPC_PROTOCOL_ERROR" });
 });
 
+test("cancelled parallel reads stop before lexical repair and leave both slots available", { timeout: 5000 }, async () => {
+  const input = new PassThrough(), output = new PassThrough();
+  const ipc = createMockSavaletdClient();
+  const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const ids: number[] = [];
+  const queries: string[] = [];
+  output.on("data", chunk => { ids.push(JSON.parse(chunk.toString()).id); });
+  ipc.searchIndex = async ({ query }) => {
+    queries.push(query);
+    if (queries.length === 2) started.resolve();
+    await release.promise;
+    return { hits: [] };
+  };
+  const send = (request: object) => input.write(JSON.stringify(request) + "\n");
+  const running = runStdioServer({ ipc, allowed_scopes: ["blog-public"] }, { input, output });
+  const query = "摄影作品集 原文 页码";
+  send(call(1, query));
+  send({ ...call(2), params: { name: "savalet_search_evidence", arguments: { query, mode: "lexical" } } });
+  await started.promise;
+  for (const requestId of [1, 2]) send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId } });
+  send(call(3, "fresh"));
+  release.resolve();
+  input.end();
+  await running;
+  assert.deepEqual(ids, [3]);
+  assert.deepEqual(queries, ["摄影作品集", "摄影作品集", "fresh"]);
+});
+
 test("a stalled brief does not block ping or another read, and pending writes stay ordered", { timeout: 5000 }, async () => {
   const input = new PassThrough(), output = new PassThrough();
   const ipc = createMockSavaletdClient();

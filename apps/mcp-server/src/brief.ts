@@ -322,7 +322,9 @@ export async function searchContextEvidence(
   allowCatalog: () => boolean = () => false,
   allowSlice?: (scope: string) => boolean,
   onApproximate?: () => void,
+  signal?: AbortSignal,
 ): Promise<Evidence[]> {
+  signal?.throwIfAborted();
   const { query, workspace_id, visible_scopes } = params;
   const topic = query.trim().replace(/(?:\s+(?:原文|行号|文件名|出处|来源|页码)){2,}$/u, "");
   const usable = (hit: Evidence) => isUsableEvidence(hit, visible_scopes) &&
@@ -331,7 +333,9 @@ export async function searchContextEvidence(
   // is not proof of an empty library. Discarding unauthorized hits is separate.
   const checked: Pick<SavaletdClient, "searchIndex"> = {
     async searchIndex(request) {
+      signal?.throwIfAborted();
       const page = await ipc.searchIndex(request);
+      signal?.throwIfAborted();
       if (!Array.isArray(page?.hits) || page.hits.some(hit => !isRecord(hit) ||
           typeof hit.visibility !== "string" || (visible_scopes.includes(hit.visibility) &&
           hit.source_type !== "web" && (!isUsableEvidence(hit, visible_scopes) || !isRecord(hit.locator))))) {
@@ -344,6 +348,7 @@ export async function searchContextEvidence(
     const result = await searchForCoverage(checked, {
       ...params, query: text, top_k: Math.max(6, limit * 2), max_chunks_per_doc: limit,
     }, undefined, undefined, () => !hasHistoryQualifier(text), onApproximate);
+    signal?.throwIfAborted();
     return result.hits.filter(usable);
   };
   const focus = topic !== query && topic.length >= 4 ? topic : query;
@@ -353,9 +358,11 @@ export async function searchContextEvidence(
   };
   const hits = allowSlice && wantsSeriesOutline(query) ? undefined : await ordinary();
   try {
-    const series = await findDocumentSeries(ipc, params, limit, hits ?? [], allowCatalog, usable, allowSlice);
+    const series = await findDocumentSeries(ipc, params, limit, hits ?? [], allowCatalog, usable, allowSlice, signal);
+    signal?.throwIfAborted();
     if (series) return series;
   } catch (error) {
+    signal?.throwIfAborted();
     if (ipcDenialCode(error)) throw error;
     // Optional expansion must not make an ordinary result unavailable.
   }
@@ -380,10 +387,11 @@ export async function loadProfileMarkdown(
   scopes: readonly string[],
   query: string,
   budget: number,
-  { workspaceId, requestedDomain, allowImplicitWorkspace = false }: {
-    workspaceId?: string; requestedDomain?: string; allowImplicitWorkspace?: boolean;
+  { workspaceId, requestedDomain, allowImplicitWorkspace = false, signal }: {
+    workspaceId?: string; requestedDomain?: string; allowImplicitWorkspace?: boolean; signal?: AbortSignal;
   } = {},
 ): Promise<{ text: string; truncated: boolean } | undefined> {
+  signal?.throwIfAborted();
   if (!options.profile_user) return undefined;
   if (ctx.viewer.role !== "owner") return undefined;
   // 仅允许公开只读作用域时，绝不拼接画像。
@@ -433,6 +441,7 @@ export async function loadProfileMarkdown(
       include_drafts: false,
       omit_markdown: true,
     });
+    signal?.throwIfAborted();
     const matched = allowTaskContext ? exported.matched_scenario : undefined;
     if (matched) domain = matched;
     const scopes = allowTaskContext ? exported.scope_filter ?? scopeFilter
@@ -448,6 +457,7 @@ export async function loadProfileMarkdown(
     const result = formatTaskBrief(entries, budget, exampleHint, exported.scenario_labels);
     return { ...result, text: redactText(result.text) };
   } catch {
+    signal?.throwIfAborted();
     // 画像不可用时退化：仍然返回证据，不让整次打包失败。
     return undefined;
   }
@@ -456,7 +466,9 @@ export async function loadProfileMarkdown(
 export async function buildContextBrief(
   options: ContextBriefOptions,
   request: ContextBriefRequest,
+  signal?: AbortSignal,
 ): Promise<ContextBriefResponse> {
+  signal?.throwIfAborted();
   if (!options || !options.ipc) {
     throw new ContextBriefError("INVALID_ARGUMENTS", "上下文打包需要 ipc 客户端");
   }
@@ -511,14 +523,16 @@ export async function buildContextBrief(
       visible_scopes: scopes, ...(workspaceId ? { workspace_id: workspaceId } : {}), query, mode,
     }, maxEvidence, () => policyFor(options, ctx, "catalog.read").allowed,
     scope => policyFor(options, ctx, "knowledge.slice", { scope }).allowed,
-    () => { approximate = true; }),
+    () => { approximate = true; }, signal),
     includeProfile
-      ? loadProfileMarkdown(options, ctx, scopes, query, profileBudget, { workspaceId, requestedDomain, allowImplicitWorkspace: true })
+      ? loadProfileMarkdown(options, ctx, scopes, query, profileBudget, { workspaceId, requestedDomain, allowImplicitWorkspace: true, signal })
       : undefined]);
   } catch (error) {
+    signal?.throwIfAborted();
     if (ipcDenialCode(error)) throw new ContextBriefError("POLICY_DENIED", "检索服务拒绝访问，请核对当前接入的授权。", error);
     throw new ContextBriefError("SEARCH_FAILED", "检索服务暂时不可用", error);
   }
+  signal?.throwIfAborted();
 
   let truncated = false;
 

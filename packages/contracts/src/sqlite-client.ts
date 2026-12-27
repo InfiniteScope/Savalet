@@ -1831,10 +1831,13 @@ export function createResilientSavaletdClient(
       );
     },
 
-    getOutline(params) {
+    getOutline(params, signal) {
       return readWithFallback(
-        () => resolveDocumentOutline(httpClient, params),
-        () => sqliteClient.getOutline!(params),
+        () => resolveDocumentOutline(httpClient, params, signal),
+        () => {
+          signal?.throwIfAborted();
+          return sqliteClient.getOutline!(params);
+        },
       );
     },
 

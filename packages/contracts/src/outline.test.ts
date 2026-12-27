@@ -8,6 +8,7 @@ import {
   applyCachedOutlineSummaries,
   buildDocumentOutline,
   createMockSavaletdClient,
+  createResilientSavaletdClient,
   createSqliteReadonlySavaletdClient,
   resolveDocumentOutline,
   formatOutlineMarkdown,
@@ -275,6 +276,27 @@ test("createSqliteReadonlySavaletdClient.getOutline enforces visible_scopes and 
   assert.equal(res.outline.l0_summary, "论文阐述了背景与核心算法推导方法。");
   assert.equal(res.outline.nodes.length, 2);
   assert.equal(res.outline.nodes[1]?.summary, "详细介绍核心优化公式与求解步骤。");
+});
+
+test("outline pagination cancellation stops before another page through the local adapter", async () => {
+  const ipc = createMockSavaletdClient({ files: [] });
+  delete ipc.getOutline;
+  const controller = new AbortController();
+  let lookups = 0, slices = 0;
+  ipc.listCatalog = async params => {
+    assert.equal("signal" in params, false);
+    lookups++;
+    controller.abort();
+    return { files: [], total: 0 };
+  };
+  ipc.sliceDocument = async () => { slices++; throw new Error("unreachable"); };
+  const client = createResilientSavaletdClient({
+    http_client: ipc, sqlite_path: join(tmpdir(), "unused-outline.sqlite"),
+  });
+  const params = { workspace_id: "stage", visible_scopes: ["ws:stage"], doc_id: "d_schedule" };
+  await assert.rejects(resolveDocumentOutline(client, params, controller.signal), { name: "AbortError" });
+  assert.deepEqual({ lookups, slices }, { lookups: 1, slices: 0 });
+  assert.equal(client.lastMode(), "none");
 });
 
 test("outline fallback checks scope and version on every slice and reports the unread suffix", async () => {

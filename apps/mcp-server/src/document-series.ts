@@ -134,6 +134,7 @@ export async function findDocumentSeries(
   ipc: SavaletdClient, params: Search, limit: number, original: Evidence[],
   allowCatalog: () => boolean, usable: (hit: Evidence) => boolean,
   allowSlice?: (scope: string) => boolean,
+  signal?: AbortSignal,
 ): Promise<Evidence[] | undefined> {
   if (params.mode === "vector") return;
   const request = seriesQuery(params.query);
@@ -141,6 +142,7 @@ export async function findDocumentSeries(
   const { alias, kind, sections } = request;
   const { workspace_id, visible_scopes } = params;
   const lookup = async (label: string) => {
+    signal?.throwIfAborted();
     if (!allowCatalog()) return;
     const catalog = await ipc.listCatalog({
       visible_scopes, ...(workspace_id ? { workspace_id } : {}),
@@ -193,6 +195,7 @@ export async function findDocumentSeries(
         if (snippets.length >= limit) break;
         let start = 1;
         for (let page = 0; page < 2; page++) {
+          signal?.throwIfAborted();
           if (!allowSlice(file.visibility)) break;
           try {
             const { evidence, total_lines } = await ipc.sliceDocument({
@@ -219,6 +222,7 @@ export async function findDocumentSeries(
     }
   }
   // Lexical only: no second embedding call. Never return a catalogue row as evidence.
+  signal?.throwIfAborted();
   const result = await ipc.searchIndex({
     ...params, query: [subject, kind].filter(Boolean).join(" "), mode: "lexical", top_k: 40, max_chunks_per_doc: 1,
   });

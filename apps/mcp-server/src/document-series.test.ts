@@ -106,6 +106,22 @@ test("a spoken request with repeated archive references collects line-addressabl
   assert.deepEqual(fallback, annual);
 });
 
+test("cancelling during a series read stops later documents and ordinary search fallback", async () => {
+  const query = "参考往年报告给我写一份物管报告的提纲。用往年的样本说明年份、标题和要点，200 字以内。";
+  const { ipc, calls } = source(annual, annual.map(record));
+  const controller = new AbortController();
+  let slices = 0;
+  ipc.sliceDocument = async () => {
+    slices++;
+    controller.abort();
+    throw new Error("cancelled slice");
+  };
+  await assert.rejects(searchContextEvidence(ipc, { ...params, query }, 4, () => true,
+    s => s === scope, undefined, controller.signal), { name: "AbortError" });
+  assert.equal(slices, 1);
+  assert.deepEqual(calls, ["catalog:物管"]);
+});
+
 test("unspaced verbs are disambiguated by authorised catalogue evidence, preserving exact names", async () => {
   for (const [name, topic, expected] of [
     ["物流管理", "拟物管", ["拟物管", "物管"]],

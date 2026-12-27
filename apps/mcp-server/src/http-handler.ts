@@ -611,7 +611,11 @@ export function createContextBriefHttpHandler(
           ? payload.workspace_id.trim()
           : (scopes[0] ?? "blog-public");
 
+    const controller = new AbortController();
+    const disconnect = () => { if (!res.writableEnded) controller.abort(); };
+    res.once("close", disconnect);
     try {
+      if (res.destroyed) return true;
       const brief = await buildContextBrief(
         {
           retrieval: options.retrieval,
@@ -627,7 +631,9 @@ export function createContextBriefHttpHandler(
           ...(options.now ? { now: options.now } : {}),
         },
         payload as unknown as ContextBriefRequest,
+        controller.signal,
       );
+      if (controller.signal.aborted) return true;
       safeEmitTelemetry(options.on_telemetry, {
         transport: "context_brief",
         client_name: clientName,
@@ -642,6 +648,7 @@ export function createContextBriefHttpHandler(
       sendJson(res, 200, brief);
       return true;
     } catch (error) {
+      if (controller.signal.aborted) return true;
       const dur = Math.max(0, resolveNowMs(options.now as (() => Date | number) | undefined) - startedAt);
       if (error instanceof ContextBriefError) {
         if (error.code === "INVALID_ARGUMENTS") {
@@ -693,6 +700,8 @@ export function createContextBriefHttpHandler(
       });
       sendJson(res, 500, { error: "INTERNAL_ERROR" });
       return true;
+    } finally {
+      res.off("close", disconnect);
     }
   };
 }

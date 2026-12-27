@@ -715,9 +715,12 @@ export function formatOutlineMarkdown(
 export async function resolveDocumentOutline(
   client: SavaletdClient,
   params: IndexOutlineParams,
+  signal?: AbortSignal,
 ): Promise<IndexOutlineResult> {
+  signal?.throwIfAborted();
   if (typeof client.getOutline === "function") {
-    const result = await client.getOutline(params);
+    const result = await client.getOutline(params, signal);
+    signal?.throwIfAborted();
     if (result.outline.doc_id !== params.doc_id || !params.visible_scopes.includes(result.outline.visibility) ||
         (params.workspace_id && result.outline.workspace_id !== params.workspace_id)) {
       throw new IpcClientError("SCOPE_FORBIDDEN", "文档不在可见范围");
@@ -739,6 +742,7 @@ export async function resolveDocumentOutline(
     let offset = 0;
     const limit = 200;
     for (let page = 0; page < 10; page += 1) {
+      signal?.throwIfAborted();
       const listed = await client.listCatalog({
         visible_scopes: scopes,
         ...(params.workspace_id ? { workspace_id: params.workspace_id } : {}),
@@ -756,6 +760,7 @@ export async function resolveDocumentOutline(
       if (files.length < limit || offset >= listed.total) break;
     }
   } catch (error) {
+    signal?.throwIfAborted();
     if (ipcDenialCode(error)) throw error;
     // 忽略目录元数据获取异常，后续仍由 sliceDocument 执行严格作用域校验。
   }
@@ -775,6 +780,7 @@ export async function resolveDocumentOutline(
   const SLICE_STEP = 200;
 
   for (let i = 0; i < MAX_FALLBACK_SLICES; i += 1) {
+    signal?.throwIfAborted();
     const res = await client.sliceDocument({
       visible_scopes: scopes,
       ...(params.workspace_id ? { workspace_id: params.workspace_id } : {}),
@@ -782,6 +788,7 @@ export async function resolveDocumentOutline(
       start_line: startLine,
       end_line: startLine + SLICE_STEP - 1,
     });
+    signal?.throwIfAborted();
     const ev = res.evidence;
     if (ev.doc_id !== params.doc_id || !scopes.includes(ev.visibility) ||
         (params.workspace_id && ev.locator.workspace_id !== params.workspace_id)) {
