@@ -271,11 +271,6 @@ function declaredHookKey(spec: PluginHookSpec): string {
   return `${spec.event}\u0000${spec.matcher}`;
 }
 
-function isDeclaredHook(manifest: PluginManifest, binding: PluginHookBinding): boolean {
-  const key = `${binding.event}\u0000${binding.matcher}`;
-  return manifest.hooks.some((spec) => declaredHookKey(spec) === key);
-}
-
 /**
  * 进程内插件宿主。
  *

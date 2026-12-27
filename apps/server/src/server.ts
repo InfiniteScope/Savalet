@@ -142,7 +142,6 @@ import {
   hashClientKey,
   isDirectLoopback,
   readMessage,
-  socketIsLoopback,
   type ChatInputLike,
 } from "./context.ts";
 import {

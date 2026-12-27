@@ -11,7 +11,6 @@ import { buildEvidenceSummaries } from "../evidence-summary.ts";
 import { parseModelAnswer, reviewAnswer } from "../review.ts";
 import {
   MARKDOWN_ANSWER_INSTRUCTION,
-  MAX_PROMPT_EVIDENCE,
   buildSessionHistoryEnvelopeParts,
   buildSystemRules,
   errorCode,

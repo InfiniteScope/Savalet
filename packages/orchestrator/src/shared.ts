@@ -2,7 +2,6 @@ import { planWork } from "./work-plan.ts";
 import type {
   Answer,
   Evidence,
-  ExecutionTraceEvent,
   PolicyReasonCode,
   RequestContext,
   RouteDecision,
