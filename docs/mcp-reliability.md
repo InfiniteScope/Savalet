@@ -37,6 +37,14 @@ An isolated Windows test showed that a running 0.2.5 stdio process kept its orig
 
 Disconnect each affected service before reducing access. If needed, save your work and fully quit the external client. Apply the configuration, resolve any failed writes and reconnect only the services you still need. After an upgrade, repeat this for each client. Verify the available tools with synthetic data, checking the separate `prefs` and library connections individually. `savalet doctor --lang en` checks a new process and leaves existing connections untouched.
 
+## HTTP 简报请求失败
+
+`POST /api/context/brief` 返回 401 时，先核对调用方身份。已通过主人鉴权的请求若在检索时失败，响应可能额外包含 `cause_code` 和 `retryable`。访客看不到这些诊断字段。
+
+- 收到 403 且 `cause_code` 为 `AUTH_REQUIRED` 时，拒绝请求的是上游数据服务。检查本机服务绑定和授权，保留原调用方身份。其他拒绝原因按下表核对。
+- 仅当 `retryable: true` 时，可沿用同一身份、同一工作区稍后重试一次只读查询。429 表示限流，502 时可能遇到超时、断连或索引繁忙。再次失败时停止自动重试。
+- 其他 502 请先核对服务状态、协议版本和索引可用性。不要自动切换凭据、读取另一数据源或将错误当作空结果。
+
 ## 按结果处理
 
 | 观察结果 | 下一步 |

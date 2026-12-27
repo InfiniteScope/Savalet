@@ -509,6 +509,31 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
   };
 }
 
+// This is an upstream knowledge-service failure. Even an IPC 401 must not
+// challenge the caller for a new owner token or trigger a change of identity.
+function ownerBriefFailure(role: ViewerRole, cause: string | undefined) {
+  if (role !== "owner") return undefined;
+  switch (cause) {
+    case "IPC_TIMEOUT":
+    case "IPC_NETWORK_ERROR":
+    case "SQLITE_BUSY":
+    case "RATE_LIMITED":
+      return { cause_code: cause, retryable: true };
+    case "AUTH_REQUIRED":
+    case "ACTION_FORBIDDEN":
+    case "SCOPE_FORBIDDEN":
+    case "PATH_FORBIDDEN":
+    case "INVALID_BASE_URL":
+    case "SQLITE_UNAVAILABLE":
+    case "SQLITE_READ_ERROR":
+    case "IPC_HTTP_ERROR":
+    case "IPC_PROTOCOL_ERROR":
+      return { cause_code: cause, retryable: false };
+    default:
+      return undefined;
+  }
+}
+
 /**
  * 创建 `POST /api/context/brief` 的轻量处理器。
  *
@@ -623,6 +648,7 @@ export function createContextBriefHttpHandler(
           sendJson(res, 400, { error: "INVALID_ARGUMENTS" });
           return true;
         }
+        const failure = ownerBriefFailure(auth.role, error.retrievalCode);
         if (error.code === "POLICY_DENIED") {
           safeEmitTelemetry(options.on_telemetry, {
             transport: "context_brief",
@@ -634,7 +660,8 @@ export function createContextBriefHttpHandler(
             duration_ms: dur,
             estimated_tokens_saved: 0,
           });
-          sendJson(res, 403, { error: "SCOPE_FORBIDDEN" });
+          const denied = failure && failure.cause_code !== "SCOPE_FORBIDDEN" ? "ACTION_FORBIDDEN" : "SCOPE_FORBIDDEN";
+          sendJson(res, 403, { error: denied, ...failure });
           return true;
         }
         safeEmitTelemetry(options.on_telemetry, {
@@ -647,7 +674,11 @@ export function createContextBriefHttpHandler(
           duration_ms: dur,
           estimated_tokens_saved: 0,
         });
-        sendJson(res, 502, { error: "TOOL_EXECUTION_FAILED" });
+        if (failure?.cause_code === "RATE_LIMITED") {
+          sendJson(res, 429, { error: "RATE_LIMITED", ...failure });
+        } else {
+          sendJson(res, 502, { error: "TOOL_EXECUTION_FAILED", ...failure });
+        }
         return true;
       }
       safeEmitTelemetry(options.on_telemetry, {

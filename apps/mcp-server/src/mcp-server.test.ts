@@ -13,7 +13,7 @@ import type {
   UserProfileEntry,
   UserProfileExport,
 } from "@savalet/contracts";
-import { createMockSavaletdClient } from "@savalet/contracts";
+import { createMockSavaletdClient, IpcClientError } from "@savalet/contracts";
 import { listenHttp } from "@savalet/contracts/listen";
 import { AuditTrail } from "@savalet/policy-core";
 import { createUserProfileService, type UserProfileService, type UpsertProfileInput } from "@savalet/profile-user";
@@ -1442,6 +1442,61 @@ test("createContextBriefHttpHandler returns ContextBriefResponse and enforces gu
       headers: { Authorization: "Bearer owner-token" },
     });
     assert.equal(wrongMethod.status, 405);
+  });
+});
+
+test("HTTP brief distinguishes upstream failures for the authenticated owner and keeps guest errors minimal", async () => {
+  const ipc = makeIpc([]);
+  let failure: Error | undefined;
+  let calls = 0;
+  const handler = createContextBriefHttpHandler({
+    ipc: { ...ipc, async searchIndex(params) {
+      calls++;
+      if (failure) throw failure;
+      return ipc.searchIndex(params);
+    } },
+    allowed_scopes: ["blog-public", "ws:notes"],
+    authenticate: (req) => req.headers.authorization === "Bearer owner-token"
+      ? { role: "owner" } : req.headers.authorization ? null : { role: "guest" },
+  });
+  await withHttpServer(handler, async (base) => {
+    const url = `${base}/api/context/brief`;
+    const query = { query: "fixture", mode: "lexical", include_profile: false };
+    const owner = { Authorization: "Bearer owner-token" };
+    const invalid = await postJson(url, query, { Authorization: "Bearer wrong-token" });
+    assert.equal(invalid.status, 401);
+    assert.deepEqual(await invalid.json(), { error: "AUTH_REQUIRED" });
+    assert.equal(calls, 0);
+    for (const [code, http_status, cause_code, retryable, status, error] of [
+      ["IPC_HTTP_ERROR", 401, "AUTH_REQUIRED", false, 403, "ACTION_FORBIDDEN"],
+      ["IPC_HTTP_ERROR", 403, "ACTION_FORBIDDEN", false, 403, "ACTION_FORBIDDEN"],
+      ["SCOPE_FORBIDDEN", 0, "SCOPE_FORBIDDEN", false, 403, "SCOPE_FORBIDDEN"],
+      ["IPC_HTTP_ERROR", 429, "RATE_LIMITED", true, 429, "RATE_LIMITED"],
+      ["IPC_TIMEOUT", 0, "IPC_TIMEOUT", true, 502, "TOOL_EXECUTION_FAILED"],
+      ["IPC_NETWORK_ERROR", 0, "IPC_NETWORK_ERROR", true, 502, "TOOL_EXECUTION_FAILED"],
+      ["SQLITE_BUSY", 0, "SQLITE_BUSY", true, 502, "TOOL_EXECUTION_FAILED"],
+      ["IPC_PROTOCOL_ERROR", 0, "IPC_PROTOCOL_ERROR", false, 502, "TOOL_EXECUTION_FAILED"],
+      ["IPC_HTTP_ERROR", 503, "IPC_HTTP_ERROR", false, 502, "TOOL_EXECUTION_FAILED"],
+    ] as const) {
+      failure = new IpcClientError(code, "private backend details", http_status ? { http_status } : {});
+      const before = calls;
+      const response = await postJson(url, query, owner);
+      assert.equal(response.status, status);
+      assert.equal(response.headers.has("WWW-Authenticate"), false);
+      assert.deepEqual(await response.json(), { error, cause_code, retryable });
+      const guest = await postJson(url, query);
+      assert.equal(guest.status, status === 403 ? 403 : 502);
+      assert.deepEqual(await guest.json(), { error: status === 403 ? "SCOPE_FORBIDDEN" : "TOOL_EXECUTION_FAILED" });
+      assert.equal(calls - before, 2);
+    }
+    failure = new IpcClientError("UNKNOWN_BACKEND_REASON", "private backend details");
+    const unknown = await postJson(url, query, owner);
+    assert.equal(unknown.status, 502);
+    assert.deepEqual(await unknown.json(), { error: "TOOL_EXECUTION_FAILED" });
+    failure = undefined;
+    const recovered = await postJson(url, query, owner);
+    assert.equal(recovered.status, 200);
+    assert.deepEqual((await recovered.json()).evidences, []);
   });
 });
 
