@@ -100,6 +100,8 @@ pnpm start
 
 Para usar o [aplicativo para desktop](../desktop-platforms.md), substitua o último comando por `pnpm --filter @savalet/app-desktop dev`. Se trabalha principalmente com agentes externos, veja como usar o [núcleo independente e a inicialização sob demanda](../core.md).
 
+Com o ambiente local em execução, use [Work no terminal](../cli.md) com `savalet tui` para aprovar cada alteração e retomar tarefas. Programas confiáveis podem usar `savalet run` para tarefas somente de leitura. Cada [consulta externa](../agent-bridge.md) exige sua aprovação no terminal de origem.
+
 [Configuração e implantação](../usage-and-deploy.md) · [Avaliação da busca](../../eval/README.md) · [Como contribuir](../../CONTRIBUTING.md)
 
 ---

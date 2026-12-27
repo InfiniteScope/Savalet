@@ -1,14 +1,13 @@
 import { randomBytes } from "node:crypto";
 import { nextCreates, type FileReceipt } from "./file-follow-up.ts";
+import { writeLocalState } from "./local-state.ts";
 import {
   existsSync,
   lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
-  renameSync,
   unlinkSync,
-  writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import type {
@@ -376,9 +375,7 @@ const COMPACTION_SYSTEM_PROMPT = [
 function atomicWriteJson(filePath: string, data: unknown): void {
   const dir = filePath.slice(0, Math.max(filePath.lastIndexOf("/"), filePath.lastIndexOf("\\")));
   if (dir && !existsSync(dir)) mkdirSync(dir, { recursive: true });
-  const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
-  writeFileSync(tmpPath, JSON.stringify(data, null, 2), { encoding: "utf8", flag: "wx", mode: 0o600 });
-  renameSync(tmpPath, filePath);
+  writeLocalState(filePath, JSON.stringify(data, null, 2));
 }
 
 export function createSessionStore(options: SessionStoreOptions): SessionStore {
@@ -764,10 +761,12 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
 
     updateSession(sessionId, patch) {
       const validId = assertValidSessionId(sessionId);
-      const existing = loadSession(validId);
-      if (!existing) {
+      const previous = loadSession(validId);
+      if (!previous) {
         throw new SessionStoreError(404, "SESSION_NOT_FOUND", `找不到会话：${validId}`);
       }
+      // Readers can still hold the cached snapshot if persistence fails.
+      const existing = { ...previous };
       let onlyArchiveChanged = false;
       if (typeof patch.title === "string" && patch.title.trim().length > 0) {
         existing.title = redactText(patch.title.trim()).slice(0, 64);
@@ -825,9 +824,10 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
     },
 
     recordExchange(sessionId, exchange) {
-      const session = ensureSession(sessionId, {
+      const previous = ensureSession(sessionId, {
         ...(exchange.partition_id !== undefined ? { partition_id: exchange.partition_id } : {}),
       });
+      const session = { ...previous };
       const assistantAt = clock().toISOString();
       const isFirstUserMessage = !session.messages.some((m) => m.role === "user");
       if (isFirstUserMessage && (session.title === "新对话" || session.title.trim().length === 0)) {
@@ -871,7 +871,7 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
         usage: exchange.answer.usage,
       };
 
-      session.messages.push(userMsg, assistantMsg);
+      session.messages = [...previous.messages, userMsg, assistantMsg];
       session.updated_at = assistantAt;
       saveSession(session);
       const { stats } = computeProjection(session);
@@ -879,12 +879,15 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
     },
 
     settleApproval(sessionId, messageId, callId, tool, status, summary, text, file) {
-      const session = loadSession(assertValidSessionId(sessionId));
-      if (!session) return;
-      const index = session.messages.findIndex(m => m.id === messageId && m.role === "assistant");
-      const message = session.messages[index];
-      if (!message?.trace?.some(step => step.status === "pending_approval" &&
+      const previous = loadSession(assertValidSessionId(sessionId));
+      if (!previous) return;
+      const index = previous.messages.findIndex(m => m.id === messageId && m.role === "assistant");
+      const pending = previous.messages[index];
+      if (!pending?.trace?.some(step => step.status === "pending_approval" &&
           step.tool_name === tool && step.call_id === callId)) return;
+      const session = { ...previous, messages: [...previous.messages] };
+      const message = { ...pending };
+      session.messages[index] = message;
       const request = session.messages[index - 1];
       if (file && request?.role === "user") {
         const remaining = nextCreates(request.text, file, session.messages[index - 2]?.file_receipt);
@@ -913,11 +916,12 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
 
     async compactSession(sessionId, compactOptions): Promise<CompactSessionResult> {
       const validId = assertValidSessionId(sessionId);
-      const session = loadSession(validId);
+      const previous = loadSession(validId);
       const version = records.get(validId);
-      if (!session) {
+      if (!previous) {
         throw new SessionStoreError(404, "SESSION_NOT_FOUND", `找不到会话：${validId}`);
       }
+      const session = { ...previous };
 
       const beforeProjection = computeProjection(session);
       const threshold = beforeProjection.stats.threshold_tokens;
@@ -1060,7 +1064,7 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
         ...(warning ? { warning } : {}),
       };
 
-      session.checkpoints.push(tentativeCheckpoint);
+      session.checkpoints = [...previous.checkpoints, tentativeCheckpoint];
       const afterProjection = computeProjection(session);
       tentativeCheckpoint.tokens_after = afterProjection.stats.active_tokens;
       session.updated_at = nowIso;

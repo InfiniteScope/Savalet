@@ -10,6 +10,8 @@ import type {
   RouteDecision,
   SavaletdClient,
   SearchMode,
+  ToolCall,
+  ToolResult,
   UserProfileCategory,
   UserProfileEntry,
   UserProfileEntryMeta,
@@ -185,13 +187,41 @@ export interface OrchestratorDeps {
   llm?: LlmGateway;
   images?: import("@savalet/llm-gateway").GatewayRequestOptions["images"];
   tools?: ToolRuntime;
-  /** Workspace and capability guidance for owner prompts and the agent loop. */
+  /** A terminal-only, isolated turn. No history, retrieval or profile context. */
+  agentDelegation?: boolean;
+  /** Host guarantees individual human review of every file diff. */
+  controlledFileReview?: boolean;
+  /** Effective host restriction, including any automatic narrowing. */
+  fileReadOnly?: boolean;
+  /** Explanation only. The host narrowed this turn pending a scope clarification. */
+  readOnlyForScope?: boolean;
   workCheckpoint?: {
     done: string[];
+    /** Verified partition receipts and explicitly named destinations. Neither grants access. */
+    roots?: {
+      done: readonly {workspace: string; path: string}[];
+      expected: readonly {workspace: string; path: string}[];
+    };
+    testEdit?: boolean;
     seen: string[];
     onRead(path: string): void;
+    /** Only real runtime reads may establish a baseline. Host reauthorizes
+     * every comparison before inclusion in a model request. */
+    recordRead?(call:ToolCall,result:ToolResult):void;
+    compare?():Promise<readonly {
+      path:string; changes:readonly {line:number;column:number;before:string;after:string}[];
+    }[] | "missing_original" | undefined>;
+    /** Independent source/refusal sentences that survived final answer review. */
+    onReadAnswer?(text:string):void;
     verified(workspace: unknown, path: string): boolean;
+    repeatedPatch?(workspace:unknown,path:string,target:unknown,replacement:unknown):boolean;
+    /** Per-request candidates only. The host revalidates the full write independently. */
+    officeCorrections?:{
+      available():readonly string[];
+      accepts(call:ToolCall):boolean;
+    };
   };
+  /** Workspace and capability guidance for owner prompts and the agent loop. */
   agentLoopNotes?: (ctx: RequestContext) => Promise<readonly string[]>;
   /** Matched by the host against a settled receipt and this turn's selected workspace. */
   fileFollowUp?: { kind: "continue" | "read_back"; workspace_id: string; paths: readonly string[] };

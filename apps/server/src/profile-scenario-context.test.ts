@@ -8,6 +8,65 @@ import { buildContextBrief } from "@savalet/app-mcp-server";
 import { createMockSavaletdClient, type RequestContext } from "@savalet/contracts";
 import { invalidateSessionProfileCache, loadOwnerProfileContext } from "@savalet/orchestrator";
 import { createUserProfileService } from "@savalet/profile-user";
+import { normalizeAppConfig } from "./config.ts";
+import { createModelRegistryStore } from "./model-registry.ts";
+import { createRagSettingsStore } from "./rag-settings.ts";
+import { createSavaletServer } from "./server.ts";
+
+test("chat, HTTP brief and MCP use the live registry after a model or preference switch", async t => {
+  const cwd = await mkdtemp(join(tmpdir(), "savalet-live-profile-"));
+  const env = { SAVALET_OWNER_TOKEN: "fixture-owner-local-1234" };
+  const config = normalizeAppConfig({
+    server: { host: "127.0.0.1", port: 0 }, local_admin: { enabled: true },
+    embedding: { provider: "loopback_http", base_url: "http://127.0.0.1:1/api/embed", model: "initial", dimensions: 2 },
+  }, env);
+  const registry = createModelRegistryStore({ config, env, file_path: join(cwd, "custom.json"),
+    fetch_impl: async () => Response.json({ data: [{ embedding: [1, 0] }] }) });
+  const settings = createRagSettingsStore({ config, env });
+  const service = createUserProfileService({ storage_path: join(cwd, "profile.json") });
+  const seen: unknown[] = [];
+  const server = await createSavaletServer({
+    config, env, cwd, ipc: createMockSavaletdClient(), model_registry: registry, rag_settings: settings,
+    services: { profile_user: { ...service, async exportProfile(ctx, options) {
+      seen.push(options?.scenario_query?.embedding ?? null);
+      return service.exportProfile(ctx, options);
+    } } },
+    handler: async (ctx, deps) => {
+      seen.push(deps.profile_embedding);
+      return { text: "ok", route: "LOCAL_RAG", evidence_ids: [], content_version: "test", warnings: [],
+        usage: { model_calls: 0, model_tier: "none", input_tokens: 0, output_tokens: 0, cached_tokens: 0, latency_ms: 1 } };
+    },
+  });
+  t.after(async () => {
+    await server.close();
+    await rm(cwd, { recursive: true, force: true });
+  });
+  await server.listen(0, "127.0.0.1");
+  const query = "周末计划要准备哪些东西？";
+  async function post(path: string, body: unknown) {
+    const result = await fetch(server.url + path, { method: "POST", body: JSON.stringify(body),
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + env.SAVALET_OWNER_TOKEN } });
+    const text = await result.text();
+    assert.equal(result.status, 200, text);
+    assert.doesNotMatch(text, /fixture-key/);
+  }
+  async function verify(model?: string, url?: string) {
+    await post("/api/chat", { message: query });
+    await post("/api/context/brief", { query, mode: "lexical" });
+    await post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name: "savalet_get_user_profile", arguments: { query } } });
+    const expected = model ? { model, url, dimensions: 2, timeout_ms: 1500 } : null;
+    assert.deepEqual(seen.splice(0), [expected, expected, expected]);
+  }
+  await verify("initial", "http://127.0.0.1:1/api/embed");
+  await registry.saveEmbedding({ protocol: "openai", base_url: "http://localhost:1/v1", model_id: "new", api_key: "fixture-key" });
+  await verify("new", "http://localhost:1/v1/embeddings");
+  settings.update({ retrieval: { preference_embedding_enabled: false } });
+  await verify();
+  settings.update({ retrieval: { preference_embedding_enabled: true } });
+  await registry.saveEmbedding({ protocol: "openai", base_url: "https://remote.invalid/v1", model_id: "remote", api_key: "fixture-key" });
+  await verify();
+});
 
 test("custom scenarios reach the owner prompt and MCP brief with reviewed preferences and current labels only", async t => {
   const dir = await mkdtemp(join(tmpdir(), "savalet-scenario-context-"));

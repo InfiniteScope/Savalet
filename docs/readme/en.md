@@ -100,6 +100,8 @@ pnpm start
 
 For the [desktop app](../desktop-platforms.md), replace the last command with `pnpm --filter @savalet/app-desktop dev`. If you mostly use other agents, see [Standalone core and on-demand startup](../core.md).
 
+With the local workbench running, use [Work in the terminal](../cli.md) to approve individual changes and resume tasks with `savalet tui`. Trusted programs can use `savalet run` for read-only tasks. Each [external consultation](../agent-bridge.md) needs your approval in the original terminal.
+
 [Configuration and deployment](../usage-and-deploy.md) · [Retrieval benchmarks](../../eval/README.md) · [Contributing](../../CONTRIBUTING.md)
 
 ---

@@ -1072,7 +1072,7 @@ test("composer bar exposes owner-only knowledge-only strict grounding switch", (
 
   const app = clientSource("App.tsx");
   assert.match(app, /strict_grounding:\s*strictGrounding/);
-  assert.match(app, /chatWarnings\(message\.warnings, message\.trace\)/);
+  assert.match(app, /chatWarnings\(message\.warnings, message\.trace, language === "en"\)/);
 
   const profileView = clientSource("components/ProfileView.tsx");
   assert.match(profileView, /本地归纳/);

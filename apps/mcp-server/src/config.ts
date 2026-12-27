@@ -1,16 +1,23 @@
 import { existsSync, readFileSync } from "node:fs";
-import { discoverLoopbackEmbeddingEndpoint, readRetrievalPreferences } from "@savalet/contracts/embedding";
+import { ConfigError, parseConfigYaml } from "@savalet/contracts/config-yaml";
+import {
+  discoverLoopbackEmbeddingEndpoint, embeddingDefaults, embeddingSettingsPaths,
+  readProfileEmbeddingEndpoint, readRetrievalPreferences,
+} from "@savalet/contracts/embedding";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { RetrievalPreferences, SqliteEmbeddingEndpoint } from "@savalet/contracts";
+import type { DeploymentMode, RetrievalPreferences, SqliteEmbeddingEndpoint } from "@savalet/contracts";
 
 import { SCOPE_PATTERN } from "./tool-catalog.ts";
 
 export interface McpEnvOptions {
+  deployment: DeploymentMode;
   retrieval?: RetrievalPreferences;
   ipc_endpoint: string;
+  data_dir: string;
   sqlite_path: string;
   embedding: SqliteEmbeddingEndpoint | null;
+  profile_embedding?: SqliteEmbeddingEndpoint | null;
   allowed_scopes: string[];
   user_id: string;
   profile_storage_path: string | null;
@@ -37,153 +44,102 @@ function resolveSavaletRootDir(env: Record<string, string | undefined>): string 
   return resolve(moduleDir, "../../..");
 }
 
-interface DiscoveredLocalConfig {
-  ipc_endpoint?: string;
-  sqlite_path: string;
-  data_dir: string;
-  allowed_scopes: string[];
-  profile_storage_path?: string;
+function section(value: unknown, name: string): Record<string, unknown> {
+  if (value === undefined) return {};
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new ConfigError(name + " 必须是配置映射");
+  }
+  return value as Record<string, unknown>;
 }
 
+function setting(value: unknown, fallback: string, name: string): string {
+  if (value === undefined) return fallback;
+  if (typeof value !== "string" || !value.trim()) throw new ConfigError(name + " 配置无效");
+  return value.trim();
+}
 
-/**
- * 轻量解析 Savalet 本地 YAML（仅抽取 ipc.endpoint、storage.data_dir/sqlite_path 与 workspaces 作用域，
- * 绝不读取密钥或依赖外部 YAML 库），让 stdio 模式在不同项目目录下、甚至未启动 savaletd 时也能开箱即用。
- */
-function discoverLocalMcpConfig(
-  savaletRoot: string,
-  env: Record<string, string | undefined>,
-): DiscoveredLocalConfig {
-  const defaultDataDir = resolve(savaletRoot, ".savalet/data");
-  const candidates: string[] = [];
-  if (env.SAVALET_CONFIG?.trim()) {
-    candidates.push(resolve(env.SAVALET_CONFIG.trim()));
-  }
-  candidates.push(
-    resolve(savaletRoot, "config/savalet.local.yaml"),
-    resolve(savaletRoot, "config/savalet.local.yml"),
-    resolve(savaletRoot, "config/savalet.example.yaml"),
-  );
-  const configPath = candidates.find((candidate) => existsSync(candidate));
-  if (!configPath) {
-    return {
-      sqlite_path: resolve(defaultDataDir, "savalet.sqlite"),
-      data_dir: defaultDataDir,
-      allowed_scopes: ["blog-public", "global"],
-      profile_storage_path: resolve(defaultDataDir, "user-profile.json"),
-    };
-  }
-
-  let text = "";
-  try {
-    text = readFileSync(configPath, "utf8").replace(/^\uFEFF/, "");
-  } catch {
-    return {
-      sqlite_path: resolve(defaultDataDir, "savalet.sqlite"),
-      data_dir: defaultDataDir,
-      allowed_scopes: ["blog-public", "global"],
-      profile_storage_path: resolve(defaultDataDir, "user-profile.json"),
-    };
-  }
-
-  const unquote = (raw: string): string => {
-    const trimmed = raw.trim().replace(/\s+#.*$/, "").trim();
-    if (
-      (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
-      (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
-    ) {
-      return trimmed.slice(1, -1).trim();
+function scopesOf(workspaces: unknown): Set<string> {
+  const scopes = new Set(["blog-public", "global"]);
+  if (workspaces === undefined) return scopes;
+  if (!Array.isArray(workspaces)) throw new ConfigError("workspaces 必须是列表");
+  const ids = new Set<string>();
+  for (const entry of workspaces) {
+    const ws = section(entry, "workspace");
+    const id = setting(ws.id, "", "workspace.id");
+    const visibility = setting(ws.visibility, "owner-private", "workspace.visibility");
+    if (!SCOPE_PATTERN.test(id) || !SCOPE_PATTERN.test(visibility) || ids.has(id) ||
+        typeof ws.path !== "string" || !ws.path.trim()) {
+      throw new ConfigError("工作区配置无效，请核对 ID、目录和可见范围");
     }
-    return trimmed;
-  };
-
-  let section = "";
-  let ipcEndpoint: string | undefined;
-  let dataDir = "./.savalet/data";
-  let sqlitePath: string | undefined;
-  const scopes = new Set<string>(["blog-public", "global"]);
-
-  for (const rawLine of text.split(/\r?\n/)) {
-    const trimmed = rawLine.trim();
-    if (trimmed.length === 0 || trimmed.startsWith("#")) continue;
-    const indent = rawLine.length - rawLine.trimStart().length;
-    if (indent === 0) {
-      const m = /^([A-Za-z0-9_-]+)\s*:/.exec(trimmed);
-      section = m?.[1] ?? "";
-      continue;
-    }
-    if (section === "ipc") {
-      const m = /^endpoint\s*:\s*(.+)$/.exec(trimmed);
-      if (m?.[1]) ipcEndpoint = unquote(m[1]);
-    } else if (section === "storage") {
-      const dirMatch = /^data_dir\s*:\s*(.+)$/.exec(trimmed);
-      if (dirMatch?.[1]) dataDir = unquote(dirMatch[1]);
-      const sqlMatch = /^sqlite_path\s*:\s*(.+)$/.exec(trimmed);
-      if (sqlMatch?.[1]) sqlitePath = unquote(sqlMatch[1]);
-    } else if (section === "workspaces") {
-      const idMatch = /^(?:-\s*)?id\s*:\s*(.+)$/.exec(trimmed);
-      if (idMatch?.[1]) {
-        const wsId = unquote(idMatch[1]);
-        if (wsId.length > 0) {
-          scopes.add(`ws:${wsId}`);
-          if (wsId.startsWith("ws_")) scopes.add(`ws:${wsId.slice(3)}`);
-        }
-      }
-      const visMatch = /^(?:-\s*)?visibility\s*:\s*(.+)$/.exec(trimmed);
-      if (visMatch?.[1]) {
-        const vis = unquote(visMatch[1]);
-        if (vis.length > 0 && SCOPE_PATTERN.test(vis)) scopes.add(vis);
-      }
-    }
+    ids.add(id);
+    scopes.add(visibility);
+    scopes.add("ws:" + id);
+    if (id.startsWith("ws_")) scopes.add("ws:" + id.slice(3));
   }
+  return scopes;
+}
 
-  const resolvedDataDir = resolve(savaletRoot, dataDir);
-  return {
-    ...(ipcEndpoint ? { ipc_endpoint: ipcEndpoint } : {}),
-    sqlite_path: sqlitePath
-      ? resolve(savaletRoot, sqlitePath)
-      : resolve(resolvedDataDir, "savalet.sqlite"),
-    data_dir: resolvedDataDir,
-    allowed_scopes: [...scopes],
-    profile_storage_path: resolve(resolvedDataDir, "user-profile.json"),
-  };
+function restrictScopes(scopes: Set<string>, requested: unknown): Set<string> {
+  if (requested === undefined) return scopes;
+  if (!Array.isArray(requested) || requested.some(s => typeof s !== "string" || !SCOPE_PATTERN.test(s.trim()))) {
+    throw new ConfigError("MCP 允许范围配置无效");
+  }
+  const subset = new Set(requested.map(s => s.trim()).filter(s => scopes.has(s)));
+  if (!subset.size) throw new ConfigError("MCP 没有获准访问的范围");
+  return subset;
 }
 
 export function loadMcpEnvOptions(
   env: Record<string, string | undefined> = process.env,
 ): McpEnvOptions {
-  const savaletRoot = resolveSavaletRootDir(env);
-  const discovered = discoverLocalMcpConfig(savaletRoot, env);
+  const root = resolveSavaletRootDir(env);
+  const explicit = env.SAVALET_CONFIG?.trim();
+  const configPath = explicit ? resolve(explicit) : [
+    "config/savalet.local.yaml", "config/savalet.local.yml", "config/savalet.example.yaml",
+  ].map(path => resolve(root, path)).find(path => existsSync(path));
+  let raw: Record<string, unknown> = {};
+  if (configPath) {
+    try {
+      raw = parseConfigYaml(readFileSync(configPath, "utf8"));
+    } catch {
+      throw new ConfigError("无法读取或解析 Savalet 配置，请核对配置文件。");
+    }
+  }
 
-  const endpoint = env.SAVALET_IPC_ENDPOINT ?? discovered.ipc_endpoint ?? "http://127.0.0.1:8788";
-  let parsed: URL;
-  try {
-    parsed = new URL(endpoint);
-  } catch {
-    throw new Error("SAVALET_IPC_ENDPOINT 必须是合法 URL");
-  }
+  const deployment = setting(env.SAVALET_DEPLOYMENT_MODE ?? section(raw.deployment, "deployment").mode,
+    "local", "deployment.mode").toLowerCase();
+  if (deployment !== "local" && deployment !== "server") throw new ConfigError("deployment.mode 配置无效");
+  const endpoint = setting(env.SAVALET_IPC_ENDPOINT ?? section(raw.ipc, "ipc").endpoint,
+    "http://127.0.0.1:8788", "ipc.endpoint");
+  const parsed = URL.parse(endpoint);
+  if (!parsed) throw new ConfigError("SAVALET_IPC_ENDPOINT 必须是合法 URL");
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error("SAVALET_IPC_ENDPOINT 只允许 http/https");
+    throw new ConfigError("SAVALET_IPC_ENDPOINT 只允许 http/https");
   }
-  const scopes =
-    typeof env.SAVALET_MCP_ALLOWED_SCOPES === "string" &&
-    env.SAVALET_MCP_ALLOWED_SCOPES.trim().length > 0
-      ? env.SAVALET_MCP_ALLOWED_SCOPES.split(",")
-          .map((scope) => scope.trim())
-          .filter((scope) => scope.length > 0)
-      : discovered.allowed_scopes;
+
+  // 进程环境只能收窄安装时已授权的范围。任何一层没有交集时都不得补回公开或全局范围。
+  const configured = restrictScopes(scopesOf(raw.workspaces), section(raw.mcp, "mcp").allowed_scopes);
+  const scopes = restrictScopes(configured, env.SAVALET_MCP_ALLOWED_SCOPES?.split(","));
+  const storage = section(raw.storage, "storage");
+  const dataDir = resolve(root, setting(storage.data_dir, ".savalet/data", "storage.data_dir"));
+  const paths = embeddingSettingsPaths(root, dataDir, env);
+  // A malformed optional model must not prevent lexical search or profile rules.
+  const embedding = raw.embedding === undefined ||
+    (raw.embedding && typeof raw.embedding === "object" && !Array.isArray(raw.embedding))
+    ? embeddingDefaults(section(raw.embedding, "embedding"), env) : null;
+  const sqlitePath = setting(storage.sqlite_path, ".savalet/data/savalet.sqlite", "storage.sqlite_path");
   return {
+    deployment,
     ipc_endpoint: endpoint,
+    data_dir: dataDir,
     sqlite_path: env.SAVALET_SQLITE_PATH?.trim()
       ? resolve(env.SAVALET_SQLITE_PATH.trim())
-      : discovered.sqlite_path,
-    get embedding() { return discoverLoopbackEmbeddingEndpoint(discovered.data_dir); },
-    get retrieval() { return readRetrievalPreferences(discovered.data_dir); },
-    allowed_scopes: scopes.length > 0 ? scopes : ["blog-public"],
+      : resolve(root, sqlitePath),
+    get embedding() { return discoverLoopbackEmbeddingEndpoint(dataDir); },
+    get profile_embedding() { return embedding && readProfileEmbeddingEndpoint(paths.models_path, embedding); },
+    get retrieval() { return readRetrievalPreferences(dataDir, paths.rag_settings_path); },
+    allowed_scopes: [...scopes],
     user_id: env.SAVALET_MCP_USER_ID ?? "owner",
-    profile_storage_path:
-      env.SAVALET_PROFILE_USER_PATH ??
-      discovered.profile_storage_path ??
-      resolve(savaletRoot, ".savalet/data/user-profile.json"),
+    profile_storage_path: env.SAVALET_PROFILE_USER_PATH ?? resolve(dataDir, "user-profile.json"),
   };
 }

@@ -1310,6 +1310,39 @@ test("OWNER user_profile DIRECT_QUERY exports without model calls and uses works
   assert.deepEqual(answer.evidence_ids, []);
 });
 
+test("declining a profile vetoes even a direct export keyword and disables implicit drafts for this turn", async () => {
+  let reads = 0;
+  let learning = 0;
+  const userProfile = {
+    async exportProfile() {
+      reads++;
+      throw new Error("profile must not be opened");
+    },
+    async extractImplicitDrafts() {
+      learning++;
+      return [];
+    },
+  };
+  for (const query of ["不要导出我的画像", "请勿查询之前的偏好", "别查看我的偏好", "不要列出我的偏好",
+    "不要导出我的 user_profile", "导出本工作区的偏好，这次请关闭。"]) {
+    const result = await handleRequest(ownerCtx(query), { ipc: makeDataset(), userProfile });
+    assert.equal(result.route, "DIRECT_QUERY", query);
+    assert.equal(result.usage.model_calls, 0);
+    assert.match(result.text, /未读取/);
+  }
+  for (const interaction_mode of ["chat", "work"] as const) {
+    const llm = new MockLlmGateway({ replies: [{ text: "收到。" }] });
+    const message = "解释一下树状数组的原理。这一次忽略我之前的所有偏好。";
+    const result = await handleRequest({ ...ownerCtx(message), interaction_mode }, {
+      userProfile, llm, ipc: makeDataset(),
+    });
+    assert.ok(!result.warnings.includes("USER_PROFILE_PREFIX_UNAVAILABLE"));
+    assert.ok(llm.callCount >= 1);
+  }
+  assert.equal(reads, 0);
+  assert.equal(learning, 0);
+});
+
 test("GUEST user_profile query is denied before the profile service is touched", async () => {
   let calls = 0;
   const userProfile = {

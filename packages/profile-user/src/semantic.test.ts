@@ -177,6 +177,67 @@ test("semantic scenario retrieval respects neutral baselines, minimum confidence
   assert.equal(await score(0.2, 0.81, 0.3), painting);
 });
 
+test("only OpenAI-compatible endpoints receive a dimension and a rejected size shares one budget", async () => {
+  const ep = { ...endpoint, model: "dimension-fallback", dimensions: 3 };
+  const session = forProfileTask(ep);
+  assert.ok(session);
+  const sizes: Array<number | undefined> = [], signals: Array<AbortSignal | null | undefined> = [];
+  const fake: typeof fetch = async (_, init) => {
+    const payload = JSON.parse(String(init!.body));
+    sizes.push(payload.dimensions);
+    signals.push(init!.signal);
+    if (payload.dimensions) return Response.json({ error: { message: "unsupported dimensions" } }, { status: 422 });
+    return Response.json({ data: payload.input.map(() => ({ embedding: [1, 0] })) });
+  };
+  const score = await scoreProfileTargets(["one"], "first", "owner", session, fake);
+  assert.equal(score[0]?.vector.length, 2);
+  assert.equal(signals[0], signals[1]);
+  await scoreProfileTargets(["two"], "second", "owner", session, fake);
+  assert.deepEqual(sizes, [3, undefined, undefined]);
+  // A native response is not a cached vector of the requested size.
+  const resized = await scoreProfileTargets(["one"], "first", "owner", ep, async (_, init) => {
+    const payload = JSON.parse(String(init!.body));
+    assert.equal(payload.dimensions, 3);
+    assert.ok(payload.input.includes("one"));
+    return Response.json({ data: payload.input.map(() => ({ embedding: [0, 1, 0] })) });
+  });
+  assert.equal(resized[0]?.vector.length, 3);
+  await scoreProfileTargets(["one"], "first", "owner", { ...endpoint, url: "http://localhost/api/embed" }, fake);
+  assert.deepEqual(sizes, [3, undefined, undefined, undefined]);
+});
+
+test("dimension fallback cannot retry quota failures, extend a deadline or mix vector lengths", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  for (const [status, message, elapsed, expected] of [
+    [400, "quota exceeded", 0, 1], [422, "rate limit", 0, 1], [503, "offline", 0, 1],
+    [400, "invalid dimension", 80, 1], [400, "invalid dimension", 0, 2],
+  ] as const) {
+    const ep = forProfileTask({ ...endpoint, timeout_ms: 60, model: "dimension-error" });
+    assert.ok(ep);
+    let attempts = 0;
+    const fail: typeof fetch = async () => {
+      attempts++;
+      now += elapsed;
+      return Response.json({ error: { message } }, { status });
+    };
+    await assert.rejects(scoreProfileTargets(["a"], "query", "owner", ep, fail));
+    assert.deepEqual(await scoreProfileTargets(["b"], "follow-up", "owner", ep, fail), []);
+    assert.equal(attempts, expected);
+  }
+  for (const reject of [false, true]) {
+    const ep = { ...endpoint, model: "mixed-dimensions" };
+    let attempts = 0;
+    await assert.rejects(scoreProfileTargets(["test"], "query", "owner", ep, async (_, init) => {
+      attempts++;
+      if (reject && attempts === 1) return new Response(null, { status: 400 });
+      const payload = JSON.parse(String(init!.body));
+      return Response.json({ embeddings: payload.input.map((_: string, i: number) => reject && i ? [1, 0] : [1, 0, 0]) });
+    }), /invalid embedding/u);
+    assert.equal(attempts, reject ? 2 : 1);
+  }
+});
+
 test("large catalogs never silently select from a prefix", async () => {
   const scenes = Array.from({ length: 45 }, (_, i) => ({ ...cooking, label: "场景" + i, scope: "domain:s_" + i }));
   const calls: string[][] = [];

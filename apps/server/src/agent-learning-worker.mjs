@@ -1,7 +1,7 @@
 // Local, fixed-layout readers only. Never send paths, original identifiers,
 // tool results, reasoning blocks or whole transcripts back to the server.
 import { closeSync, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync } from "node:fs";
-import { externalOptOut } from "@savalet/profile-user/external-opt-out";
+import { adjacentUserSpans, earlierRefusal, externalOptOut, unfinishedFragment, wholeConversationRefusal, withoutEarlierRefusals } from "@savalet/profile-user/external-opt-out";
 import { companionName, historyLayout, matchesHistoryPath } from "./agent-history-registry.mjs";
 import { defaultRoots } from "./agent-history-locations.mjs";
 import { join, basename, dirname, extname, relative, isAbsolute, resolve, sep, parse as parsePath } from "node:path";
@@ -106,7 +106,10 @@ function textOnly(content, assistant = false) {
     (assistant || (!c.synthetic && !c.ignored))).map(c => c.text);
   // A mixed user message cannot establish a preference. An explicit refusal
   // in its own typed text still vetoes the conversation via append().
-  if (!assistant && parts.length !== content.length) return parts.find(piece => externalOptOut(piece)) ?? "";
+  if (!assistant && parts.length !== content.length) {
+    const typed = parts.join(" ");
+    return externalOptOut(typed) ? typed : "";
+  }
   return parts.join("\n");
 }
 
@@ -143,19 +146,131 @@ function summarize(sessions, limited, invalid = false) {
     ...(messages > distinct.size && { distinct_messages: distinct.size }) } };
 }
 
+// The review store retains anonymous weak observations from earlier scans.
+// A newly excluded thread must not corroborate a subsequent observation.
+// Pass only hashed identities, never the refusal or path.
+function allowedHistory(sessions, refusals, blocked, limited, invalid, refusedTurns, pendingTurns) {
+  const allowed = withoutEarlierRefusals(sessions, refusals);
+  const kept = new Set(allowed);
+  const removed = sessions.filter(s => !kept.has(s)).map(s => s.session_id);
+  const invalidated = [...new Set([...blocked, ...removed].map(hash))];
+  return { ...summarize(allowed, limited, invalid), ...(invalidated.length ? { invalidated } : {}),
+    ...(refusedTurns.length && { refusedTurns }), ...(pendingTurns.length && { pendingTurns }) };
+}
+
 // Preserve a refusal across the retained window and partial appends. Never
 // forward the refusal or an excluded conversation outside this worker.
 const excluded = new WeakSet();
+const earlier = new WeakMap();
+const incomplete = new WeakMap();
 const expanded = new WeakSet();
 const turnLimit = turns => expanded.has(turns) ? 256 : 48;
-function append(turns, role, text, time, since, blocked = false) {
-  if (excluded.has(turns)) return;
-  if (!Number.isSafeInteger(time) || time < since || time > Date.now() || typeof text !== "string") return;
-  if (role === "user" && externalOptOut(text)) {
-    turns.length = 0;
-    excluded.add(turns);
-    return;
+const fileIdentity = (st, headerKey) => hash(JSON.stringify([st.dev, st.ino, st.birthtimeMs, headerKey]));
+const identity = new WeakMap();
+const withdrawn = new WeakMap();
+
+// Match identifyHistoryTurn in history-evidence.ts. A refusal alone, a
+// partial turn, ambiguous timestamps or another chat cannot retire a draft.
+function turnProofs(turns, time, end = turns.length) {
+  const source = identity.get(turns);
+  if (!source || !turns.length) return;
+  const { chat, generation } = source;
+  const proofs = new Set();
+  let previous = 0;
+  for (let i = 0; i < end; i++) {
+    const turn = turns[i];
+    const at = Date.parse(turn.created_at);
+    if (!at || at < previous || at >= time) return;
+    previous = at;
+    if (turn.role !== "user" || !turn.text) continue;
+    const digest = hash(JSON.stringify([chat, generation, at, turn.text]));
+    if (proofs.has(digest)) return;
+    proofs.add(digest);
   }
+  if (proofs.size) return [...proofs];
+}
+
+// The first half can already exclude the thread. Keep a grammatical
+// slot, not the verb or its object. A pending slot never authorizes a write.
+function pendingObject(text, previous) {
+  if (wholeConversationRefusal(text + " this conversation", previous)) return "object";
+  if (wholeConversationRefusal(text + " from this conversation", previous)) return "source";
+  if (wholeConversationRefusal(text + "这段对话", previous)) return "zh";
+}
+function completesObject(slot, text) {
+  const action = slot === "zh" ? "不要保存" : slot === "source" ? "Do not save anything " : "Do not save ";
+  return wholeConversationRefusal(action + text);
+}
+
+// Keep one cutoff for "all earlier chats" and every later, distinct request
+// about the previous chat. A repeated refusal can refer to a different chat.
+function rememberRefusal(turns, scope, time) {
+  const events = earlier.get(turns) ?? [];
+  if (events.some(item => item.scope === "all" ? item.time >= time : scope === "previous" && item.time === time)) return;
+  const kept = scope === "all" ? events.filter(item => item.time > time) : events;
+  // Bound work on unusually large transcripts. Do not silently drop a veto.
+  if (kept.length >= 384) throw Error("History refusal limit");
+  earlier.set(turns, [...kept, { scope, time }]);
+}
+
+function checkRefusal(turns, role, text, time, blocked) {
+  const pending = incomplete.get(turns);
+  incomplete.delete(turns);
+  if (role !== "user" || !text.trim()) return;
+  let refused = externalOptOut(text);
+  let whole = !blocked && refused && wholeConversationRefusal(text, turns.at(-1));
+  let first = turns.length;
+  const continuation = !blocked && excluded.has(turns) && text.length <= 96;
+  if (continuation && pending?.negation) {
+    refused ||= externalOptOut((pending.negation === "zh" ? "不要" : "do not ") + text);
+  }
+  let scope = refused || continuation ? earlierRefusal(text) : undefined;
+  if (continuation && pending) {
+    if (pending.refused && scope) refused = true;
+    if (refused && !scope) scope = pending.scope;
+    if (pending.proofs && pending.slot && !scope && time >= pending.time && time - pending.time <= 45_000 &&
+        completesObject(pending.slot, text)) {
+      withdrawn.set(turns, pending.proofs);
+      return;
+    }
+  }
+  // Scan short, adjacent suffixes before dropping turns from the reader
+  // window. Never join across a speaker, blank, omitted turn or sentence.
+  if (!blocked && turns.length && !(refused && scope)) {
+    for (const { text: combined, start } of adjacentUserSpans(turns, turns.length, text)) {
+      if (!externalOptOut(combined)) continue;
+      refused = true;
+      const from = Date.parse(turns[start].created_at);
+      if (!whole && time >= from && time - from <= 45_000 && wholeConversationRefusal(combined, turns[start - 1])) {
+        whole = true;
+        first = start;
+      }
+      scope = earlierRefusal(combined);
+      if (scope) break;
+    }
+  }
+  // If the first fragment alone vetoes the thread ("不要记录"), retain
+  // only an unfinished decision, never that fragment's text. This allows
+  // the next append ("上次对话") to specify the object of the same veto.
+  if (!blocked && !(refused && scope) && (refused || continuation) && unfinishedFragment(text)) {
+    const negation = /^(?:请)?(?:不要|别|禁止|不准|不许|勿)$/.test(text.trim()) ? "zh" :
+      /^(?:please )?(?:do not|don['’]t|never)$/i.test(text.trim()) ? "en" : undefined;
+    const slot = refused && !whole && turns.length && pendingObject(text, turns.at(-1));
+    if (refused || scope || negation) incomplete.set(turns, { refused, scope, negation, time,
+      ...(slot && { slot, proofs: turnProofs(turns, time) }) });
+  }
+  if (!refused) return;
+  const proofs = whole && !scope && turnProofs(turns, first < turns.length ? Date.parse(turns[first].created_at) : time, first);
+  if (proofs) withdrawn.set(turns, proofs);
+  turns.length = 0;
+  excluded.add(turns);
+  if (scope) rememberRefusal(turns, scope, time);
+}
+
+function append(turns, role, text, time, since, blocked = false) {
+  if (!Number.isSafeInteger(time) || time < since || time > Date.now() || typeof text !== "string") return;
+  checkRefusal(turns, role, text, time, blocked);
+  if (excluded.has(turns)) return;
   if (role === "user" && (blocked || !text.trim() || text.length > 600)) text = "";
   text = text.slice(0, role === "user" ? 600 : 1800);
   if (expanded.has(turns)) {
@@ -329,14 +444,18 @@ function fileTurns(client, { path, st, companion, base }, since, budget, cached)
         }
       } else decodeEvent(client, row, turns, since, context.header?.payload?.id);
     };
+    let headerKey;
+    function identify() {
+      identity.set(turns, { chat: hash(hash(path)), generation: fileIdentity(st, headerKey) });
+    }
     if (json) {
       if (!custom || st.size > Math.min(4 * MiB, budget.input)) return { limited: true };
       const doc = parse(read(0, st.size).toString());
       if (client === "roo-code" ? !Array.isArray(doc) : !Array.isArray(doc?.messages)) return { invalid: true };
+      identify();
       consume(doc);
-      return { turns, limited: (Array.isArray(doc) ? doc : doc?.messages)?.length > 384 };
+      return { turns, invalid, limited: (Array.isArray(doc) ? doc : doc?.messages)?.length > 384 };
     }
-    let headerKey;
     let headerEnd;
     if (client === "codex" || custom) {
       let head = read(0, Math.min(32 * 1024, st.size));
@@ -369,13 +488,18 @@ function fileTurns(client, { path, st, companion, base }, since, budget, cached)
       invalid = cached.invalid === true;
       turns = cached.turns.filter(t => Date.parse(t.created_at) >= since);
       if (excluded.has(cached.turns)) excluded.add(turns);
+      if (earlier.has(cached.turns)) earlier.set(turns, earlier.get(cached.turns));
+      const fragment = incomplete.get(cached.turns);
+      if (fragment?.time >= since) incomplete.set(turns, fragment);
       if (expanded.has(cached.turns)) expanded.add(turns);
     }
+    identify();
     const tail = 4 * MiB;
     const prefixLimit = MiB;
     const separate = () => {
       // Never attribute a response, a task, or a correction across a gap.
       limited = true;
+      incomplete.delete(turns);
       while (turns.at(-1)?.role === "assistant") turns.pop();
       const before = turns.at(-1);
       if (before?.text) append(turns, "user", "", Date.parse(before.created_at), since);
@@ -435,7 +559,11 @@ function fileTurns(client, { path, st, companion, base }, since, budget, cached)
       const size = Math.min(st.size - from, tail, budget.input - 1024);
       const start = st.size - size;
       const chunk = read(start, size);
-      if (start > from || (resume && chunk.indexOf(zstdMagic) > 0)) { turns.length = 0; limited = true; }
+      if (start > from || (resume && chunk.indexOf(zstdMagic) > 0)) {
+        turns.length = 0;
+        incomplete.delete(turns);
+        limited = true;
+      }
       else if (resume) cursor = from;
       const frames = [];
       let end = chunk.length;
@@ -454,7 +582,7 @@ function fileTurns(client, { path, st, companion, base }, since, budget, cached)
         } catch {
           // An incomplete last frame is retried. Never pair a reply with a
           // user turn across an oversized or unreadable intervening frame.
-          if (frames.length) { turns.length = 0; limited = true; break; }
+          if (frames.length) { turns.length = 0; incomplete.delete(turns); limited = true; break; }
         }
         end = offset;
       }
@@ -487,13 +615,13 @@ function fileTurns(client, { path, st, companion, base }, since, budget, cached)
     }
     if (refused) return { invalid };
     if (cursor) anchor = endHash(cursor);
-    return { turns, cursor, anchor, headerKey, limited, invalid, deep: stream };
+    return { turns, cursor, anchor, headerKey, limited, invalid, deep: stream, resumed: !!resume };
   } finally { closeSync(fd); }
 }
 
 // A migrated OpenCode database can retain all three stale v1 tables. Never
 // replay the old copy when the new layout is present, even during migration.
-function openCodeSessions(db, since) {
+function openCodeSessions(db, since, historyIdentity) {
   const legacy = ["session", "message", "part"];
   const modern = ["session_v2", "session_message", "session_part"];
   const tables = db.prepare(`
@@ -549,6 +677,7 @@ function openCodeSessions(db, since) {
   `).all(since, Date.now());
   const sessions = new Map();
   const answers = new Map();
+  const gaps = new WeakMap();
   const rejected = new Set();
   const reject = id => { sessions.delete(id); rejected.add(id); };
   if (rows.length === 384) limited = true;
@@ -560,6 +689,15 @@ function openCodeSessions(db, since) {
     if (v2 && kind === "idle") continue;
     const answer = answers.get(row.session_id);
     answers.delete(row.session_id);
+    // Skipped records must also end an unfinished opt-out. In particular an
+    // excluded thread has no remaining user text to mark the boundary.
+    const previous = sessions.get(row.session_id);
+    const gap = () => {
+      if (!previous) return;
+      incomplete.delete(previous);
+      gaps.set(previous, kind === "user" ? "user" : "assistant");
+    };
+    if (kind !== "user") gap();
     if (v2 && kind !== "user" && kind !== "assistant") continue;
     if (!meta || typeof meta !== "object" || Array.isArray(meta)) {
       // A truncated record can hide a refusal, including one followed by a
@@ -568,10 +706,16 @@ function openCodeSessions(db, since) {
       if (!v2 || kind === "user") reject(row.session_id);
       continue;
     }
-    if (meta.synthetic || meta.ignored || meta.agent === "compaction" || (meta.role && meta.role !== kind)) continue;
+    if (meta.synthetic || meta.ignored || meta.agent === "compaction" || (meta.role && meta.role !== kind)) {
+      gap();
+      continue;
+    }
     // A reinserted message can have a recent row time and an older original time.
     const original = meta.time?.created;
-    if (original !== undefined && (!Number.isSafeInteger(original) || original < since || original > Date.now())) continue;
+    if (original !== undefined && (!Number.isSafeInteger(original) || original < since || original > Date.now())) {
+      gap();
+      continue;
+    }
     if (kind === "assistant") {
       if (!meta.error && (meta.finish === "stop" || (!v2 && meta.finish == null))) answers.set(row.session_id, row);
       continue;
@@ -582,25 +726,37 @@ function openCodeSessions(db, since) {
     const blocked = v2 && meta.files !== undefined && (!Array.isArray(meta.files) || meta.files.length);
     const text = v2 ? meta.text : readText(row, false);
     if (typeof text !== "string") { invalid = true; reject(row.session_id); continue; }
-    if (!text.trim()) continue;
-    if (blocked && !externalOptOut(text)) continue;
-    const turns = sessions.get(row.session_id) ?? [];
+    if (!text.trim() || (blocked && !externalOptOut(text))) {
+      gap();
+      continue;
+    }
+    const turns = previous ?? [];
+    if (!previous) identity.set(turns, { chat: hash(hash(row.session_id)), generation: historyIdentity });
+    if (gaps.has(turns) && !answer && turns.at(-1)?.text) append(turns, gaps.get(turns), "", row.time_created, since);
+    gaps.delete(turns);
     if (answer) append(turns, "assistant", readText(answer, true), answer.time_created, since);
-    append(turns, "user", text, row.time_created, since);
+    append(turns, "user", text, row.time_created, since, blocked);
     sessions.delete(row.session_id);
     sessions.set(row.session_id, turns);
   }
-  const sources = Array.from(sessions, ([key, turns]) => ({ session_id: hash(key), title: "", turns }))
+  const sources = Array.from(sessions, ([key, turns]) => ({ session_id: hash(key), history_identity: historyIdentity, title: "", turns }))
     .filter(s => readable(s.turns));
-  return summarize(sources.slice(-64), limited || sources.length > 64 || sources.some(s => s.turns.length >= 48), invalid);
+  const refusals = [...sessions.values()].flatMap(turns => earlier.get(turns) ?? []);
+  const blocked = [...sessions].filter(([, turns]) => excluded.has(turns)).map(([key]) => hash(key));
+  const proofs = invalid || limited ? [] : [...sessions.values()].flatMap(turns => withdrawn.get(turns) ?? []);
+  const pending = invalid || limited ? [] : [...sessions.values()].flatMap(turns => incomplete.get(turns)?.proofs ?? []);
+  return allowedHistory(sources.slice(-64), refusals, blocked,
+    limited || sources.length > 64 || sources.some(s => s.turns.length >= 48), invalid, proofs, pending);
 }
 
 async function openCode(since, prior) {
   const path = join(bases[0], "opencode.db");
   const stamps = [];
+  let historyIdentity;
   for (const suffix of ["", "-wal", "-shm", "-journal"]) {
     try {
       const st = checked(path + suffix);
+      if (!suffix) historyIdentity = hash(JSON.stringify([path, st.dev, st.ino, st.birthtimeMs]));
       if (suffix !== "-shm") stamps.push([suffix, st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs]);
     } catch (e) {
       if (!suffix || e.code !== "ENOENT") throw e;
@@ -613,7 +769,12 @@ async function openCode(since, prior) {
   try {
     db.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=100");
     db.exec("BEGIN");
-    return { fingerprint, ...openCodeSessions(db, since) };
+    const result = openCodeSessions(db, since, historyIdentity);
+    if (result.refusedTurns) {
+      const current = checked(path);
+      if (historyIdentity !== hash(JSON.stringify([path, current.dev, current.ino, current.birthtimeMs]))) throw Error();
+    }
+    return { fingerprint, ...result };
   } finally { db.close(); }
 }
 
@@ -733,6 +894,7 @@ async function collect({ client, since, prior, paths, deep: requested }) {
   const next = new Map();
   const total = deep ? deepBudget : autoBudget;
   const budget = { input: total, output: autoBudget, deep, deadline };
+  const proofs = [];
   let changed = false;
   let deferred = 0;
   for (const file of files) {
@@ -758,8 +920,26 @@ async function collect({ client, since, prior, paths, deep: requested }) {
         result = fileTurns(client, file, cutoff, budget);
         if (result.unstable) { limited = true; continue; }
       }
+      if (withdrawn.has(result.turns) && !result.invalid && !result.limited) {
+        // A matching append anchor alone cannot prove the old turn still
+        // exists. Re-read it under the same budget before retiring anything.
+        const proof = result.resumed
+          ? budget.input > file.st.size + 512 * 1024 ? fileTurns(client, file, cutoff, budget) : undefined
+          : result;
+        if (proof && !proof.invalid && !proof.limited && withdrawn.has(proof.turns)) {
+          const actual = checked(path);
+          if (fileIdentity(actual, proof.headerKey) === fileIdentity(file.st, result.headerKey) &&
+              actual.size === file.st.size && actual.mtimeMs === file.st.mtimeMs && actual.ctimeMs === file.st.ctimeMs) {
+            proofs.push(...withdrawn.get(proof.turns));
+          }
+        }
+      }
       row = { path, st: file.st, metadata, ...result, size: file.st.size, birth: file.st.birthtimeMs, ino: file.st.ino };
-      if (JSON.stringify(row.turns ?? []) !== JSON.stringify(previous?.turns ?? [])) changed = true;
+      if (row.headerKey !== previous?.headerKey || row.ino !== previous?.ino || row.birth !== previous?.birth ||
+          JSON.stringify(row.turns ?? []) !== JSON.stringify(previous?.turns ?? []) ||
+          withdrawn.has(row.turns) || !!incomplete.get(row.turns)?.proofs !== !!incomplete.get(previous?.turns)?.proofs ||
+          excluded.has(row.turns) !== excluded.has(previous?.turns) ||
+          JSON.stringify(earlier.get(row.turns)) !== JSON.stringify(earlier.get(previous?.turns))) changed = true;
     }
     next.set(path, row);
     if (row.deferred) deferred++;
@@ -769,7 +949,9 @@ async function collect({ client, since, prior, paths, deep: requested }) {
     if (readable(turns)) {
       // Keep an unanswered final reply only in the short-lived cursor cache.
       if (row.deep && turns.at(-1).role === "assistant") turns.pop();
-      sessions.push({ session_id: hash(path), title: "", turns });
+      // Keep legacy review cursors stable while preventing a replacement
+      // file at the same path from claiming a previous draft's evidence.
+      sessions.push({ session_id: hash(path), history_identity: fileIdentity(row.st, row.headerKey), title: "", turns });
     }
   }
   checkDeadline(deadline);
@@ -778,7 +960,10 @@ async function collect({ client, since, prior, paths, deep: requested }) {
   // A tool-only append need not cause a full re-analysis.
   const noChange = warm && !changed && cache.limited === limited && cache.invalid === invalid && cache.deferred === deferred &&
     (!deep || cache.deep) && [...warm.keys()].every(path => next.has(path));
-  const result = summarize(sessions, limited, invalid);
+  const refusals = [...next.values()].flatMap(row => earlier.get(row.turns) ?? []);
+  const blocked = [...next].filter(([, row]) => excluded.has(row.turns)).map(([path]) => hash(path));
+  const pending = [...next.values()].flatMap(row => row.invalid || row.limited ? [] : incomplete.get(row.turns)?.proofs ?? []);
+  const result = allowedHistory(sessions, refusals, blocked, limited, invalid, proofs, pending);
   if (deferred) result.stats.deferred = deferred;
   return { fingerprint, ...result, ...(noChange ? { sessions: [], unchanged: true } : {}),
     bytes: total - budget.input };

@@ -11,6 +11,14 @@ import { computeCompoundedConfidence, EXCLUSIVE_DIMENSIONS, normalizeProfileKey 
 import { parseLesson, projectStatement } from "./lessons.ts";
 import { parseExplanationCorrection, parseRoutine } from "./experiences.ts";
 import { parseExamplePreference, parseInterestStatement, safeSubject } from "./interests.ts";
+import { activityChoices } from "./activity-choices.ts";
+import { completeRoutine, routineStatements, safeRoutineSource, statedRoutines } from "./preference-statements.ts";
+import { safeExternalStatement } from "./external-statement.ts";
+import { currentConversations, lacksAgency } from "./preference-frame.ts";
+import { repeatedSequences } from "./ordered-methods.ts";
+import { former, isTemporaryPreference, productRequirement, reportedSpeech,
+  retractsChoice, temporaryChoice, withdraws } from "./preference-evidence.ts";
+export { isTemporaryPreference };
 
 interface PreferenceRule {
   dimension: string;
@@ -34,9 +42,9 @@ const PREFERENCE_RULES: readonly PreferenceRule[] = [
     dimension: "conclusion_first",
     category: "communication",
     key: "response_structure",
-    statement: "先给结论，再说理由或步骤",
+    statement: "",
     patterns: [
-      /(先给出?结论|先结论|先说结论|结论先行|先给结果|先给方案|直奔主题|先总结再展开|直接说重点|先讲重点)/,
+      /(先给出?结论|先结论|先说结论|结论先行)/,
     ],
     highSignal: true,
   },
@@ -47,6 +55,7 @@ const PREFERENCE_RULES: readonly PreferenceRule[] = [
     statement: "", // Keep the requested format and its condition verbatim.
     patterns: [
       /(用表格|列个表|列表呈现|分点(?:说|列|说明|回答|讲)|条理清晰|清晰明了|分门别类|结构化(?:输出|整理|总结))/,
+      /(先给结果|先给方案|先总结再展开)/,
     ],
     highSignal: true,
   },
@@ -168,12 +177,67 @@ function exclusiveGroup(dimension: string | undefined) {
   return dimension && EXCLUSIVE_DIMENSIONS.find(spec => spec.poles.includes(dimension))?.group;
 }
 
+// A speaker can address a continuing request to the assistant. Parse
+// the recipient separately: a subject after "回答" instead belongs to a
+// scoped routine. Do not turn unrelated objects into global styles.
+const replyLead = /^(?:(?:我(?:希望|需要)你?|请你?|麻烦你?)?(?:以后|今后|往后|从现在起|每次)[，, ]*(?:请你?|你)?|我(?:更|比较)?(?:偏好|喜欢|希望)(?:你的?)?)(?:给我)?(?:(回答|回复|答复|解答)(?:我的问题|我|问题)?(?:的时候|时)?[，, ]*)?/u;
+const enLead = /^(?:from now on,? |going forward,? |(?:please )?always |I (?:prefer|like) )/i;
+const speaking = /^(?:跟我|对我)?(?:寒暄|客套话?|打招呼|问候|问我好|夸我|道歉|恭维我|绕弯子?|废话|啰嗦|开门见山|直截了当|直奔主题|进入主题|[讲说]重点)$/u;
+const phrasing = /^(?:写得?|说得?|讲得?|保持)?(?:太|更)?(?:简短|精简|简明|简洁|短|长|通俗|口语化|自然|正式|直白|有条理|能短就短)(?:一?点|一些|些|点儿|为主)?$/u;
+const format = /^(?:用|使用|分|按|控制在|不超过|限制在|保持)?(?:[中英]文|表格|分?点|列表|[一二三四五六七八九十百两\d]+[行字句段条])(?:为主|以内|内|左右)?$/u;
+const followUp = /^(?:.{0,6}等我(?:再)?(?:追问|问|要求|需要)(?:时|后)?(?:再(?:说|讲|展开|解释|补充))?|我(?:追问|问)(?:时|了)?再(?:说|讲|展开|解释|补充))$/u;
+const pointedReply = /^(?:以后|今后|每次)(?:请你?|你)?(?:解答|回答|回复)(?:你|我)?(?:刚才|刚刚|上面|前面|之前)?[这那](?:一?[个道条])(?:问题|题|提问|咨询|消息)/u;
+function replyClause(part: string, addressed: boolean) {
+  const action = part.replace(/^(?:请|都|尽量|最好|一律|默认|开头|结尾|然后|但|也|不必|不用|不需要|不要|别|再|少|直接|先|只|反复){0,6}/u, "")
+    .replace(/(?:吧|就好|就行|即可|了)$/u, "");
+  if (speaking.test(action)) return addressed || part !== action;
+  if (!addressed || !action || action.length > 28) return false;
+  if (/(?:别|不用|不要|不必|不需要)/.test(part.slice(0, -action.length)) &&
+      /^(?:说|写|讲|问|猜|编|夸|劝|重复|反问|假设|举例|整页|替我|瞎|乱|加|用)[\p{Script=Han}]{1,8}$/u.test(action)) return true;
+  return phrasing.test(action) || format.test(action) ||
+    /^(?:给|用|讲|说|列|分|写|附|加|问|标|说明|举|复述|重复|解释|提供|陈述|段落|每段|每句).*(?:结论|原因|理由|依据|步骤|数字|条件|事实|例子|建议|问题|原话|地方|行|解释|概括|回答|说明|总结)$/u.test(action);
+}
+
+// The only content we retain is the validated choice itself. In particular,
+// matching "the point" never adds a requirement to explain why or how.
+export function standingReply(raw: string): ProgrammaticCandidate | undefined {
+  if (raw.length > 140) return;
+  const line = raw.trim().replace(/[。！!.]+$/u, "");
+  const zh = replyLead.exec(line);
+  const lead = zh ?? enLead.exec(line);
+  if (!lead || /[。；;.!！?？：:]|因为|方便我|这样我|如果|这[个样种]|刚才|可能|别人|朋友|功能|界面|执行|修改|配置|提交|安全|规则|\b(?:if|because|when|script|prompt|policy|run)\b/i.test(line) ||
+      !safeExternalStatement(raw) || productRequirement(line) || retractsChoice(line) || temporaryChoice.test(line) || former.test(line)) return;
+  const method = line.slice(lead[0].length);
+  if (!safeRoutineSource(method.replace(/我的(?=问题|提问|原话)/g, ""))) return;
+  if (zh) {
+    const clauses = method.split(/[，,]\s*/);
+    if (clauses.length > 3 || !clauses.every((s, i) => replyClause(s, !!zh[1]) || i > 0 && followUp.test(s))) return;
+  } else {
+    if (!/^(?:please )?(?:(?:keep|make|give me|use) )?(?:(?:your|the) )?(?:(?:brief|concise|short|long|plain|direct|formal|casual) )?(?:answers?|responses?|replies|reply)\b|\bin your (?:answers|replies|responses)$/i.test(method) ||
+        !/\b(?:brief|concise|short|long|bullets?|greetings?|headings?|points?|paragraphs?|lines?|words?|sentences?|first|repeat|direct|plain|formal|casual)\b/i.test(method) ||
+        /,|\b(?:about|regarding|for|from|by|to|with respect to|and|then|which|who|are|were|was|his|her|their|our|my)\b/i.test(method)) return;
+  }
+  const match = PREFERENCE_RULES.find(rule => matchesPreferenceRule(rule, method) &&
+    (rule.dimension.startsWith("avoid_") || !/(?:别|不用|不要|不必|不需要)[^，,]*$/u.test(method.slice(0, method.search(rule.patterns[0]!)))));
+  const language = /^(?:请|都|默认|一律|尽量)*(?:使?用)?([中英])文(?:为主)?$/u.exec(method);
+  const dimension = language ? language[1] === "中" ? "lang_zh" : "lang_en" : match?.dimension;
+  const key = language ? "language_preference" : match?.key ??
+    (/语气|敬语|寒暄|问候|客套|\b(?:greetings?|formal|casual)\b/i.test(method) ? "chat_tone" :
+      /[长短]|[行字句段](?:以内|内|左右)|\b(?:short|long|brief|concise|words?|sentences?|lines?)\b/i.test(method) ? "response_conciseness" :
+      /步骤|结论|分点|表格|\b(?:bullets?|headings?|points?|first)\b/i.test(method) ? "response_structure" : "communication_style");
+  return {
+    scope: "global", category: "communication", key,
+    value: line + (zh ? "。" : "."), confidence: 0.78, excerpt: "本人明确表达的偏好",
+    source_session_id: "dialogue_extraction", meta: { dimension: dimension ?? key },
+  };
+}
+
 function matchesPreferenceRule(rule: PreferenceRule, sentence: string): boolean {
   if (!rule.patterns.some(re => re.test(sentence))) return false;
   if (rule.dimension === "concise" && /(?:界面|布局|设计|排版|画面|菜单|代码|图标).{0,8}(?:简洁|精简|简明|简短|紧凑)|(?:简洁|精简|简明|简短|紧凑).{0,6}(?:界面|布局|设计|代码)/.test(sentence) &&
       !/(?:回答|回复|表达|解释|描述|内容).{0,6}(?:简洁|精简|简明|简短)/.test(sentence)) return false;
   // 对带具体行为的否定句不做正向归纳。
-  if (rule.dimension === "conclusion_first" && /(?:别|不要|不用|避免|不再)(?:再)?先(?:给出?|讲|说)?结论/.test(sentence)) return false;
+  if (rule.dimension === "conclusion_first" && /(?:别|不要|不用|不必|不需要|避免|不再)(?:再)?先(?:给出?|讲|说)?结论|不希望|不一定|不是|没说/.test(sentence)) return false;
   if (rule.dimension === "lang_en" && /(?:别|不要|不用|避免|不再)(?:再)?(?:使?用)?英[文语]/.test(sentence)) return false;
   if (rule.dimension === "lang_zh" && /(?:别|不要|不用|避免|不再)(?:再)?(?:使?用)?中文/.test(sentence)) return false;
   if (rule.dimension === "structured_format" && /(?:不要|不用|别|避免).*表格/.test(sentence)) return false;
@@ -183,6 +247,7 @@ function matchesPreferenceRule(rule: PreferenceRule, sentence: string): boolean 
 // Keep the user's wording for open-ended choices. A mention of a tool, visual
 // style or engineering technique is not a request to adopt a bundle of defaults.
 function* rulesFor(sentence: string): Generator<PreferenceRule> {
+  if (pointedReply.test(sentence)) return;
   for (const rule of PREFERENCE_RULES) {
     if (!matchesPreferenceRule(rule, sentence)) continue;
     if (rule.statement) yield rule;
@@ -395,6 +460,7 @@ export function hasPotentialPreferenceCue(message: string, isFollowUp = false): 
 
 /** 一条完整且含义明确的自述可直接生成候选，省去额外的偏好模型调用。 */
 export function parsePersonalStatement(text: string): ProgrammaticCandidate | null {
+  if (pointedReply.test(text)) return null;
   const selfReport = parseLesson(text) ?? parseInterestStatement(text) ?? parseExamplePreference(text) ?? parseExplanationCorrection(text) ??
     (!/^(?:以后|平时)(?:闲聊|聊天)/.test(text) ? parseRoutine(text) : null);
   if (selfReport) return selfReport;
@@ -418,10 +484,30 @@ export function parsePersonalStatement(text: string): ProgrammaticCandidate | nu
   };
 }
 
-/** 局部指令只影响当前回答，历史重算也应遵守同一边界。 */
-export function isTemporaryPreference(text: string): boolean {
-  return /^(?:请|麻烦你?)?(?:仅限?|只限?|就)?(?:这次|这一次|这回|本次|这轮|这一轮|本轮|这条回答|这次回复|今天先)/.test(text.trim())
-    || /(?:不用记住|不要记住|别记住|不要记入画像|不要保存为偏好|仅此一次)/.test(text);
+// The old single-item API is also used for explicitly submitted MCP feedback.
+// Keep that contract intact. In a conversation, one turn can supply several
+// independent choices, each with its own activity, action and evidence.
+export function personalStatements(text: string): ProgrammaticCandidate[] {
+  if (reportedSpeech(text)) return [];
+  const routines = statedRoutines(text);
+  if (completeRoutine(text, routines)) return routines;
+  if (retractsChoice(text) || former.test(text) || temporaryChoice.test(text) || productRequirement(text) || lacksAgency(text)) {
+    return routines;
+  }
+  const single = parsePersonalStatement(text);
+  if (single && routines.length < 2) return [single];
+  if (excludedFeedback(text) || projectStatement(text)) return [];
+  if (routineStatements(text, routines)) return routines;
+  const choices = activityChoices(text).filter(c => c.explicit).map(c => c.item);
+  return choices.length >= routines.length ? choices : routines;
+}
+
+// Keep short style corrections in the conversation where they were made.
+// A request to produce a particular object has no lifetime outside that task.
+export function standaloneAssignment(text: string): boolean {
+  if (productRequirement(text) || pointedReply.test(text)) return true;
+  if (/以后|今后|往后|平时|每次|一律|我(?:一般|通常|喜[欢爱]|更喜欢|习惯|偏好|不喜欢)|\b(?:always|prefer|usually|from now on)\b/i.test(text)) return false;
+  return /^(?:请你?|麻烦你?|能否|可以|帮忙|给我|帮我|替我|为我|我需要你?|我想让你)(?:帮我|给我|你)?(?:先|把|将|用|写|做|修改?|加|补|列|提供|生成|排|画|设计|整理|翻译|总结|回答|实现|制作|调整|换)|^(?:please |can you |could you |i want you to |help me )(?:add|write|generate|draft|show|create|fix|change|use|make|design|build|summarize|translate|edit)\b/i.test(text.trim());
 }
 
 function splitCleanSentences(text: string): string[] {
@@ -453,9 +539,14 @@ export function extractCanonicalDialogueDrafts(
   isFollowUp = false,
   options: { allowFreeform?: boolean } = {},
 ): ProgrammaticCandidate[] {
-  if (isTemporaryPreference(conversation) || excludedFeedback(conversation) || repeatsPriorChoice(conversation)) return [];
-  const personal = parsePersonalStatement(conversation);
-  if (personal) return [personal];
+  const reply = options.allowFreeform !== false && standingReply(conversation);
+  if (reply) return [{ ...reply, excerpt: conversation }];
+  const personal = options.allowFreeform === false ? [] : personalStatements(conversation);
+  if (isTemporaryPreference(conversation) || excludedFeedback(conversation) || repeatsPriorChoice(conversation) ||
+      reportedSpeech(conversation) || retractsChoice(conversation) || standaloneAssignment(conversation)) {
+    return personal.filter(c => c.key.startsWith("routine_") && c.observation_count === 1);
+  }
+  if (personal.length) return personal;
   const terminologyDrafts = extractTerminologyCandidates(conversation, "dialogue_extraction");
   const domainContextDrafts = extractDomainContextCandidates(conversation, "dialogue_extraction");
   const sentences = splitCleanSentences(conversation).filter((s) => !isInterrogativeQuestion(s));
@@ -578,9 +669,9 @@ export function extractCanonicalDialogueDrafts(
 export function analyzeConversationHistoryProgrammatically(
   sessions: readonly ConversationProfileSource[],
 ): ProgrammaticCandidate[] {
-  const validSessions = sessions.filter(
+  const { sessions: validSessions, revisions, vetoes } = currentConversations(sessions.filter(
     (s) => s && Array.isArray(s.turns) && s.turns.some((t) => t.role === "user" && t.text.trim().length > 0),
-  );
+  ));
   if (validSessions.length === 0) return [];
 
   const topicScores = new Map<string, { label: string; sessions: Set<string> }>();
@@ -606,6 +697,7 @@ export function analyzeConversationHistoryProgrammatically(
   // 跨会话聚合术语简称与默认专业语境
   const routineTimes = new Map<string, number>();
   const routines = new Map<string, ProgrammaticCandidate>();
+  const replyTurns = new Set<object>();
   const terminologyHits = new Map<
     string,
     { candidate: ProgrammaticCandidate; hits: number; sessionIds: Set<string> }
@@ -623,6 +715,7 @@ export function analyzeConversationHistoryProgrammatically(
   // Only the live path has a trusted partition → workspace map. An offline
   // replay may corroborate an anonymous style count, never export project text.
   const unscoped = validSessions.filter(session => !session.partition_id);
+  const withdrawals: { text: string; time: number }[] = [];
   for (const session of unscoped) {
     let prevWasAssistant = false;
     let lastAnswer = "";
@@ -630,10 +723,21 @@ export function analyzeConversationHistoryProgrammatically(
 
     for (const turn of session.turns) {
       const text = typeof turn.text === "string" ? turn.text.trim() : "";
-      if (!text) continue;
+      if (!text) {
+        prevWasAssistant = false;
+        lastAnswer = "";
+        continue;
+      }
 
       if (turn.role === "user") {
-        if (isTemporaryPreference(text) || excludedFeedback(text) || projectStatement(text)) {
+        const reply = !revisions.has(turn) && standingReply(text);
+        if (reply) replyTurns.add(turn);
+        const declarations = reply ? [reply] : revisions.has(turn) ? statedRoutines(text, revisions.get(turn)) : personalStatements(text);
+        if (retractsChoice(text) && !declarations.length) {
+          withdrawals.push({ text, time: Date.parse(turn.created_at ?? session.updated_at ?? "") || 0 });
+        }
+        if (projectStatement(text) || (!declarations.length && (isTemporaryPreference(text) || excludedFeedback(text) ||
+            standaloneAssignment(text) || retractsChoice(text)))) {
           prevWasAssistant = false;
           continue;
         }
@@ -645,12 +749,13 @@ export function analyzeConversationHistoryProgrammatically(
         }
 
         // 临时要求不形成长期风格；兴趣声明在实时提炼时已有准确的工作区与日期。
-        const personal = parsePersonalStatement(text);
-        if (personal) {
-          // 不把项目内的选择回填到全局。已审核的做法也不能被旧会话重新改写。
-          if (personal.key.startsWith("routine_") || personal.key.startsWith("episode_") ||
-              personal.key.startsWith("example_for_") || personal.key === "answer_structure" ||
-              personal.key === "explanation_focus" || personal.key === "domain_communication_style") {
+        if (declarations.length) {
+          for (const personal of declarations) {
+            if (vetoes.get(turn)?.(personal.label ?? "", "", personal.value)) continue;
+            // 不把项目内的选择回填到全局。已审核的做法也不能被旧会话重新改写。
+            if (!reply && !personal.key.startsWith("routine_") && !personal.key.startsWith("episode_") &&
+                !personal.key.startsWith("example_for_") && personal.key !== "answer_structure" &&
+                personal.key !== "explanation_focus" && personal.key !== "domain_communication_style") continue;
             const scopeKey = personal.scope + "::" + personal.key;
             const old = routines.get(scopeKey);
             const time = Date.parse(turn.created_at ?? session.updated_at ?? "") || 0;
@@ -765,7 +870,14 @@ export function analyzeConversationHistoryProgrammatically(
 
   }
 
-  const candidates: ProgrammaticCandidate[] = [...routines.values(), ...behaviorSuggestions(validSessions).drafts];
+  // A literal instruction has already claimed this turn. Do not infer a
+  // second, broader style from the same witness. Keep adjacency boundaries.
+  const indirect = !replyTurns.size ? validSessions : validSessions.map(s => ({ ...s,
+    turns: s.turns.map(t => replyTurns.has(t) ? { ...t, text: "" } : t) }));
+  const candidates: ProgrammaticCandidate[] = [...routines.values(), ...behaviorSuggestions(indirect).drafts];
+  for (const item of repeatedSequences(validSessions, vetoes)) {
+    if (!routines.has(item.scope + "::" + item.key)) candidates.push(item);
+  }
 
   // ---- 0) 个人术语/简称 & 默认专业语境（最高信号优先级） ----
   for (const item of terminologyHits.values()) {
@@ -906,5 +1018,9 @@ export function analyzeConversationHistoryProgrammatically(
     });
   }
 
-  return candidates;
+  return candidates.filter(item => {
+    const at = routineTimes.get(item.scope + "::" + item.key) ?? 0;
+    return !withdrawals.some(w => (!w.time || !at || w.time >= at) &&
+      withdraws(w.text, item.label ?? "", item.value.split("时，").at(-1)!));
+  });
 }

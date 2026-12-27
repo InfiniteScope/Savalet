@@ -194,6 +194,24 @@ test("confirmed patches recheck policy, preserve exact original bytes and serial
   });
 });
 
+test("an aborted checkpoint is not attributed to closing the target or a missing source", async t => {
+  const root = tempDir(t);
+  const note = join(root, noteArgs.rel_path);
+  writeFileSync(note, original);
+  const result = await executeApprovedNotePatch(owner,createMockSavaletdClient(),
+    {...noteArgs,confirmed_by:"owner"},{
+      deployment_mode:"local",
+      resolve_workspace:()=>({root,scope:"ws:notes",visibility:"owner-private"}),
+      before_write() { throw Object.assign(new Error(note),{code:"ENOENT"}); },
+    });
+  assert.equal(result.status,"failed");
+  assert.equal(result.reason_code,"WRITE_FAILED");
+  assert.equal(result.error_detail?.stage,"checkpoint");
+  assert.ok(!JSON.stringify(result.error_detail).includes(root));
+  assert.equal(readFileSync(note,"utf8"),original);
+  assert.ok(!readdirSync(root).some(path=>path.includes("savalet-tmp")));
+});
+
 test("confirmation rejects a note changed since preview even if the patch anchor is unchanged", async (t) => {
   const root = tempDir(t);
   const note = join(root, noteArgs.rel_path);

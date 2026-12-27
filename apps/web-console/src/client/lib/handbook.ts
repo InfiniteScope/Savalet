@@ -214,14 +214,14 @@ export function helpTopics(env: GuideEnvironment): HelpTopic[] {
     {
       id: "work", label: "Work", title: t("怎样让知侍完成多步任务？", "How do I run a multi-step task?"),
       summary: t("工作区、计划与写入确认", "Workspace, plan and approval"),
-      destination: "chat", action: t("打开对话", "Go to chat"), tags: "Chat Work 工作模式 写入 文件 权限 计划 断点 编辑 approval",
+      destination: "chat", action: t("打开对话", "Go to chat"), tags: "Chat Work 工作模式 写入 文件 权限 计划 断点 编辑 续做 approval resume",
       steps: [
         t("在输入框切到 Work，选择一个项目目录。写清要交付的内容、哪些文件能改、怎样算完成。",
           "Switch to Work and select a project folder. Describe the result, which files may change and how to check it."),
         t("只查看资料就用「严格只读」。允许修改时确认插件和目录均可写，逐条核对操作、路径和差异后再批准。",
           "Use read-only access for review. To edit, check plugin and folder permissions and review each proposed path and change."),
-        t("若任务中断，回到原对话核对已完成的步骤，再从未完成的部分继续。验证器不会自行批准命令。",
-          "After an interruption, review completed steps in the original chat before continuing. Verification commands still need approval."),
+        t("在原对话展开「任务」。最后一项写入获批后若仍暂停，点「断点续做」核对剩余要求。文件回读只核对内容，运行验证脚本需另行确认。",
+          "Expand Task in the original chat. If it stays paused after the last file approval, select Resume to check remaining requirements. File checks verify contents. Running a script needs separate approval."),
       ],
     },
     {

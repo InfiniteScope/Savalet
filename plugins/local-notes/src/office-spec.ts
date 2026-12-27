@@ -83,3 +83,54 @@ export function validateOffice(extension: string, content: unknown): string | un
     return error instanceof Error ? error.message : "请检查文档结构";
   }
 }
+
+// A bounded correction to one displayed value of our own generation spec.
+// Never interpret a path, property name, formula, JSON fragment or regular
+// expression supplied by the model. Render and validate the entire result.
+export function correctedOfficeSource(extension:string, source:string, page:string, edit:unknown):string | undefined {
+  if (typeof edit!=="string" || edit.length>65536) return;
+  try {
+    const spec=object(JSON.parse(source));
+    const request=object(JSON.parse(edit));
+    const {from,to}=request;
+    if (Object.keys(request).length!==2 || from===to ||
+        !((typeof from==="string" && from.trim() && typeof to==="string") ||
+          (typeof from==="number" && Number.isFinite(from) && typeof to==="number" && Number.isFinite(to))) ||
+        !(typeof from==="string" ? page.includes(from) :
+          page.split(/[\s|,，;；]+/).includes(String(from)))) return;
+    let hits=0;
+    const replace=(value:unknown)=>{
+      if (typeof from==="number") {
+        if (value!==from) return value;
+        hits++;
+        return to;
+      }
+      if (typeof value!=="string") return value;
+      const at=value.indexOf(from);
+      if (at<0) return value;
+      if (value.indexOf(from,at+1)>=0) throw new Error("ambiguous");
+      hits++;
+      return value.slice(0,at)+to+value.slice(at+from.length);
+    };
+    if (extension===".xlsx") {
+      for(const row of list(spec.rows,2000)) {
+        const values=list(row,24);
+        for(let i=0;i<values.length;i++) values[i]=replace(values[i]);
+      }
+    } else if (extension===".docx") {
+      spec.title=replace(spec.title);
+      for(const section of list(spec.sections,40).map(object)) {
+        section.heading=replace(section.heading);
+        section.body=replace(section.body);
+      }
+    } else if (extension===".pptx") {
+      spec.title=replace(spec.title);
+      for(const slide of list(spec.slides,24).map(object)) {
+        slide.title=replace(slide.title);
+        slide.bullets=list(slide.bullets,6).map(replace).filter(value=>value!=="");
+      }
+    } else return;
+    const content=JSON.stringify(spec);
+    if (hits===1 && !validateOffice(extension,content)) return content;
+  } catch { /* A malformed or ambiguous correction is not a write. */ }
+}

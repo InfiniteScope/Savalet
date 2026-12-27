@@ -296,6 +296,24 @@ test("brief excludes expired recent interests without dropping current preferenc
   assert.doesNotMatch(brief.rendered_markdown, /已过期方向/);
 });
 
+test("a refusal in the query vetoes include_profile before any profile export", async () => {
+  const profile = makeProfileService({ entries: [PROFILE_ENTRY] });
+  const options = { ipc: makeIpc(), allowed_scopes: ["ws:notes"], profile_user: profile.service };
+  const task = "整理成员清单。";
+  for (const refusal of [
+    "这一次忽略我之前的所有偏好。", "我的用户画像，这次请别用了。", "不要导出我的画像。",
+    "Please disregard all my previously stored preferences.", "Don't personalize your response.",
+  ]) {
+    const brief = await buildContextBrief(options, { query: task + refusal, include_profile: true });
+    assert.equal(brief.user_profile_markdown, undefined, refusal);
+    assert.doesNotMatch(brief.rendered_markdown, /回答先给结论/);
+  }
+  assert.equal(profile.exports.length, 0);
+  const normal = await buildContextBrief(options, { query: task, include_profile: true });
+  assert.equal(profile.exports.length, 1);
+  assert.match(normal.user_profile_markdown ?? "", /回答先给结论/);
+});
+
 test("task brief rechecks owner, scope, domain and budget before rendering, never trusting full export text", async () => {
   const entries = [
     PROFILE_ENTRY,
@@ -321,6 +339,33 @@ test("task brief rechecks owner, scope, domain and budget before rendering, neve
   const explicit = await buildContextBrief(options, { query: "线性规划", domain: "writing", include_profile: true });
   assert.match(explicit.user_profile_markdown ?? "", /写作时分段/);
   assert.doesNotMatch(explicit.user_profile_markdown ?? "", /数值例子|另一|未确认/);
+});
+
+test("a validated domain can supply a general style but cannot add other scopes or narrower conditions", async () => {
+  const writing = { ...PROFILE_ENTRY, scope: "domain:writing", value: "写作时分段" };
+  const profile = makeProfileService({ entries: [
+    writing,
+    { ...writing, key: "specific", value: "写演讲稿时，注明听众。" },
+    { ...writing, key: "except", value: "写作时，附上链接，除非是短信。" },
+    { ...writing, key: "other", scope: "domain:open_source", value: "工程规范" },
+    PROFILE_ENTRY,
+  ] });
+  const options = { ipc: makeIpc(), allowed_scopes: ["ws:notes", "global"], profile_user: profile.service };
+  const explicit = { query: "短信", domain: "  DOMAIN:Writing ", include_profile: true };
+  const selected = await buildContextBrief(options, explicit);
+  assert.match(selected.user_profile_markdown ?? "", /写作时分段/);
+  assert.doesNotMatch(selected.user_profile_markdown ?? "", /听众|链接|工程规范|回答先给结论/);
+  assert.deepEqual(profile.exports[0]?.scope_filter, ["global", "domain:writing"]);
+  for (const query of ["短信，别分段", "这次忽略所有偏好", "翻译这份短信", "不写作，先分析这段文字"]) {
+    const brief = await buildContextBrief(options, { ...explicit, query });
+    assert.doesNotMatch(brief.user_profile_markdown ?? "", /写作时分段/, query);
+  }
+  for (const domain of [" ", "global", "bad/path"]) {
+    const brief = await buildContextBrief(options, { ...explicit, domain, query: "线性规划" });
+    assert.doesNotMatch(brief.user_profile_markdown ?? "", /写作时分段/);
+  }
+  const guest = await buildContextBrief({ ...options, role: "guest", allowed_scopes: ["blog-public"] }, explicit);
+  assert.equal(guest.user_profile_markdown, undefined);
 });
 
 test("savalet_brief merges active profile for owner and stays inside server scopes", async () => {
@@ -974,8 +1019,18 @@ test("offline embedding discovery only accepts actual loopback hosts without URL
   });
 });
 
-test("MCP env options validate endpoint and parse allowed scopes", () => {
+async function makeLocalConfig(t: import("node:test").TestContext) {
+  const home = await mkdtemp(join(tmpdir(), "savalet-stdio-config-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const config = join(home, "savalet.yaml");
+  await writeFile(config, "workspaces:\n  - id: ws_notes\n    visibility: ws:notes\n    path: ./notes\n");
+  return { SAVALET_HOME: home, SAVALET_CONFIG: config };
+}
+
+test("MCP env options validate endpoint and parse allowed scopes", async t => {
+  const env = await makeLocalConfig(t);
   const parsed = loadMcpEnvOptions({
+    ...env,
     SAVALET_IPC_ENDPOINT: "http://127.0.0.1:9999",
     SAVALET_MCP_ALLOWED_SCOPES: "blog-public, ws:notes ,global",
     SAVALET_MCP_USER_ID: "agent-1",
@@ -984,9 +1039,35 @@ test("MCP env options validate endpoint and parse allowed scopes", () => {
   assert.deepEqual(parsed.allowed_scopes, ["blog-public", "ws:notes", "global"]);
   assert.equal(parsed.user_id, "agent-1");
   assert.throws(
-    () => loadMcpEnvOptions({ SAVALET_IPC_ENDPOINT: "file:///etc/passwd" }),
+    () => loadMcpEnvOptions({ ...env, SAVALET_IPC_ENDPOINT: "file:///etc/passwd" }),
     /http\/https/,
   );
+});
+
+test("a malformed optional embedding section leaves stdio rules and lexical reads available", async t => {
+  const env = await makeLocalConfig(t);
+  await writeFile(env.SAVALET_CONFIG, "embedding: invalid\n");
+  const config = loadMcpEnvOptions({ ...env, SAVALET_EMBED_PROVIDER: "loopback_http",
+    SAVALET_EMBED_BASE_URL: "http://localhost/v1", SAVALET_EMBED_MODEL: "test" });
+  assert.equal(config.profile_embedding, null);
+  assert.deepEqual(config.allowed_scopes, ["blog-public", "global"]);
+});
+
+test("stdio intersects YAML and process restrictions and fails closed on unreadable or malformed config", async t => {
+  const env = await makeLocalConfig(t);
+  for (const list of ["[blog-public]", "\n    - blog-public"]) {
+    await writeFile(env.SAVALET_CONFIG, "mcp:\n  allowed_scopes: " + list + "\n", { flag: "a" });
+    assert.deepEqual(loadMcpEnvOptions({
+      ...env, SAVALET_MCP_ALLOWED_SCOPES: "blog-public,global,ws:notes",
+    }).allowed_scopes, ["blog-public"]);
+    assert.throws(() => loadMcpEnvOptions({ ...env, SAVALET_MCP_ALLOWED_SCOPES: "ws:notes" }));
+  }
+  for (const malformed of ["mcp:\n  allowed_scopes: []", "mcp:\n  allowed_scopes: blog-public",
+    "workspaces:\n  - id: ws_other", "deployment:\n\tmode: server"]) {
+    await writeFile(env.SAVALET_CONFIG, malformed);
+    assert.throws(() => loadMcpEnvOptions(env));
+  }
+  assert.throws(() => loadMcpEnvOptions({ ...env, SAVALET_CONFIG: join(env.SAVALET_HOME, "missing.yaml") }));
 });
 
 // ---------- 真实 node:http 端到端测试 ----------
@@ -1458,10 +1539,12 @@ test("HTTP MCP and context brief deny an explicit empty authorization scope list
   });
 });
 
-test("loadMcpEnvOptions discovers sqlite_path for offline direct-SQLite fallback", () => {
+test("loadMcpEnvOptions resolves the explicitly configured local index path", async t => {
+  const env = await makeLocalConfig(t);
   const opts = loadMcpEnvOptions({
+    ...env,
     SAVALET_IPC_ENDPOINT: "http://127.0.0.1:18788",
-    SAVALET_SQLITE_PATH: "C:/tmp/custom-savalet.sqlite",
+    SAVALET_SQLITE_PATH: join(env.SAVALET_HOME, "custom-savalet.sqlite"),
     SAVALET_MCP_ALLOWED_SCOPES: "blog-public,ws:notes",
   });
   assert.equal(opts.ipc_endpoint, "http://127.0.0.1:18788");

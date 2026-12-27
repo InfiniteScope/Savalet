@@ -1,10 +1,11 @@
 import { fetchModelDirectory } from "./model-directory.ts";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { writeLocalState } from "./local-state.ts";
 import { dirname } from "node:path";
 import type { EmbeddingRuntime } from "@savalet/contracts";
 import { isDeepStrictEqual } from "node:util";
-import { embeddingSpaceId, validDimensions } from "@savalet/contracts/embedding";
+import { embeddingSpaceId, useSavedEmbedding, validDimensions } from "@savalet/contracts/embedding";
 import {
   sanitizeProtocolError,
   testLlmConnection,
@@ -597,10 +598,7 @@ export function createModelRegistryStore(
 
   function activeEmbedding(): StoredEmbeddingConfig {
     const saved = state.embedding;
-    if ((options.config.embedding.provider === "disabled" || options.config.embedding.provider === "hashing") &&
-        saved.protocol !== "local_hash" && saved.protocol !== "disabled" &&
-        saved.configured_provider !== options.config.embedding.provider) return defaultEmbedding;
-    return saved;
+    return useSavedEmbedding(options.config.embedding.provider, saved) ? saved : defaultEmbedding;
   }
 
   function restoredEmbedding(raw: StoredEmbeddingConfig | undefined): StoredEmbeddingConfig {
@@ -713,20 +711,13 @@ export function createModelRegistryStore(
       return;
     }
     mkdirSync(dirname(filePath), { recursive: true });
-    const tmpPath = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
     // 调整收藏或路由时，环境变量中的密钥不应随注册表一起落盘。
     const persisted = {
       ...next,
       providers: next.providers.map((p) => p.source === "env_default" ? { ...p, api_key: "" } : p),
       embedding: next.embedding.source === "env_default" ? { ...next.embedding, api_key: "" } : next.embedding,
     };
-    try {
-      writeFileSync(tmpPath, `${JSON.stringify(persisted, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-      renameSync(tmpPath, filePath);
-    } catch (error) {
-      rmSync(tmpPath, { force: true });
-      throw error;
-    }
+    writeLocalState(filePath, `${JSON.stringify(persisted, null, 2)}\n`);
     state = next;
   }
 

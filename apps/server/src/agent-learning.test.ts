@@ -820,6 +820,403 @@ test("an explicit refusal survives long inputs, a full turn window and increment
   assert.deepEqual(await f.entries(), []);
 });
 
+test("a later privacy request also withdraws the cached proof for that thread", async t => {
+  const f = await modelFixture(t);
+  const file = codexFile(f.home);
+  jsonl(file, [header, event(habit)]);
+  const initial = await f.set("codex", true, true);
+  assert.equal((await f.post(modeRequest(initial))).status, 200);
+  await f.idle();
+  const scan = async () => {
+    assert.equal((await f.post({ action: "scan" })).status, 200);
+    await f.idle();
+    return JSON.parse(readFileSync(join(f.data, "agent-review-codex.json"), "utf8")).observations;
+  };
+  assert.equal((await scan()).length, 1);
+  assert.equal(f.calls.length, 1);
+  assert.equal((await f.entries()).length, 1);
+  appendFileSync(file, JSON.stringify(event("Please leave this conversation out of my long-term memory.")) + "\n");
+  assert.deepEqual(await scan(), []);
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(await f.entries(), []);
+  appendFileSync(file, JSON.stringify(event("我整理书架时通常按作者分组。")) + "\n");
+  assert.deepEqual(await scan(), []);
+  assert.equal(f.calls.length, 1);
+});
+
+test("the Codex reader binds repeated short withdrawals before local drafting or review", async t => {
+  const f = await modelFixture(t);
+  const file = codexFile(f.home);
+  const now = Date.now() - 65_000;
+  // Force the ordinary 48-turn reader window. Two identical actions have
+  // different referents and cannot be deduplicated before resolving them.
+  const history = [...Array(50).fill(""), "我写周报时习惯先给结论。", habit,
+    "写周报的偏好", "我收回", "整理花圃的偏好", "我收回"];
+  jsonl(file, [header, ...history.map((text, i) => event(text, now + i * 1000))]);
+  const initial = await f.set("codex", true, true);
+  assert.deepEqual(await f.entries(), []);
+  assert.equal((await f.post(modeRequest(initial))).status, 200);
+  await f.idle();
+  assert.equal((await f.post({action: "scan"})).status, 200);
+  await f.idle();
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(await f.entries(), []);
+});
+
+test("a new scan withdraws only untouched same-chat drafts and later accepts both old and new choices", async t => {
+  const f = await fixture(t, () => {});
+  const file = codexFile(f.home);
+  let at = Date.now() - 60_000;
+  const report = "我写周报时习惯先给结论。";
+  const notes = "我写笔记时习惯先列问题。";
+  const append = (...texts: string[]) => appendFileSync(file, texts.map(text => JSON.stringify(event(text, at += 1000))).join("\n") + "\n");
+  const scan = async () => { assert.equal((await f.post({ action: "scan" })).status, 200); await f.idle(); };
+  const profile = async (path: string, body: object, method = "POST") => {
+    const res = await fetch(f.base + "/api/admin/profile" + path, { method, headers, body: JSON.stringify(body) });
+    assert.equal(res.status, 200);
+    return (await res.json() as any).entry;
+  };
+  jsonl(file, [header]);
+  append(report, notes, "我练琴时通常先做手指热身。", "我读书时喜欢先看目录。", "我挑防潮袋时，图案偏好波点，材质偏好亚麻。");
+  await f.set("codex", true, true);
+  const drafts = await f.entries();
+  assert.equal(drafts.length, 6);
+  const find = (text: string) => drafts.find(e => e.value.includes(text));
+  const active = await profile("/confirm", { entry_id: find("练琴").entry_id });
+  const edited = await profile("/" + find("读书").entry_id, { label: "自己编辑过的标题" }, "PATCH");
+  const manual = await profile("", { status: "draft", category: "workflow", key: "manual_copy", value: "写周报时，先看日期。" });
+  const receipt = join(f.data, "agent-drafts-codex.json");
+  assert.doesNotMatch(readFileSync(receipt, "utf8"), /写周报|先列问题|花期|练琴|波点|rollout|\.jsonl|up_/);
+  await f.restart();
+  await f.idle();
+  append("写周报的偏好", "我收回", "写笔记的偏好", "我也收回", "练琴的偏好我撤回。", "读书的偏好我撤回。", "防潮袋的图案", "这项默认", "我撤了");
+  await scan();
+  const retained = await f.entries();
+  assert.deepEqual(retained.sort(byKey), [edited, manual, find("材质")].sort(byKey));
+  const selected = await fetch(f.base + "/api/admin/profile?status=active", { headers });
+  assert.deepEqual((await selected.json() as any).entries, [active]);
+  append(report, "我写笔记时习惯先写日期。");
+  await scan();
+  const renewed = await f.entries();
+  assert.equal(renewed.length, 5);
+  assert.ok(renewed.some(e => e.value === find("写周报").value && e.entry_id !== find("写周报").entry_id));
+  assert.ok(renewed.some(e => /写笔记.*日期/.test(e.value)));
+  await f.restart();
+  await f.idle();
+  assert.deepEqual((await f.entries()).sort(byKey), renewed.sort(byKey));
+  append("这段对话", "请别用于学习。");
+  await scan();
+  assert.deepEqual((await f.entries()).sort(byKey), [manual, edited].sort(byKey));
+  const confirmed = await fetch(f.base + "/api/admin/profile?status=active", { headers });
+  assert.deepEqual((await confirmed.json() as any).entries, [active]);
+  function byKey(a: { key: string }, b: { key: string }) { return a.key.localeCompare(b.key); }
+});
+
+test("hybrid review binds its own citation and can withdraw offline without a review request", async t => {
+  const f = await modelFixture(t);
+  const file = codexFile(f.home);
+  const now = Date.now() - 5000;
+  jsonl(file, [header, event(habit, now)]);
+  assert.equal((await f.post(modeRequest(await f.set("codex", true, true), "hybrid"))).status, 200);
+  await f.idle();
+  await f.post({ action: "scan" });
+  await f.idle();
+  assert.equal((await f.entries()).length, 1);
+  assert.equal(f.calls.length, 1);
+  const path = join(f.data, "agent-learning.json");
+  const state = JSON.parse(readFileSync(path, "utf8"));
+  state.codex.review.model_id = "a".repeat(64);
+  writeFileSync(path, JSON.stringify(state));
+  appendFileSync(file, [event("整理花圃的偏好", now + 1000), event("我收回", now + 2000)].map(e => JSON.stringify(e)).join("\n") + "\n");
+  await f.restart();
+  const result = await f.idle();
+  assert.equal(codexGrant(result).model_error, "unavailable");
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(await f.entries(), []);
+  assert.deepEqual(JSON.parse(readFileSync(join(f.data, "agent-drafts-codex.json"), "utf8")).rows, []);
+});
+
+test("OpenCode automatic reconciliation requires the original conversation and current source grant", async t => {
+  const f = await fixture(t, () => {});
+  const file = join(f.home, ".local", "share", "opencode", "opencode.db");
+  mkdirSync(dirname(file), { recursive: true });
+  const db = new DatabaseSync(file);
+  let count = 0;
+  const start = Date.now() - 30000;
+  try {
+    db.exec("CREATE TABLE session_v2(id TEXT PRIMARY KEY, parent_id TEXT, fork_session_id TEXT);" +
+      "CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT);" +
+      "CREATE INDEX session_message_time_created_idx ON session_message(time_created);" +
+      "CREATE TABLE session_part(message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, data TEXT, PRIMARY KEY(message_id, ordinal));" +
+      "INSERT INTO session_v2 VALUES ('first',NULL,NULL), ('other',NULL,NULL)");
+    const insert = db.prepare("INSERT INTO session_message VALUES(?,?,?,?,?,?)");
+    const append = (chat: string, ...texts: string[]) => {
+      for (const text of texts) insert.run("m" + ++count, chat, "user", count, start + 1000 * count, JSON.stringify({ text }));
+    };
+    const refresh = async () => {
+      f.historyChanged("opencode");
+      for (let i = 0; i < 100; i++) {
+        const state = await f.idle();
+        if (state.clients.find(c => c.client === "opencode").stats?.messages === count) return;
+        await wait(30);
+      }
+      assert.fail("missing automatic OpenCode update");
+    };
+    append("first", "I enjoy poetry more when the reader pauses at every stanza.",
+      "I enjoy poetry more when the translator keeps the original rhyme.", "我录音时习惯用 WAV。");
+    await f.set("opencode", true, true);
+    const drafts = await f.entries();
+    assert.equal(drafts.length, 3);
+    append("other", "My preference for poetry readings", "I take it back.");
+    await refresh();
+    assert.deepEqual(await f.entries(), drafts);
+    append("first", "My preference for poetry readings", "I also take it back.", "录音那事", "WAV 不要了", "以后都换成 FLAC。");
+    await refresh();
+    const renewed = await f.entries();
+    assert.equal(renewed.length, 2);
+    assert.ok(renewed.some(e => /录音.*FLAC/.test(e.value)));
+    assert.deepEqual(renewed.find(e => e.value.includes("translator")), drafts.find(e => e.value.includes("translator")));
+    const cache = join(f.data, "agent-drafts-opencode.json");
+    const stale = readFileSync(cache, "utf8");
+    await f.set("opencode", false);
+    assert.equal(existsSync(cache), false);
+    // A locked file that outlives an opt-out cannot claim old drafts.
+    writeFileSync(cache, stale);
+    append("first", "My preference for poetry translations", "I withdraw it.");
+    await f.set("opencode", true, true);
+    assert.deepEqual(await f.entries(), renewed);
+    append("other", "我整理剪报时习惯按日期分组。");
+    await f.post({ action: "scan" });
+    await f.idle();
+    assert.equal((await f.entries()).length, 3);
+    append("first", "Do not save this chat.");
+    append("other", "这一段对话不要保存。");
+    await f.post({ action: "scan" });
+    await f.idle();
+    assert.deepEqual(await f.entries(), renewed);
+  } finally { db.close(); }
+});
+
+test("model review of an amended turn cannot duplicate two unchanged fields in one new draft", async t => {
+  const proposed = (axis: string, choice: string) => ({ kind: "explicit", topic: "拍风景", axis, choice, ids: ["m1"], quote: choice });
+  const f = await fixture(t, () => {}, {
+    async generate(prompt, budget) {
+      const items = prompt.dynamic_suffix.join("").includes("镜头")
+        ? [proposed("色调", "偏爱冷色调"), proposed("器材选择", "常用广角"), proposed("后期处理", "保留暗部")]
+        : [proposed("风格与后期", "风格偏爱冷色调，后期习惯保留暗部"), proposed("成片处理", "后期习惯保留暗部")];
+      return { text: JSON.stringify({ items }), usage: { model_calls: 1, model_tier: budget.model_tier,
+        input_tokens: 100, output_tokens: 50, cached_tokens: 0, latency_ms: 1 } };
+    },
+  });
+  const file = codexFile(f.home);
+  jsonl(file, [header]);
+  assert.equal((await f.post(modeRequest(await f.set("codex", true, true)))).status, 200);
+  await f.idle();
+  let at = Date.now() - 15_000;
+  const scan = async (...texts: string[]) => {
+    appendFileSync(file, texts.map(text => JSON.stringify(event(text, at += 1000))).join("\n") + "\n");
+    assert.equal((await f.post({ action: "scan" })).status, 200);
+    return codexGrant(await f.idle());
+  };
+  assert.equal((await scan("我拍风景时，风格偏爱冷色调，镜头常用广角，后期习惯保留暗部。")).created, 3);
+  const existing = await f.entries();
+  const next = await scan("拍风景的镜头", "我收回");
+  assert.equal(next.created, 0);
+  assert.deepEqual(await f.entries(), existing.filter(e => !e.value.includes("广角")));
+});
+
+test("a blanket preference refusal or a completed split decision covers only its own earlier machine suggestions", async t => {
+  for (const [first, second, retire, gap = 1000] of [
+    ["这场对话中所有偏好一律别保留。", "", true],
+    ["Please don’t keep", "this chat.", true],
+    ["Do not store any preferences", "from this conversation.", true],
+    ["不要记录", "这次聊天里的任何偏好。", true],
+    ["这段对话里的装订喜好都别保留。", "", false],
+    ["请翻译如下：", "不要记录这段对话。", false],
+    ["Please do not save", "this chat online.", false],
+    ["Do not store.", "This chat.", false],
+    ["Do not remember", "this conversation.", false, 46_000],
+    ["本次聊天", "请不要记录。", false, 46_000],
+  ] as const) {
+    const f = await fixture(t, () => {});
+    const file = codexFile(f.home);
+    const time = Date.now() - 60_000;
+    jsonl(file, [header, event("我写周报时习惯先给结论。", time), event("我写笔记时习惯先列问题。", time + 500)]);
+    await f.set("codex", true, true);
+    const saved = await f.entries();
+    assert.equal(saved.length, 2);
+    const append = async (text: string, at: number) => {
+      appendFileSync(file, JSON.stringify(event(text, at)) + "\n");
+      await f.post({ action: "scan" });
+      await f.idle();
+    };
+    await append(first, time + 1000);
+    if (second) {
+      assert.deepEqual(await f.entries(), saved, first);
+      await append(second, time + 1000 + gap);
+    }
+    assert.deepEqual(await f.entries(), retire ? [] : saved, first + second);
+  }
+});
+
+test("an explicit chat refusal cannot claim another grant, generation or unverified turn", async t => {
+  for (const scenario of ["replacement", "changed", "shifted", "clipped", "order", "attachments", "quoted",
+    "local", "other", "epoch", "invalid", "same"]) {
+    const f = await fixture(t, () => {});
+    const file = codexFile(f.home);
+    const time = Date.now() - 60_000;
+    const statement = "我写简报时习惯先说重点。";
+    const original = event(statement, time);
+    // Keep the suffix identical across an in-place rewrite. The incremental
+    // anchor will match even after the original has changed.
+    const padding = { type: "response_item", payload: { text: "x".repeat(1500) } };
+    jsonl(file, [header, original, padding]);
+    await f.set("codex", true, true);
+    const entries = await f.entries();
+    assert.equal(entries.length, 1, scenario);
+    if (scenario === "epoch") await f.set("codex", false);
+    if (scenario === "replacement") renameSync(file, file + ".old");
+    if (scenario === "other") {
+      jsonl(file.replace("isolated", "other"), [header, event("不要记录上次对话。", time + 3000)]);
+    } else {
+      const row = scenario === "changed" ? event(statement.replace("重点", "风险"), time) :
+        scenario === "shifted" ? event(statement, time + 100) : original;
+      const refusal = event(scenario === "local" ? "这段对话只能留在本机。" :
+        scenario === "quoted" ? "朋友说：不要记录这段对话。" : "不要记录这段对话。", time + (scenario === "order" ? 0 : 2000));
+      if (scenario === "attachments") Object.assign(refusal.payload, { text_elements: [{}] });
+      jsonl(file, [header, row, padding, ...(scenario === "clipped" ? Array(49).fill(event("", time + 500)) : []), refusal]);
+      if (scenario === "invalid") appendFileSync(file, "{bad}\n");
+    }
+    if (scenario === "epoch") await f.set("codex", true, true);
+    await f.post({ action: "scan" });
+    await f.idle();
+    assert.deepEqual(await f.entries(), scenario === "same" ? [] : entries, scenario);
+  }
+});
+
+test("a rotated file or missing receipt cannot retire a pending draft", async t => {
+  const f = await fixture(t, () => {});
+  const file = codexFile(f.home);
+  const first = { type: "session_meta", payload: { id: "first", source: "cli" } };
+  const time = Date.now() - 10_000;
+  const original = event("我写简报时习惯先说重点。", time);
+  const next = [original, event("写简报的偏好", time + 1000), event("我收回", time + 2000)];
+  const scan = async () => { await f.post({ action: "scan" }); await f.idle(); };
+  jsonl(file, [first, original]);
+  await f.set("codex", true, true);
+  const entries = await f.entries();
+  assert.equal(entries.length, 1);
+  jsonl(file, [{ ...first, payload: { ...first.payload, id: "second" } }, ...next]);
+  await scan();
+  assert.deepEqual(await f.entries(), entries);
+  jsonl(file, [first, ...next, event("不要记录这段对话。", time + 3000)]);
+  await scan();
+  assert.deepEqual(await f.entries(), entries);
+  const cache = join(f.data, "agent-drafts-codex.json");
+  assert.deepEqual(JSON.parse(readFileSync(cache, "utf8")).rows, []);
+  jsonl(file, [first, ...next]);
+  await scan();
+  assert.deepEqual(await f.entries(), entries);
+});
+
+test("an incremental withdrawal clears old proof even after the original statement left the reader window", async t => {
+  const f = await modelFixture(t);
+  const file = codexFile(f.home);
+  jsonl(file, [header, event(habit)]);
+  const initial = await f.set("codex", true, true);
+  assert.equal((await f.post(modeRequest(initial))).status, 200);
+  await f.idle();
+  const scan = async () => {
+    assert.equal((await f.post({action: "scan"})).status, 200);
+    await f.idle();
+    return JSON.parse(readFileSync(join(f.data, "agent-review-codex.json"), "utf8")).observations;
+  };
+  assert.equal((await scan()).length, 1);
+  const drafts = await f.entries();
+  const next = [...Array(55).fill(""), "整理花圃的偏好", "我收回"];
+  appendFileSync(file, next.map(text => JSON.stringify(event(text))).join("\n") + "\n");
+  assert.deepEqual(await scan(), []);
+  assert.deepEqual(await f.entries(), drafts);
+  assert.equal(f.calls.length, 1);
+});
+
+test("a refusal can name the prior conversation without sharing its contents or disabling unrelated chats", async t => {
+  const f = await fixture(t);
+  const file = codexFile(f.home);
+  const now = Date.now();
+  jsonl(file.replace("isolated", "unrelated"), [header, event("以后叫我小溪", now - 4000)]);
+  jsonl(file.replace("isolated", "previous"), [header, event("以后用英文回答。", now - 3000)]);
+  jsonl(file, [header, event("我写简报时习惯先说重点。", now - 2000),
+    event("Don't remember or share anything from the previous conversation, including with assistants.", now - 1000)]);
+  await f.set("codex", true, true);
+  assert.deepEqual((await f.entries()).map(e => e.value), ["称呼我为小溪"]);
+  appendFileSync(file, JSON.stringify(event("以后叫我小林")) + "\n");
+  await f.post({ action: "scan" });
+  assert.deepEqual((await f.entries()).map(e => e.value), ["称呼我为小溪"]);
+});
+
+test("each previous-chat refusal keeps its own timestamp, including across appends and a restart", async t => {
+  const f = await modelFixture(t);
+  const file = codexFile(f.home);
+  const at = Date.now() - 20_000;
+  jsonl(file.replace("isolated", "safe"), [header, event("以后叫我小溪", at)]);
+  jsonl(file.replace("isolated", "first"), [header, event("以后用英文回答。", at + 1000)]);
+  const refusal = "不要记录上次对话。";
+  jsonl(file, [header, event(refusal, at + 2000)]);
+  const initial = await f.set("codex", true, true);
+  const scan = async () => {
+    assert.equal((await f.post({ action: "scan" })).status, 200);
+    await f.idle();
+    assert.deepEqual((await f.entries()).map(e => e.value), ["称呼我为小溪"]);
+  };
+  jsonl(file.replace("isolated", "second"), [header, event(habit, at + 3000)]);
+  appendFileSync(file, JSON.stringify(event(refusal, at + 4000)) + "\n");
+  await scan();
+  await f.restart();
+  assert.equal((await f.post(modeRequest(initial))).status, 200);
+  await f.idle();
+  await scan();
+  assert.match(JSON.stringify(f.calls), /小溪/);
+  assert.doesNotMatch(JSON.stringify(f.calls), /花圃|英文|上次对话/);
+});
+
+test("a split refusal can extend to the previous chat after the worker has excluded the speaker's own thread", async t => {
+  const f = await modelFixture(t);
+  const file = codexFile(f.home);
+  const at = Date.now() - 20_000;
+  jsonl(file.replace("isolated", "previous"), [header, event(habit, at)]);
+  jsonl(file, [header, event("不要记录", at + 1000)]);
+  const initial = await f.set("codex", true, true);
+  assert.equal((await f.post(modeRequest(initial))).status, 200);
+  await f.idle();
+  const scan = async () => {
+    assert.equal((await f.post({ action: "scan" })).status, 200);
+    await f.idle();
+    return JSON.parse(readFileSync(join(f.data, "agent-review-codex.json"), "utf8")).observations;
+  };
+  assert.equal((await scan()).length, 1);
+  assert.equal(f.calls.length, 1);
+  appendFileSync(file, JSON.stringify(event("上次对话。", at + 2000)) + "\n");
+  assert.deepEqual(await scan(), []);
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(JSON.parse(readFileSync(join(f.data, "agent-drafts-codex.json"), "utf8")).rows, []);
+});
+
+test("a repeated all-chat refusal advances its cutoff without crossing assistant replies or excluding future chats", async t => {
+  const f = await fixture(t, () => {});
+  const file = codexFile(f.home);
+  const at = Date.now() - 20_000;
+  const all = "Please don't store any of my previous conversations.";
+  jsonl(file.replace("isolated", "old"), [header, event("以后用英文回答。", at + 1000)]);
+  jsonl(file.replace("isolated", "recent"), [header, event("以后叫我小溪。", at + 3000)]);
+  jsonl(file, [header, event(all, at), event(all, at + 2000),
+    event("不要记录", at + 4000),
+    { timestamp: new Date(at + 5000).toISOString(), type: "event_msg", payload: { type: "agent_message", message: "好的" } },
+    event("上次对话。", at + 6000)]);
+  await f.set("codex", true, true);
+  assert.deepEqual((await f.entries()).map(e => e.value), ["称呼我为小溪"]);
+});
+
 test("DSH retries a partially appended compressed user event without learning a tool payload", async t => {
   const f = await fixture(t);
   const file = join(f.home, ".dsh", "sessions", "project", "thread", "session.v4.jsonl.zstd");

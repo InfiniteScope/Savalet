@@ -14,9 +14,11 @@ export {
   type FormatOutlineOptions,
 } from "./outline.ts";
 export { createMockSavaletdClient, type MockDataset } from "./mock-client.ts";
+export { createLocalKnowledgeClient } from "./knowledge-client.ts";
 export {
   createHttpSavaletdClient,
   IpcClientError,
+  ipcDenialCode,
   type HttpSavaletdClientOptions,
 } from "./http-client.ts";
 export {

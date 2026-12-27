@@ -2,6 +2,8 @@ import type { ToolCall, ToolResult } from "@savalet/contracts";
 import { redactText, redactToolResult } from "@savalet/policy-core";
 import { MAX_AGENT_OBSERVATION_CHARS, isRecord, safeLabel } from "../shared.ts";
 
+export const FULL_READ_LABEL = "工作区、路径、全文 ";
+
 export function isPatchTool(name: string): boolean {
   return name === "research.patch_note" || name === "local_notes.patch";
 }
@@ -53,11 +55,12 @@ function compactObservationContent(toolName: string, rawContent: Record<string, 
 export function formatToolObservation(call: ToolCall, rawResult: ToolResult, compact = false): string {
   const result = redactToolResult(rawResult);
   if (compact && result.status === "success" && !result.truncated && !result.content.truncated &&
-      !result.evidence_ids.length && !result.next_cursor && result.content.source === undefined) {
+      !result.evidence_ids.length && !result.next_cursor && !result.content.next_cursor && result.content.source === undefined) {
     const { workspace_id, rel_path, start_line, end_line, total_lines, content } = result.content;
     if (call.tool_name === "workspace.read_file" && start_line === 1 && (result.content.start_column ?? 1) === 1 &&
-        end_line === total_lines && typeof content === "string") {
-      const full = "工作区、路径、全文 " + JSON.stringify([workspace_id, rel_path, content]);
+        typeof total_lines === "number" && end_line === total_lines && typeof content === "string" &&
+        total_lines === content.split("\n").length) {
+      const full = FULL_READ_LABEL + JSON.stringify([workspace_id, rel_path, content]);
       if (full.length <= MAX_AGENT_OBSERVATION_CHARS) return full;
     }
   }

@@ -222,7 +222,7 @@ export function createPatchTool(
     name: RESEARCH_PATCH_TOOL,
     action: "note.write",
     description:
-      "精确修订本地授权可写工作区中已存在的笔记、纯文本源码或数据文件（按 target_text 唯一匹配替换）。调用前请先读取目标文件确保 target_text 准确无误；受控写入模式会返回 Diff 供主人确认并自动备份原文件。",
+      "仅精确修订已授权工作区中已存在的纯文本笔记、源码或数据文件，禁止 Office、PDF 等二进制文件。先读原文，按 target_text 唯一匹配替换。受控写入模式会返回 Diff 供主人确认并自动备份原文件。",
     parameters,
     validate: validateArgs(parameters),
     resolveTarget: (args) => {

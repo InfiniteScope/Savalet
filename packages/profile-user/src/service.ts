@@ -1,8 +1,12 @@
 import { behaviorChange, behaviorSuggestions, excludedFeedback, observeStyle, repeatsPriorChoice } from "./behavior.ts";
+import { personalStatements, standaloneAssignment } from "./conversation-analyzer.ts";
+import { eligibleConversations, former, lastingChoice, ownMessage, preservesChoice, retractsChoice, safeHistoryText, safeLocalTurn, stagedVoice, temporaryChoice } from "./preference-evidence.ts";
+import { externalOptOut } from "./external-opt-out.mjs";
 import { changeScenarios, isStoredScenario, matchScenario, resolveScenario, scenarioList, type ScenarioChange, type StoredScenario } from "./scenarios.ts";
 import { mineScenarios, summarizeScenarioDocuments, type MinedScenario, type ScenarioDocumentStats } from "./scenario-mining.ts";
 import { isScenarioLearning, moveSuggestedDrafts, refreshProposals, reviewableScenarios, settleProposals, type ScenarioLearning } from "./scenario-review.ts";
 import type { ConversationProfileSource, ScopedUserProfileExport } from "./index.ts";
+import { isHistoryDraftBatch, type HistoryDraftBatch } from "./history-drafts.ts";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
@@ -49,7 +53,6 @@ import {
   hasPotentialPreferenceCue,
   isInterrogativeQuestion,
   isTemporaryPreference,
-  parsePersonalStatement,
 } from "./conversation-analyzer.ts";
 import { isLesson, projectStatement } from "./lessons.ts";
 import { isCurrentInterest } from "./interests.ts";
@@ -663,7 +666,19 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
     return entry;
   });
 
-  // All changes below replace the entries array. Keep the entire read/modify/write
+  // A local routine and its model review can use different keys. Compare
+  // only the full scoped wording after removing a leading habit marker.
+  // Keep the original entry, including any review decision and evidence.
+  function externalRoutine(value: string): string | undefined {
+    const text = value.normalize("NFKC").trim().replace(/[。.!！]+$/, "");
+    const parts = /^([^,]{2,64}(?:时|前|后)),\s*(.+)$/.exec(text) ??
+      /^((?:for|before|after|during|when(?:ever)?|while|in|on) [^,]{2,64}),\s*(.+)$/i.exec(text);
+    if (!parts) return;
+    const action = parts[2]!.replace(/^我?(?:一直|通常|总是|一般|平时|一向|习惯于?|每次)(?:都会|会|都)?(?=.{2})|^I (?:(?:always|usually|normally|typically) )?/i, "");
+    return parts[1] + "," + action.replace(/[, ]+(?=再|然后|接着|随后|最后)/g, "");
+  }
+
+  // All changes below replace the entries array.
   // inside a single lock for a group of drafts, including the last consent check.
   const saveDrafts = serialized(async (
     ctx,
@@ -671,9 +686,26 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
     changedOnly: boolean,
     canLearn?: () => boolean,
     mined?: readonly MinedScenario[],
+    batch?: HistoryDraftBatch,
   ) => {
     const previous = await ensureLoaded();
     if (canLearn && !canLearn()) return [];
+    // A withdrawal is neither a rejection nor approval of a replacement.
+    // Compare the evidence and original draft again *inside* the lock so
+    // edits, pins and concurrent review decisions always take precedence.
+    if (batch?.reconsider.size) {
+      const retained = previous.filter(entry => {
+        if (entry.user_id !== ctx.viewer.user_id || entry.status !== "draft" || entry.origin !== "inferred" ||
+            entry.pinned || entry.created_at !== entry.updated_at || entry.observation_count !== 1 ||
+            entry.evidence.source_session_id !== batch.source || entry.session_ids?.length !== 1 ||
+            entry.session_ids[0] !== batch.source || entry.scope !== "global" && !isDomainScope(entry.scope) ||
+            !batch.withdraw(entry)) return true;
+        assertProfilePolicy(ctx, "profile.user.write", entry.scope);
+        ensureScopeVisible(ctx, entry.scope);
+        return false;
+      });
+      if (retained.length !== previous.length) entries = retained;
+    }
     const created: UserProfileEntry[] = [];
     const custom = scenarios.filter(s => s.user_id === ctx.viewer.user_id).map(s => ({ ...s, custom: true }));
     const overridden = new Set(custom.map(s => s.scope));
@@ -691,8 +723,17 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       if (match && entries?.some(e => e.user_id === ctx.viewer.user_id && e.scope !== match.scope &&
           (e.scope === "global" || e.scope === original.scope) && e.key === input.key &&
           e.value === normalizeValue(input.value))) continue;
-      if (ctx.session_id === "mcp:local-history" && entries?.some(e =>
-        e.user_id === ctx.viewer.user_id && e.scope === input.scope && e.value === input.value)) continue;
+      if (ctx.session_id === "mcp:local-history") {
+        if (batch?.redundant(original, input.scope, entries ?? previous)) continue;
+        const routine = externalRoutine(input.value);
+        if (entries?.some(e => e.user_id === ctx.viewer.user_id && e.scope === input.scope &&
+            (e.value === input.value || routine && e.category === input.category &&
+              e.evidence.source_session_id === input.source_session_id && externalRoutine(e.value) === routine))) continue;
+        // A removed rejected entry can still have a permanent tombstone.
+        // Short methods may not have enough tokens for fuzzy matching.
+        if (routine && tombstones.some(t => t.scope === input.scope && t.category === input.category &&
+            t.source_value && externalRoutine(t.source_value) === routine)) continue;
+      }
       // Older catalogs assigned these observations to a guessed domain. Moving
       // new observations to global must not duplicate or revive reviewed items.
       if (input.source_session_id === "knowledge_synthesis" && input.scope === "global" &&
@@ -702,7 +743,10 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       const before = entries;
       try {
         const entry = applyUpsert(ctx, input, true);
-        if (entry.status === "draft" && !entry.pinned && (!changedOnly || entries !== before)) created.push(entry);
+        if (entry.status === "draft" && !entry.pinned && (!changedOnly || entries !== before)) {
+          created.push(entry);
+          if (batch && !before?.some(e => e.entry_id === entry.entry_id)) batch.inserted(original, entry);
+        }
       } catch (error) {
         if (!(error instanceof UserProfileError && error.code === "VALIDATION_ERROR")) throw error;
       }
@@ -1670,10 +1714,11 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
   ): Promise<UserProfileEntry[]> {
     assertProfilePolicy(ctx, "profile.user.write");
     if (options?.canLearn?.() === false || typeof conversationSnippet !== "string") return [];
-    const conversation = conversationSnippet.trim();
+    const raw = conversationSnippet.trim();
     // Never discard a trailing qualification or opt-out by learning a truncated prefix.
-    if (!conversation || conversation.length > MAX_CONVERSATION_CHARS || redactText(conversation) !== conversation ||
-        isTemporaryPreference(conversation) || excludedFeedback(conversation)) return [];
+    if (!raw || raw.length > MAX_CONVERSATION_CHARS || redactText(raw) !== raw || externalOptOut(raw) || !safeLocalTurn(raw)) return [];
+    const conversation = ownMessage(raw);
+    if (!conversation) return [];
     const rawWorkspaceId = ctx.location?.workspace_id?.trim() ?? "";
     const privateWorkspace = rawWorkspaceId && !/^(?:blog-public|ws[:_]blog_public)$/.test(rawWorkspaceId);
     const workspaceScope = privateWorkspace
@@ -1696,12 +1741,15 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       .filter((s) => s.length > 0)
       .join(" ");
 
-    const declared = parsePersonalStatement(conversation);
+    if (stagedVoice(conversation, recentTurns.findLast(t => t.role === "user")?.content)) return [];
+    const declared = personalStatements(conversation);
+    if (!declared.length && (isTemporaryPreference(conversation) || excludedFeedback(conversation) ||
+        retractsChoice(conversation) || former.test(conversation))) return [];
     const current = { text: conversation, answer: isFollowUp ? recentTurns.at(-1)?.content ?? "" : "", id: ctx.session_id };
-    const cue = !declared && !projectOnly ? observeStyle(current.text, current.answer) : undefined;
+    const cue = !declared.length && !projectOnly ? observeStyle(current.text, current.answer) : undefined;
     let history: readonly ConversationProfileSource[] = [];
     if (cue && cue.kind !== "habit" && recentHistory) {
-      history = await recentHistory();
+      history = eligibleConversations(await recentHistory());
       if (workspaceScope) {
         // A partition id is not necessarily a workspace id. Only the server
         // can bind a previous conversation to the selected profile scope.
@@ -1717,7 +1765,8 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
     }
     const behavior = cue ? behaviorSuggestions(history, current) : undefined;
     if (behavior?.handled && !behavior.drafts.length) return [];
-    const personal = declared ?? behavior?.drafts[0];
+    const personal = declared[0] ?? behavior?.drafts[0];
+    if (!personal && standaloneAssignment(conversation)) return [];
     if (!personal && (isInterrogativeQuestion(conversation) || repeatsPriorChoice(conversation) ||
         /我可能喜欢|你觉得我|你猜我|我是不是/.test(conversation) ||
         !hasPotentialPreferenceCue(conversation, isFollowUp))) return [];
@@ -1727,11 +1776,15 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       const seen = new Set<string>();
       const inputs: UpsertProfileInput[] = [];
       for (const candidate of candidates.slice(0, MAX_DRAFTS_PER_EXTRACTION)) {
+        // A situation-specific name cannot become an unconditional alias.
+        if (candidate.category === "terminology" &&
+            /(?:时|时候|的话|场合|情况下)[，,]\s*我(?:一般|习惯|喜欢|通常|平时)?(?:把|将)/u.test(candidate.excerpt ?? conversation)) continue;
         let scope = workspaceScope ?? fallbackInferredDomain;
         if (!options?.partition_id && !projectOnly &&
             (candidate.category === "terminology" || candidate.category === "domain_context")) {
           scope = "global";
-        } else if (!workspaceScope && candidate.scope && isDomainScope(candidate.scope)) {
+        } else if (!workspaceScope && candidate.scope && (isDomainScope(candidate.scope) ||
+            (declared.length > 1 && candidate.scope === "global"))) {
           scope = candidate.scope;
         }
         const dedupeKey = `${scope}::${candidate.key}`;
@@ -1742,20 +1795,39 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
           ...(candidate.label ? { label: candidate.label } : {}),
           value: candidate.value, origin: "inferred", confidence: candidate.confidence,
           source_session_id: behavior?.handled ? "conversation_synthesis" : ctx.session_id,
-          excerpt: behavior?.handled || (candidate.excerpt && conversation.includes(candidate.excerpt))
-            ? candidate.excerpt : conversation.slice(0, MAX_EXCERPT_CHARS),
+          excerpt: candidate.excerpt || "来自本轮对话的选择",
           ...(behavior?.handled ? { observation_count: candidate.observation_count, session_ids: candidate.session_ids } : {}),
           ...(candidate.meta ? { meta: candidate.meta } : {}),
         });
       }
       return inputs.length ? saveDrafts(ctx, inputs, !!options?.defer, options?.canLearn) : Promise.resolve([]);
     };
-    if (personal) return save([personal]);
+    // The free-form routine parser can consume an independent "我把 X
+    // 叫做 Y" as the action of the preceding clause. Keep the whole-turn
+    // exclusions and require an explicit self-report before splitting it.
+    if (declared.length && /我(?:一般|习惯|喜欢|通常|平时)?(?:把|将)/u.test(conversation)) {
+      const eligibleTerms = extractCanonicalDialogueDrafts(conversation, contextText, isFollowUp, { allowFreeform: false })
+        .filter(c => c.category === "terminology");
+      if (eligibleTerms.length) {
+        const terms: CandidateDraft[] = [];
+        const rest = conversation.replace(/(?:^|(?<=[，,。；;]))\s*我(?:一般|习惯|喜欢|通常|平时)?(?:把|将)[^，,。；;！？?\n]+/gu,
+          (clause, offset: number) => {
+            if (/(?:时|时候|的话|场合|情况下)[，,]$/u.test(conversation.slice(0, offset))) return clause;
+            const term = extractCanonicalDialogueDrafts(clause.trim(), "", false, { allowFreeform: false })
+              .find(c => c.category === "terminology" && eligibleTerms.some(t => t.key === c.key && t.value === c.value));
+            if (!term) return clause;
+            terms.push(term);
+            return "";
+          }).replace(/^[，,。；;\s]+|[，,。；;\s]+$/gu, "");
+        if (terms.length && rest) return save([...terms, ...extractCanonicalDialogueDrafts(rest, contextText, isFollowUp)]);
+      }
+    }
+    if (personal) return save(declared.length ? declared : [personal]);
     const rules = extractCanonicalDialogueDrafts(conversation, contextText, isFollowUp);
     const local = rules.filter(c => c.category === "terminology" || c.category === "domain_context" ||
       (c.meta?.dimension && !/(?:除非|例外|如果|仅限|但是|有时)/.test(conversation) &&
         (isFollowUp || /以后|今后|默认|平时|我(?:希望|喜欢|偏好|习惯)|优先|总是/.test(c.excerpt))));
-    if (!deps.llm) return save(rules);
+    if (!deps.llm || !safeHistoryText(conversation, MAX_CONVERSATION_CHARS)) return save(rules);
     if (local.length && local.length === rules.length) return save(local);
 
     const infer = async (): Promise<CandidateDraft[]> => {
@@ -1778,9 +1850,21 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
         const response = await deps.llm.generate(envelope, { ...EXTRACTION_BUDGET });
         const result = parseDraftCandidates(response.text);
         if (result.parsed) {
-          return result.candidates.filter(item =>
-            !isInterrogativeQuestion(item.value) && item.excerpt.trim().length > 0 &&
-            conversation.includes(item.excerpt.trim()) && !local.some(c => c.key === item.key) && !overlapsAxis(item, local));
+          return result.candidates.flatMap(item => {
+            if (isInterrogativeQuestion(item.value) || !safeHistoryText(item.value, MAX_VALUE_CHARS) ||
+                local.some(c => c.key === item.key) || overlapsAxis(item, local)) return [];
+            const proof = item.excerpt.trim();
+            const sentence = conversation.split(/[。；;！!]/).find(s => proof && s.includes(proof.replace(/[。！!]+$/, "")));
+            if (!sentence || standaloneAssignment(sentence)) return [];
+            // Keep a leading condition even if a summarizer omitted it.
+            const guard = /^(?:如果|只有|仅在|除非)[^，,]{2,36}[，,]/.exec(sentence)?.[0];
+            const value = guard && !item.value.includes(guard) ? guard + item.value : item.value;
+            if (!preservesChoice(conversation, proof, value)) return [];
+            // Scope and internal metadata are controlled locally. Model output
+            // can suggest wording only for its own verified user utterance.
+            return [{ category: item.category, key: item.key, value, confidence: Math.min(item.confidence, 0.72),
+              excerpt: "本人在对话中表达了具体选择" }];
+          });
         }
       } catch {
         // Use the local fallback when a model is offline or returns malformed JSON.
@@ -1815,7 +1899,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
         !src.visibility.startsWith("blog-public") &&
         isVisibleScope(ctx, src.visibility),
     );
-    const conversations: readonly ConversationProfileSource[] = Array.isArray(options?.conversations) ? options.conversations : [];
+    const conversations = Array.isArray(options?.conversations) ? eligibleConversations(options.conversations) : [];
     if (privateSources.length === 0 && conversations.length === 0) {
       // A complete empty snapshot invalidates proposals made before the last
       // catalog or chat was removed. An omitted/partial snapshot cannot do so.
@@ -1828,12 +1912,16 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
 
     const runLlmSynthesis = async (existingKeys: ReadonlySet<string>): Promise<CandidateDraft[]> => {
       if (!deps.llm) return [];
+      // This secondary summarizer has no per-turn chronology. Never let it
+      // restore a choice suppressed by the temporal rules above.
+      if (conversations.some(s => !s.partition_id && s.turns.some(t => t.role === "user" && retractsChoice(t.text)))) return [];
       // 文档统计由本机程序完成。只发送用户发言与避重键名。
       const utterances = conversations.filter(ses => !ses.partition_id).slice(0, 8).flatMap(ses => ses.turns
-        .filter(t => t.role === "user" && redactText(t.text) === t.text && !isTemporaryPreference(t.text) && !excludedFeedback(t.text) &&
-          !projectStatement(t.text) && !parsePersonalStatement(t.text) && !repeatsPriorChoice(t.text) && !observeStyle(t.text, ""))
+        .filter(t => t.role === "user" && safeHistoryText(t.text, 320) && !temporaryChoice.test(t.text) && !excludedFeedback(t.text) &&
+          !standaloneAssignment(t.text) && !retractsChoice(t.text) && !former.test(t.text) &&
+          !projectStatement(t.text) && !personalStatements(t.text).length && !repeatsPriorChoice(t.text) && !observeStyle(t.text, ""))
         .slice(-3)
-        .map(t => t.text.replace(/\s+/g, " ").trim().slice(0, 320))
+        .map(t => t.text.trim())
         .filter(Boolean));
       if (!utterances.length) return [];
       const persistedEntries = (await ensureLoaded()).filter(e => e.user_id === ctx.viewer.user_id);
@@ -1874,6 +1962,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
         dynamic_suffix: [`用户原话：\n${digest}`, "归纳后的用户画像 JSON："],
       };
       try {
+          if (options?.canLearn?.() === false) return [];
         const response = await deps.llm.generate(envelope, {
           ...EXTRACTION_BUDGET,
           max_input_tokens: 12_000,
@@ -1884,10 +1973,11 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
           return result.candidates
             .filter((item) => !isInterrogativeQuestion(item.value))
             .filter((item) => !existingKeys.has(item.key))
-            .filter(item => item.excerpt.trim().length > 0 &&
-              utterances.some(text => text.includes(item.excerpt.trim())))
+            .filter(item => safeHistoryText(item.value, MAX_VALUE_CHARS) &&
+              utterances.some(text => lastingChoice.test(text) && preservesChoice(text, item.excerpt.trim(), item.value)))
             .map(item => ({
-              ...item, source_session_id: "conversation_synthesis",
+              category: item.category, key: item.key, value: item.value, confidence: Math.min(item.confidence, 0.72),
+              excerpt: "本人在历史对话中表达了具体选择", source_session_id: "conversation_synthesis",
               scope: item.category === "terminology" || item.category === "domain_context"
                 ? "global" : classifyScenarioDomain(item.excerpt),
             }));
@@ -1960,13 +2050,14 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
     listTombstones,
     exportProfile,
     extractImplicitDrafts,
-    proposeFromLocalHistory(ctx, inputs, canLearn) {
-      if (ctx.session_id !== "mcp:local-history" || inputs.some(input =>
+    proposeFromLocalHistory(ctx, inputs, canLearn, batch) {
+      if (ctx.session_id !== "mcp:local-history" || batch && !isHistoryDraftBatch(batch) || inputs.some(input =>
           input.origin !== "inferred" || !input.source_session_id?.startsWith("agent:") ||
+          batch && batch.source !== input.source_session_id ||
           (input.scope !== "global" && !isDomainScope(input.scope)))) {
         throw new UserProfileError("SCOPE_FORBIDDEN", "外部对话只能提交待审建议");
       }
-      return saveDrafts(ctx, inputs, true, canLearn);
+      return saveDrafts(ctx, inputs, true, canLearn, undefined, batch);
     },
     synthesizeFromKnowledge,
     clearScenarioCache() { catalog = undefined; },

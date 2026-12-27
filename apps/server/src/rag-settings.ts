@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { storedPreferenceEmbeddingEnabled } from "@savalet/contracts/embedding";
 import { dirname } from "node:path";
 import type {
   ChunkingConfig,
@@ -329,9 +330,10 @@ export function createRagSettingsStore(options: RagSettingsStoreOptions): RagSet
     updated_at: new Date(now()).toISOString(),
   };
 
-  if (filePath && existsSync(filePath)) {
+  if (filePath) {
     try {
       const parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
+      state.retrieval.preference_embedding_enabled = storedPreferenceEmbeddingEnabled(isRecord(parsed) ? parsed.retrieval : undefined);
       if (isRecord(parsed)) {
         const dpRaw = isRecord(parsed.document_parser) ? parsed.document_parser : {};
         const dpBase = defaultDocParser();
@@ -357,8 +359,9 @@ export function createRagSettingsStore(options: RagSettingsStoreOptions): RagSet
             typeof parsed.updated_at === "string" ? parsed.updated_at : new Date(now()).toISOString(),
         };
       }
-    } catch {
-      // 损坏时安全退回默认设置
+    } catch (error) {
+      // 首次使用保留默认值。无法确认已保存的开关时，只按规则匹配画像。
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") state.retrieval.preference_embedding_enabled = false;
     }
   }
 

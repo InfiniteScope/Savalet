@@ -74,6 +74,7 @@ export const desktopVerifierManifest: PluginManifest = {
 
 const MAX_OUTPUT_BYTES = 16 * 1024;
 const PREVIEW_CHARS = 2400;
+const PREVIEW_LINES = 40;
 const ENV_KEYS = [
   "PATH", "Path", "SYSTEMROOT", "SystemRoot", "COMSPEC", "ComSpec", "WINDIR",
   "HOME", "USERPROFILE", "TEMP", "TMP", "LANG", "LC_ALL",
@@ -179,6 +180,25 @@ function checkedFile(root: string, relPath: string) {
   }
 }
 
+function scriptPreview(bytes: Buffer): string {
+  // Redact before clipping, including secrets spanning the last displayed line.
+  // Stop at a quoted credential or unfinished key block: a literal can span
+  // multiple lines or extend past the bytes retained for this preview.
+  const text = redactText(bytes.toString("utf8"), { preserve_line_breaks: true })
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*/i, "<redacted-secret>")
+    .replace(/\b(?:api[_-]?key|access[_-]?key|secret|password|passwd|token)["']?\s*[:=]\s*["'\x60][\s\S]*/i, "<redacted-secret>")
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g, "\ufffd")
+    .replace(/\r(?!\n)/g, "\n")
+    .slice(0, PREVIEW_CHARS)
+    .replace(/[\ud800-\udbff\r]$/, "");
+  // Keep original CRLF bytes and the final newline of a 40-line file.
+  let lines = 0;
+  for (const match of text.matchAll(/\r?\n/g)) {
+    if (++lines === PREVIEW_LINES && match.index + match[0].length < text.length) return text.slice(0, match.index);
+  }
+  return text;
+}
+
 function readScriptSnapshot(root: string, relPath: string, includePreview = false) {
   const { path, info } = checkedFile(root, relPath);
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
@@ -190,7 +210,7 @@ function readScriptSnapshot(root: string, relPath: string, includePreview = fals
       throw new VerifierError("PATH_FORBIDDEN");
     }
     const bytes = Buffer.alloc(64 * 1024);
-    const previewBytes = Buffer.alloc(includePreview ? PREVIEW_CHARS * 4 : 0);
+    const previewBytes = Buffer.alloc(includePreview ? Math.min(opened.size, PREVIEW_CHARS * 4) : 0);
     const hash = createHash("sha256");
     for (let offset = 0; offset < opened.size;) {
       const count = readSync(fd, bytes, 0, Math.min(bytes.length, opened.size - offset), offset);
@@ -204,10 +224,10 @@ function readScriptSnapshot(root: string, relPath: string, includePreview = fals
         latest.mtimeMs !== opened.mtimeMs || latest.ctimeMs !== opened.ctimeMs) {
       throw new VerifierError("TARGET_CHANGED");
     }
-    const preview = previewBytes.toString("utf8", 0, Math.min(opened.size, previewBytes.length))
-      .split(/\r\n|[\r\n]/).slice(0, 40).join("\n");
+    const preview = includePreview ? scriptPreview(previewBytes) : "";
     return {
-      preview: redactText(preview, { preserve_line_breaks: true }).slice(0, PREVIEW_CHARS),
+      preview,
+      complete: includePreview && opened.size === previewBytes.length && previewBytes.equals(Buffer.from(preview)),
       sha256: hash.digest("hex"),
     };
   } finally {
@@ -507,7 +527,7 @@ export function createDesktopVerifierPlugin(deps: VerifierDeps): SavaletPlugin {
                 ? { ...input, scope: deps.resolve_workspace(input.workspace_id)?.scope ?? "" }
                 : input;
             const { args, cwd, file } = await validateRun(ctx, ipc, effectiveInput, deps);
-            const { preview, sha256 } = readScriptSnapshot(cwd, file, true);
+            const { preview, complete, sha256 } = readScriptSnapshot(cwd, file, true);
             return result("pending_approval", {
               approval_required: true,
               approval_kind: "verifier_run",
@@ -515,6 +535,7 @@ export function createDesktopVerifierPlugin(deps: VerifierDeps): SavaletPlugin {
               prompt: "请检查目标脚本或项目是否可信，再确认本次验证。程序将以当前系统用户权限运行。",
               command_preview: commandPreview(commandFor(args.runner, file, args.test_filter)),
               script_preview: preview,
+              script_preview_complete: complete,
               expected_sha256: sha256,
               workspace_id: args.workspace_id,
               scope: args.scope,

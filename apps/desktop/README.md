@@ -61,3 +61,15 @@ pnpm --filter @savalet/app-desktop build
 The desktop scripts default to `artifacts/build/native/desktop` for Tauri and `artifacts/build/native/desktop-engine` for the development daemon. Both paths are relative to the repository. Development commands respect an explicit `CARGO_TARGET_DIR`. Test scratch directories under `artifacts/tests/` are removed after each run.
 
 On Windows an executable can inherit a low integrity label from its build folder. This can interfere with workspace writes and notifications. Use a normal user terminal and a regular integrity directory for native builds. When clearing cached builds, keep the `native` directory itself if it has been prepared for this purpose. Update shortcuts pointing at older executables.
+
+### Packaged Node runtime
+
+The [staging script](../../scripts/desktop/stage.mjs) builds the launcher, history worker, CLI and MCP server together for Node 24. The CLI loads `run`, `status` and `tui` without loading the workbench server, offline CLI or plugins. It loads the terminal UI only for `tui`. The offline CLI stays under `apps/cli/src/` so its fallback data root keeps the same depth. Staged helpers use the desktop data directory by default and respect explicit `SAVALET_HOME` or `SAVALET_CONFIG` values.
+
+Ship the entire fresh `runtime/` directory for each build. The hashed ES modules in `scripts/` are shared with the CLI and MCP entry points. Keep them alongside the worker scripts so that `import.meta.url` also locates the extraction executable and `../dist/`. Keep the license inventory from all bundled inputs, including modules loaded on demand.
+
+After installing workspace dependencies and the desktop build tools, check the actual import graph from the repository root. This runs in memory without building an installer.
+
+```sh
+node --test --test-name-pattern "desktop Node bundles" scripts/desktop/platform.test.mjs
+```

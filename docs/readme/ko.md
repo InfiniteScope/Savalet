@@ -100,6 +100,8 @@ pnpm start
 
 [데스크톱 앱](../desktop-platforms.md)을 실행하려면 마지막 명령을 `pnpm --filter @savalet/app-desktop dev` 로 바꾸세요. 외부 에이전트를 주로 쓴다면 [코어 단독 실행과 필요할 때만 작업 화면 열기](../core.md)를 참고하세요.
 
+로컬 작업 화면을 실행한 상태에서 [터미널로 Work를 사용](../cli.md)할 수 있습니다. `savalet tui`로 변경 사항을 하나씩 승인하거나 작업을 재개하세요. 신뢰하는 프로그램은 `savalet run`으로 읽기 전용 작업을 요청할 수 있습니다. [외부 에이전트에 대한 문의](../agent-bridge.md)는 요청한 터미널에서 매번 직접 승인해야 합니다.
+
 [로컬 설정 및 배포](../usage-and-deploy.md) · [검색 성능 평가](../../eval/README.md) · [기여 방법](../../CONTRIBUTING.md)
 
 ---

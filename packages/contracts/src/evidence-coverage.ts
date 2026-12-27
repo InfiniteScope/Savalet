@@ -1,5 +1,6 @@
 import type { Evidence, IndexSearchParams, IndexSearchResult, SavaletdClient } from "./types.ts";
 import { exactReference, orderEvidence, searchWithReference } from "./evidence-order.ts";
+import { ipcDenialCode } from "./http-client.ts";
 
 const broad = /各自|分别|对比|比较|共同|之间|区别|历年|往年|多[份篇个]|跨[年章节文]|汇总|综合|[、与及].{1,24}[？?]|\b(?:compare|contrast|across|both|versus|vs)\b/iu;
 const normalize = (s: string) => s.normalize("NFKC").toLowerCase().replace(/\s+/gu, " ").trim();
@@ -114,7 +115,10 @@ export async function searchForCoverage(ipc: Pick<SavaletdClient, "searchIndex">
         return pairs.filter(w => text.includes(w)).length >= Math.max(2, Math.ceil(pairs.length / 2));
       });
       return { ...result, hits };
-    } catch { return result; }
+    } catch (error) {
+      if (ipcDenialCode(error)) throw error;
+      return result;
+    }
   }
   const snippets = pool.map(content);
   const missing = names.find(k => !snippets.some(text => text.includes(k)));
@@ -125,6 +129,8 @@ export async function searchForCoverage(ipc: Pick<SavaletdClient, "searchIndex">
       !pool.some(h => h.evidence_id === hit.evidence_id));
     if (extra.length) return { ...result, hits: selectCoverage(params.query,
       orderEvidence(params.query, [...pool, ...extra]), params.top_k ?? pool.length) };
-  } catch { /* A failed probe must not lose existing evidence. */ }
+  } catch (error) {
+    if (ipcDenialCode(error)) throw error;
+  }
   return result;
 }

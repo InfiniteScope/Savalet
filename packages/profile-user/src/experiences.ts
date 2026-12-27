@@ -52,7 +52,10 @@ function routineDescription(statement: string): string | undefined {
 }
 
 export function parseRoutine(text: string): ProgrammaticCandidate | null {
-  const statement = text.trim();
+  const statement = text.trim().replace(/[；;]+$/, "");
+  // The single-item parser must not swallow a second declaration. The
+  // multi-statement parser joins dependent steps before calling us.
+  if (/[；;]/.test(statement)) return null;
   const normalized = routineDescription(statement) ?? statement;
   if (!durableStatement(normalized)) return null;
   const response = ANSWER.exec(statement);
@@ -130,7 +133,9 @@ export function routineApplies(value: string, query: string, label?: string): bo
   if (Object.values(practices).includes(canonical) || Object.values(documents).includes(canonical))
     return workflowTask(query) === canonical;
   const topic = trigger.replace(/^(?:帮我|给我|讨论|解释|阅读|写作|设计|修改|整理|处理|分析|编写|做|写|读|看)/, "").trim();
-  if (/^(?:准备|进行|参加)?(?:技术|学术|组内|内部)?(?:分享|报告|演讲|汇报|交流会|分享会|讨论会|讲座|演示)$/.test(topic)) {
+  // A written report and an oral presentation can share the noun 报告.
+  // Only a presentation itself can match via its opening or slides.
+  if (/^(?:做|准备|进行|参加)?(?:技术|学术|组内|内部)?(?:分享|报告|演讲|汇报|交流会|分享会|讨论会|讲座|演示)$/.test(trigger)) {
     return /(?:技术|学术|组内|内部)(?:分享|演讲|报告|交流)|分享会|演讲稿|发言稿|演示文稿|讲稿|答辩|组会|路演|汇报|开场白|演讲|\b(?:presentation|slides?|keynote|talk)\b/i.test(query)
       && !/婚礼|生日|晚会|婚庆|祝酒/.test(query);
   }

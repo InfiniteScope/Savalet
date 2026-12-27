@@ -64,6 +64,7 @@ test("proposal is read-only, clamps timeout and returns a bounded redacted previ
     approval_required: true, approval_kind: "verifier_run", reason_code: "APPROVAL_REQUIRED",
     prompt: proposal.content.prompt, command_preview: "node --no-warnings verify.mjs",
     script_preview: ["// <redacted-secret>", ...Array(39).fill("// 123")].join("\n"),
+    script_preview_complete: false,
     expected_sha256: createHash("sha256").update(script).digest("hex"),
     workspace_id: base.workspace_id, scope: base.scope, runner: "node", rel_path: base.rel_path, timeout_sec: 30,
   });
@@ -75,6 +76,50 @@ test("proposal is read-only, clamps timeout and returns a bounded redacted previ
   assert.equal(String((await propose({ timeout_sec: 0 })).content.script_preview).length, 2400);
   assert.equal((await propose({ timeout_sec: 0 })).content.timeout_sec, 1);
   assert.equal((await propose()).content.timeout_sec, 15);
+});
+
+test("complete means byte-identical to the entire UTF-8 script or Cargo manifest", async t => {
+  const { write, propose, root } = fixture(t);
+  for (const source of ["", "console.log('核对🧪');\r\n", "// 123\n".repeat(40),
+    "// 123\r\n".repeat(40), "x".repeat(2400), "🧪".repeat(1200)]) {
+    write(base.rel_path, source);
+    const { content } = await propose();
+    assert.equal(content.script_preview_complete, true);
+    assert.equal(content.script_preview, source);
+    assert.equal(content.expected_sha256, createHash("sha256").update(source).digest("hex"));
+  }
+  for (const source of ["// safe\n".repeat(40) + "console.log(41)", "// safe\n".repeat(41),
+    "x".repeat(2401), "x".repeat(2399) + "🧪", "中文".repeat(2000), "abc\rdef",
+    "// sk-abcdefghijklmnopqrstuv", "// /home/sample/test.txt", "// \u202eabc", "// \x1b[2J",
+    Buffer.from([0x2f, 0x2f, 0xc0, 0x80])]) {
+    writeFileSync(join(root, base.rel_path), source);
+    const { content } = await propose();
+    assert.equal(content.script_preview_complete, false);
+    const preview = String(content.script_preview);
+    assert.ok(preview.length <= 2400 && preview.isWellFormed());
+    assert.doesNotMatch(preview, /console\.log|sk-abc|\/home\/|[\u202e\x1b]/);
+    assert.equal(content.expected_sha256, createHash("sha256").update(source).digest("hex"));
+  }
+  write("Cargo.toml", "[workspace]\r\n");
+  const manifest = await propose({ runner: "cargo_test", rel_path: undefined });
+  assert.equal(manifest.content.script_preview, "[workspace]\r\n");
+  assert.equal(manifest.content.script_preview_complete, true);
+});
+
+test("a sensitive block cannot leak across preview line or byte boundaries", async t => {
+  const { write, propose } = fixture(t);
+  for (const length of [5, 12000]) {
+    write(base.rel_path, "// safe\n".repeat(38) + "-----BEGIN PRIVATE KEY-----\n" +
+      "synthetic-value" + "x".repeat(length) + "\n-----END PRIVATE KEY-----\n");
+    const { content } = await propose();
+    assert.equal(content.script_preview_complete, false);
+    assert.match(String(content.script_preview), /<redacted-secret>/);
+    assert.doesNotMatch(JSON.stringify(content), /synthetic-value/);
+  }
+  write(base.rel_path, 'const password = "synthetic-value";\n');
+  const { content } = await propose();
+  assert.equal(content.script_preview_complete, false);
+  assert.doesNotMatch(JSON.stringify(content), /synthetic-value/);
 });
 
 test("Cargo's default manifest requires Rust path authorization on proposal and confirmation", async (t) => {
@@ -98,6 +143,7 @@ test("verification compares the complete script to its preview digest before sta
   const script = "// " + "x".repeat(70 * 1024);
   write(base.rel_path, script);
   const { content } = await propose();
+  assert.equal(content.script_preview_complete, false);
   assert.equal(content.expected_sha256, createHash("sha256").update(script).digest("hex"));
   let runs = 0;
   deps.runner_exec = async () => {

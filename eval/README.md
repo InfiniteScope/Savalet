@@ -46,6 +46,22 @@
 - [OpenCode 和 DSH 的 12 份对照回答及一次 MCP 调用](runners/reports/profile-agents-2026-12-13.md)记录了场景筛选、示例偏好与临时指令覆盖。
 - [2026-12-13 样本结果](runners/reports/personalization-2026-12-13.md)列出自动评分口径和局限。分数用于检查特定偏好能否生效，不宜外推到普通问答或整体开发效率。
 
+### 离线检查画像抽取与跨会话使用
+
+在仓库根目录运行[评测脚本](runners/run-memory-transfer.ts)。[合成对话及预期](runners/lib/memory-transfer-cases.ts)固定了发言顺序和时间。脚本只在 `artifacts/tests/` 创建本次专用的临时画像，结束时清理。知识检索使用模拟 IPC，画像服务、审核、Work 上下文与 TypeScript MCP 简报走公开接口。无需模型、向量服务、联网或本机个人配置。
+
+```sh
+node scripts/run-check.mjs node eval/runners/run-memory-transfer.ts
+node scripts/run-check.mjs node eval/runners/run-memory-transfer.ts --json
+node scripts/run-check.mjs node --test eval/runners/memory-transfer.test.ts
+```
+
+- `extraction` 用本机规则处理 24 组合成历史，覆盖连发短句、不同会话、改口、撤回、多属性和说话人。每项独立选择只匹配一次。统一大小写、部分标点及常见第一人称习惯用语后，比对整条文字。合并两项、漏掉例外、引入旧值都会失分，同义改写也可能失分。
+- `work` 和 `mcp` 用另一份画像，先把 5 条标注好的建议分别确认为有效，再各跑 12 对任务。每问按实际进入上下文的完整偏好计正确选中、误选、漏选（TP、FP、FN）。`exact` 要求整问完全匹配。每对的两问在两端都完全匹配才计入 `strictPairs`。跨语言题同样计分。
+- `controls` 单独检查从合成原话到草稿、拒绝、恢复待审、确认和跨会话复用的过程，也检查中英文拒用、其他用户、访客和工作区边界。模拟导出失败时，Work 应给出警告，MCP 应省去画像。评测在导出接口记录 `unavailable`，与跳过读取和成功读到空结果分开。
+
+`--json` 输出单个对象，含汇总、逐题结果和 `failures`。未采纳就生效、越权、拒用后仍读取、阻断对照失败或评测异常都使进程非零退出。一般匹配误差仅计分。该组回归只测草稿与上下文选择，未运行完整 Work 工具循环、外部客户端、Rust Core 或回答模型。
+
 ## 目录结构
 
 ```
@@ -233,4 +249,16 @@ pnpm --filter @savalet/eval baseline
 
 ### 本机偏好匹配对照
 
-启动本机 Ollama 并准备好 `qwen3-embedding:0.6b` 后运行 `node eval/runners/run-preference-recall.ts`，也可以在命令末尾指定其他已安装的模型名。脚本只向本机 11434 端口发送合成问题和示例偏好，分别记录规则匹配和开启向量辅助后的命中、误选、成功请求数和中位耗时。6 个改写题检查语义召回，另 10 题覆盖相近主题、明确拒绝个性化和非讲解任务。小样本只用于发现退化，不能代表实际用户命中率。
+先在本机启动提供 `/v1/embeddings` 的服务并准备好模型。默认使用 `127.0.0.1:11434` 和 `qwen3-embedding:0.6b`。可用 `--port` 切换本机端口，模型名支持原来的位置参数或 `--model`。脚本不下载模型、不读取个人配置、不发送密钥、不跟随重定向。
+
+```sh
+node scripts/run-check.mjs node eval/runners/run-preference-recall.ts
+node scripts/run-check.mjs node eval/runners/run-preference-recall.ts qwen3-embedding:0.6b --port 11434
+node scripts/run-check.mjs node --test eval/runners/run-preference-recall.test.ts
+```
+
+- `original` 保留原 16 题，含 6 个同义改写及 10 个近邻、拒用或非讲解任务。
+- `history` 从 10 段合成外部历史提取建议，在 `artifacts/tests/` 的临时画像中审核 5 条，保留 1 条待审。两条习惯各来自两次独立选择。一次性指令和已撤回的偏好不得进入草稿。18 题覆盖任务偏好、同义追问、局部覆盖及相近属性干扰。结束后清理临时画像。
+- 每组用相同条目和问题依次运行纯规则与本机向量辅助。按选中条目统计 `tp/fp/fn`、`precision` 和 `recall`，分母为零时记为 `null`。`exact/total` 表示整问集合完全匹配的题数，`mismatches` 列出差异。只测画像选择，不调用回答模型或外部客户端。
+- JSON 中 `requests/succeeded/failed` 统计请求和有效批次。`localTokens` 取服务报告的用量，报告不全时为 `null`，另列已报告的 `reportedTokens` 和批次数 `tokenReports`。`totalMs/p50ms/p95ms` 统计逐题选择耗时，含请求与校验，不含历史准备。无额外预热，允许进程内向量缓存。
+- 任一请求失败、返回无效向量或某个向量组没有成功请求时，`complete` 为 `false` 并非零退出。历史准备异常也会非零退出。匹配错例单独计分，`complete` 仅表示评测执行完整。最后一条命令只用模拟响应。小样本结果不代表实际用户命中率。

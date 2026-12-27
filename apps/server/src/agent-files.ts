@@ -3,6 +3,7 @@ import {
   constants, copyFileSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { replaceStagedFile } from "./local-state.ts";
 
 export const fingerprint = (content: string | null) => content === null ? null :
   createHash("sha256").update(content).digest("hex");
@@ -52,24 +53,27 @@ export function writeAgentFile(
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   checkVersion();
   const temp = file + ".savalet-tmp." + randomUUID();
-  let backup: string | undefined;
   let staged = false;
   try {
     writeFileSync(temp, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
     staged = true;
     if (before !== null) {
-      backup = file + ".savalet-bak." + stamp;
-      if (lstatSync(backup, { throwIfNoEntry: false })) backup += "." + randomUUID();
+      const base = file + ".savalet-bak." + stamp;
+      const backup = lstatSync(base, { throwIfNoEntry: false }) ? base + "." + randomUUID() : base;
       checkVersion();
       copyFileSync(file, backup, constants.COPYFILE_EXCL);
       checkVersion();
-      renameSync(temp, file);
+      replaceStagedFile(temp, file, () => {
+        if (readAgentFile(home, temp) !== content || fingerprint(readAgentFile(home, backup)) !== before) {
+          throw new AgentConfigError("暂存文件或备份已改变，请重新预览。");
+        }
+        checkVersion();
+      });
       staged = false;
-    } else {
-      checkVersion();
-      copyFileSync(temp, file, constants.COPYFILE_EXCL);
+      return backup;
     }
-    return backup;
+    checkVersion();
+    copyFileSync(temp, file, constants.COPYFILE_EXCL);
   } finally {
     if (staged) {
       try { unlinkSync(temp); } catch { /* best effort for our own staging file */ }

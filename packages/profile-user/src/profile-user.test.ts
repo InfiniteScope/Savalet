@@ -612,13 +612,16 @@ test("personal statements stay local, age out of automatic use, and only repeate
     const ctx = ownerCtx("");
     const text = "我最近在关注 Agent 工程。";
     const [draft] = await service.extractImplicitDrafts(ctx, text);
+    assert.ok(draft);
     assert.equal(draft.scope, "global");
     assert.equal(draft.status, "draft");
     assert.equal(draft.label, "近期关注");
     assert.equal(draft.key, parseInterestStatement("我最近对Agent工程很感兴趣")?.key);
     const [retry] = await service.extractImplicitDrafts(ctx, text);
+    assert.ok(retry);
     assert.equal(retry.observation_count, 1);
     const [repeat] = await service.extractImplicitDrafts({ ...ctx, session_id: "next" }, text);
+    assert.ok(repeat);
     assert.equal(repeat.observation_count, 2);
     assert.equal(repeat.entry_id, draft.entry_id);
     const accepted = await service.reviewDraft(ctx, draft.entry_id, "active");
@@ -628,6 +631,7 @@ test("personal statements stay local, age out of automatic use, and only repeate
     assert.equal(isCurrentInterest({ ...accepted, pinned: true }, after), true);
     assert.equal((await service.listEntries(ctx, { status: "active" })).length, 1);
     const [long] = await service.extractImplicitDrafts(ownerCtx(), "我长期关注强化学习");
+    assert.ok(long);
     assert.equal(long.scope, "ws:savalet");
     assert.equal(long.label, "长期兴趣");
     assert.equal(isCurrentInterest(long, after), true);
@@ -645,14 +649,18 @@ test("casual tone reversals require review and reuse the original key across bat
   await withService(async service => {
     const ctx = ownerCtx("");
     const [casual] = await service.extractImplicitDrafts(ctx, "以后闲聊时像朋友一样就好。");
+    assert.ok(casual);
     assert.equal(casual.scope, "domain:casual_chat");
     await service.reviewDraft(ctx, casual.entry_id, "active");
     const [formal] = await service.extractImplicitDrafts(ctx, "以后聊天时正式一点。");
+    assert.ok(formal);
     assert.equal(formal.supersedes_entry_id, casual.entry_id);
     assert.deepEqual((await service.listEntries(ctx, { status: "active" })).map(e => e.value), [casual.value]);
     const [approved] = await service.reviewDraftsBatch!(ctx, [formal.entry_id], "active");
+    assert.ok(approved);
     assert.equal(approved.key, "chat_tone");
     const [again] = await service.extractImplicitDrafts(ctx, "闲聊时轻松一点。");
+    assert.ok(again);
     assert.equal(again.supersedes_entry_id, formal.entry_id);
     assert.equal((await service.reviewDraft(ctx, again.entry_id, "active")).key, "chat_tone");
     assert.deepEqual((await service.listEntries(ctx, { status: "active" })).map(e => e.value), [again.value]);

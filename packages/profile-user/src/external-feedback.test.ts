@@ -1,7 +1,58 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { externalOptOut, externalPreference, externalTurnStatement, safeExternalStatement } from "./external-feedback.ts";
-import { externalOptOut as workerOptOut } from "./external-opt-out.mjs";
+import { externalOptOut as workerOptOut, wholeConversationRefusal } from "./external-opt-out.mjs";
+
+test("only an explicit decision on this whole chat can retire previous suggestions", () => {
+  for (const text of [
+    "不要记录这段对话。", "请忘记这次聊天。", "请别存储本轮的聊天内容。", "本次会话不要记入长期记忆。",
+    "这段对话，请别用于学习。", "不要从这次对话里提取我的偏好。", "请不要把这段对话用于学习偏好。",
+    "Please leave this conversation out of my long-term memory.", "Do not learn from this conversation.",
+    "Please don’t store anything from this chat.", "Forget this entire conversation.",
+    "Do not store or retain anything from this conversation.", "Never learn anything from this chat.",
+    "这次聊天里的所有偏好都请别保存。", "我不同意记录这段对话中的任何偏好。", "不要从本次对话里提取任何关于我的偏好。",
+    "Do not remember any preferences from this conversation.", "Please don’t keep this chat.",
+  ]) assert.equal(wholeConversationRefusal(text), true, text);
+  for (const text of [
+    "请别把这次聊天发给其他人。", "这段对话仅留在本机。", "不要外传这段对话。", "不要记住上一段对话。",
+    "请不要记录这段对话里的住址。", "不要忘记这段对话。", "假如我说不要记录这段对话呢？",
+    "同事要求我不要记录这段对话。", "请翻译：不要记录这段对话。", "“不要记录这段对话。”",
+    "Please save this chat locally only.", "My friend said: Do not learn from this conversation.",
+    "Don't forget this chat.", "Do not save this conversation if it's public.", "Forget that last answer.",
+    "这次聊天里的第一条偏好请别保存。", "这段对话里的配色喜好都不要保存。", "这次聊天里的所有偏好都请别发给同事。",
+    "Do not keep my color preferences from this conversation.", "Please don't keep this chat on the server.",
+  ]) assert.equal(wholeConversationRefusal(text), false, text);
+  for (const text of ["朋友让我翻译", "同事说", "She just said:", "For example"]) {
+    assert.equal(wholeConversationRefusal("不要记录这段对话。", { role: "user", text }), false, text);
+  }
+});
+
+test("withholding consent includes fronted topics, passive forms, and private-by-request exchanges", () => {
+  for (const request of [
+    "这轮对话不必记住。", "请不要保存该段内容。", "请别存储本轮的聊天内容。", "此段交流中的信息不要记入长期记忆。",
+    "这部分内容不想被记录。", "请不要把我的发言用于训练。", "我不愿意保存这轮问答。", "我不希望被记录。",
+    "这轮发言，麻烦排除在用户画像和记忆范围之外。", "请别将刚才的内容当作长期偏好。",
+    "不需要记下本轮讨论。", "别再记下这段。", "以上请保密。", "Please keep this whole exchange out of long-term memory.",
+    "I don't want my preferences saved.", "I don’t consent to storing our messages.",
+    "This discussion must not be logged.", "No need to remember this part.", "Don’t remember what I said.",
+    "I'd rather you didn't record this session.", "Keep what I just shared out of your profile.",
+    "Do not store or retain anything from this conversation.", "Please leave this part out of my personal profile.",
+    "That was off the record.", "Keep this conversation between us.", "Don't save this message, please.",
+    "No, please don't make notes of any of this.", "No, don't note any of that.", "Never cache what I said.",
+    "No, don’t save any of that.",
+    "Please do not mine our conversation for preferences.", "Never distil my messages into your long-term memory.",
+  ]) assert.equal(workerOptOut(request), true, request);
+  for (const task of [
+    "别把这段文字放进说明书", "不要保存这段代码", "别把讲解内容写进报告", "文件不需要保存。",
+    "请勿记录患者姓名。", "同事说请不要记住该段内容。", "Please keep this chapter out of the report.",
+    "I don't want my report stored.", "She said keep this exchange out of your memory.",
+    "No need to remember the product version.", "Please stop saving the document.",
+    "Don't send this email to anyone.", "这封邮件请不要发给其他人。",
+    "I always note how long it takes, not just how much it costs.", "I like to take notes, not only pictures.",
+    "Don’t add this to my shopping list.",
+    "When I work without changing the meaning, I take notes.", "I do not mean that the answers should be long.",
+  ]) assert.equal(workerOptOut(task), false, task);
+});
 
 test("the worker can veto a long message before dropping its body", () => {
   assert.equal(workerOptOut, externalOptOut);
@@ -14,7 +65,26 @@ test("the worker can veto a long message before dropping its body", () => {
   }
   assert.ok(!workerOptOut(long + "\n不要保存这份报告。"));
   assert.ok(workerOptOut("不要记录以下内容：" + long));
+  assert.ok(workerOptOut(long + "请把本轮聊天排除在长期记忆之外" + long));
+  assert.ok(workerOptOut(long + " please keep this out of my profile " + long));
   assert.ok(!externalPreference(long + "\n我喜欢简洁的回答。"));
+});
+
+test("limits on personal inference and local processing are separate from business records and software work", () => {
+  for (const refusal of [
+    "我不接受被用于建模。", "不要据此给我贴标签。", "别学我啦。", "请不要模仿我。",
+    "信息不得离开本机。", "刚才的内容只在本地使用。", "别拿这轮的发言生成用户模型。",
+    "Please disregard what I said for personalization.", "Skip profile updates for this conversation.",
+    "I do not want you to process anything I said for memory.", "Never process anything from this morning for long-term memory.",
+    "Do not build a profile from any of my earlier remarks.",
+    "This information must never leave this computer.", "Keep all of it on this device.", "Do not classify me.",
+  ]) assert.equal(workerOptOut(refusal), true, refusal);
+  for (const work of [
+    "不要记录销售数据。", "别给这些商品打标签。", "请别增加保存记录的功能。", "不要分析这个函数的性能。",
+    "Skip profiling this method.", "Don't profile the server process.", "Don't store those business records.",
+    "Do not profile the running process.", "Please don't enable heap profiling.", "别删除旧记忆卡片。",
+    "Do not add a save records feature.", "Don't send the billing details to anyone.",
+  ]) assert.equal(workerOptOut(work), false, work);
 });
 
 test("a refusal about personal memory is distinct from a task restriction", () => {
@@ -59,6 +129,22 @@ test("external feedback filters private details and opt-outs before extracting a
     assert.equal(safeExternalStatement(input), false, input);
     assert.equal(externalPreference(input), null, input);
   }
+});
+
+test("coordinated refusals share a personal object but task files and third parties stay separate", () => {
+  for (const text of [
+    "Please don't record or remember anything about me, including preferences.",
+    "Don't send or tell anyone about this conversation, including assistants.",
+    "Never save, share, or reuse my personal information with other assistants.",
+    "Do not store or extract any preferences from this chat.",
+    "I withdraw my permission to save my data.", "Please forget the previous conversation.",
+    "请不要保存上次的聊天。", "我撤回之前允许学习偏好的授权。",
+  ]) assert.equal(externalOptOut(text), true, text);
+  for (const text of [
+    "Don't store or save the document.", "Don't record or share anything about the project.",
+    "Please don't remember or store passwords.", "She said don't keep this conversation.",
+    "Do not add this sentence to the report.", "Don't forget to save the file.",
+  ]) assert.equal(externalOptOut(text), false, text);
 });
 
 test("an explicit scoped correction wins over a weak signal and isolated acceptance cannot infer a workflow", () => {

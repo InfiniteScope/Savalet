@@ -55,14 +55,24 @@ export function readImage(path: string, cap = limits) {
   }
 }
 
-export function currentVersion(root: string, path: string) {
-  return version(readImage(targetOf(root, path)));
+// A byte-identical copy is still a different file. A generated package may
+// only be corrected or rolled back while we still own that directory entry.
+export function fileIdentity(root:string, path:string) {
+  const info=lstatSync(targetOf(root,path),{bigint:true});
+  if (!info.isFile() || info.isSymbolicLink() || info.nlink!==1n) throw new WorkConflict(path);
+  return digest(JSON.stringify([String(info.dev),String(info.ino),String(info.birthtimeNs),String(info.mtimeNs)]));
 }
 
-export function replaceVersion(root: string, path: string, expected: string | null, data: Buffer | null) {
+export function currentVersion(root: string, path: string, identity?:string) {
+  const data=readImage(targetOf(root, path));
+  if (data && identity && fileIdentity(root,path)!==identity) throw new WorkConflict(path);
+  return version(data);
+}
+
+export function replaceVersion(root: string, path: string, expected: string | null, data: Buffer | null, identity?:string) {
   const target = targetOf(root, path);
   const assertCurrent = () => {
-    if (currentVersion(root, path) !== expected) throw new WorkConflict(path);
+    if (currentVersion(root, path,identity) !== expected) throw new WorkConflict(path);
   };
   assertCurrent();
   if (data === null) {

@@ -164,11 +164,32 @@ function PatchPreview({ diff, en, label }: { diff: string; en: boolean; label: s
   );
 }
 
+async function matchesVerifierSnapshot({ script_preview, script_preview_complete, expected_sha256 }: PendingApproval) {
+  if (script_preview_complete !== true || typeof script_preview !== "string" || /[\ud800-\udfff]/u.test(script_preview) ||
+      typeof expected_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(expected_sha256)) return false;
+  try {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(script_preview));
+    return new Uint8Array(digest).every((byte, i) => byte === parseInt(expected_sha256.slice(2 * i, 2 * i + 2), 16));
+  } catch {
+    return false;
+  }
+}
+
 export function ApprovalDialog({ approval, en, workspace, busy, status, onCancel, onConfirm }: ApprovalDialogProps) {
   const dialog = useRef<HTMLDialogElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
+  const [review, setReview] = useState<{ approval: PendingApproval; state: "verified" | "partial" | "local" }>();
   const id = approval?.approval_id ?? approval?.call_id;
   const visible = !!approval;
+  useEffect(() => {
+    setReview(undefined);
+    if (approval?.tool_name !== "verifier.run_script") return;
+    let active = true;
+    void matchesVerifierSnapshot(approval).then(verified => {
+      if (active) setReview({ approval, state: verified ? "verified" : "partial" });
+    });
+    return () => { active = false; };
+  }, [approval]);
   useEffect(() => {
     const el = dialog.current;
     if (!visible || !el) return;
@@ -181,20 +202,23 @@ export function ApprovalDialog({ approval, en, workspace, busy, status, onCancel
   const args = approval.arguments ?? {};
   const workspaceId = textOf(args.workspace_id, "-");
   const relPath = textOf(args.rel_path, "");
-  const isVerifier = approval.tool_name === "verifier.run_script" ||
-    approval.approval_kind === "verifier_run" || args.approval_kind === "verifier_run";
+  const isVerifier = approval.tool_name === "verifier.run_script";
+  const reviewState = review?.approval === approval ? review.state : "checking";
   const isPatch = !isVerifier && (approval.tool_name === "research.patch_note" || approval.tool_name === "local_notes.patch" || args.mode === "patch");
   const content = textOf(args.content, "");
   const diff = textOf(args.diff_preview, "");
-  const command = textOf(approval.command_preview ?? args.command_preview, "");
-  const script = textOf(approval.script_preview ?? args.script_preview, "");
+  const command = textOf(approval.command_preview, "");
+  const script = typeof approval.script_preview === "string" ? approval.script_preview
+    : (en ? "Preview unavailable" : "暂无预览");
   const runner = textOf(args.runner, "");
+  const manifest = isVerifier && runner === "cargo_test";
   const title = isVerifier ? (en ? "Run verification" : "运行验证")
     : isPatch ? (en ? "Review changes" : "核对修订")
     : args.mode === "append" ? (en ? "Append to file" : "追加内容")
     : (en ? "Create file" : "新建文件");
   const explanation = isVerifier
-    ? (en ? "Only this command is approved. Each run needs confirmation." : "仅运行本次确认的命令。每次验证都需要你确认。")
+    ? (en ? "Runs with your OS privileges. Check the whole project before confirming each run."
+      : "程序将以当前系统用户权限运行。请检查整个项目，每次运行都需单独确认。")
     : isPatch
       ? (en ? "A .savalet-bak copy is saved first. Changes to the original stop this edit."
         : "修订前保留 .savalet-bak 备份。原文有变动时会中止本次修订。")
@@ -203,10 +227,10 @@ export function ApprovalDialog({ approval, en, workspace, busy, status, onCancel
         : (en ? "Existing files will not be overwritten." : "遇到同名文件会停止写入，原文件保持不变。");
   const immutable = /APPROVAL_EXPIRED|APPROVAL_MISMATCH|TARGET_EXISTS|TARGET_CHANGED/.test(status);
   const action = isVerifier ? (en ? "Run" : "确认运行验证") : (en ? "Write file" : "确认写入");
-  const preview = isVerifier ? script || command : content;
+  const preview = isVerifier ? script : content;
   const root = workspace?.root_path ?? workspace?.path;
   const office = !isVerifier && !isPatch && officePreview(relPath, content);
-  const previewLabel = isVerifier ? (en ? "Script preview" : "验证脚本预览")
+  const previewLabel = manifest ? "Cargo.toml" : isVerifier ? (en ? "Script preview" : "验证脚本预览")
     : isPatch ? (en ? "Changes" : "文件修订差异") : (en ? "File preview" : "写入预览");
 
   return (
@@ -215,12 +239,28 @@ export function ApprovalDialog({ approval, en, workspace, busy, status, onCancel
       <div className="v2-approval-content">
         <h2 id="approval-title">{title}</h2>
         <p id="approval-description">{explanation}</p>
+        {manifest && <p>{en ? "Only Cargo.toml is shown. Tests and build scripts may also run."
+          : "仅预览 Cargo.toml。测试和构建脚本也可能运行。"}</p>}
+        {isVerifier && (!command ? <p role="alert">{en ? "Command unavailable. Cancel and request verification again."
+          : "无法核对命令，请取消并重新申请验证。"}</p>
+          : reviewState === "checking" ? <p role="status">{en ? "Checking preview…" : "正在核对预览…"}</p>
+          : reviewState !== "verified" && <>
+            <p id="verification-warning"><strong>{en ? "Preview shortened, redacted or unverifiable."
+              : "预览已截短、脱敏或无法核实。"}</strong>{" "}{en ? "Check the full local file or cancel."
+              : "请在本地核对完整原件，无法核对时请取消。"}</p>
+            <label className="checkbox-row import-confirm-ack">
+              <input type="checkbox" disabled={busy || immutable} checked={reviewState === "local"}
+                aria-describedby="verification-warning"
+                onChange={event => setReview({ approval, state: event.target.checked ? "local" : "partial" })} />
+              <span>{en ? "I reviewed the original file for this run." : "我已核对本次运行的本地原件"}</span>
+            </label>
+          </>)}
         <dl>
           <dt>{en ? "Target" : "目标"}</dt>
-          <dd><strong>{relPath || command || runner}</strong></dd>
+          <dd><strong>{manifest ? "Cargo.toml" : relPath || command || runner}</strong></dd>
           <dt>{en ? "Workspace" : "工作区"}</dt>
           <dd title={workspaceId}>{workspace?.name || workspaceId}{root && <small>{root}</small>}</dd>
-          {isVerifier && command && !!relPath && <>
+          {isVerifier && command && (!!relPath || manifest) && <>
             <dt>{en ? "Command" : "命令"}</dt><dd><code>{command}</code></dd>
           </>}
           {isVerifier && <>
@@ -271,7 +311,8 @@ export function ApprovalDialog({ approval, en, workspace, busy, status, onCancel
           {en ? "Cancel" : "取消"}
         </button>
         <button type="button" className="v2-btn-pill primary" onClick={onConfirm}
-          disabled={busy || (isPatch && !diff) || (isVerifier && !command) || immutable}>
+          disabled={busy || (isPatch && !diff) ||
+            (isVerifier && (!command || (reviewState !== "verified" && reviewState !== "local"))) || immutable}>
           {!busy && status ? (en ? "Retry" : "重试确认") : action}
         </button>
       </footer>

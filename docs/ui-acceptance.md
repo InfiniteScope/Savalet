@@ -28,6 +28,8 @@ pnpm --filter @savalet/app-web-console build
 pnpm --filter @savalet/app-web-console typecheck
 pnpm --filter @savalet/app-web-console test
 python apps/web-console/tests/interaction-smoke.py
+python apps/web-console/tests/work-progress.py
+python apps/web-console/tests/verifier-preview.py
 python apps/web-console/tests/completion-stream.py
 python apps/web-console/tests/settings-language.py
 python apps/web-console/tests/appearance-translation.py
@@ -40,6 +42,10 @@ python apps/web-console/tests/appearance-translation.py
 在「发现」顶部切换翻译方式，模拟保存失败后重试，重开检查选中项。切换、搜索和刷新不应请求模型。使用 `T` 和文章按钮翻译，核对费用提示、原文切换、取消、失败重试及两种译文独立复用。自动化用模拟的模型响应，另验真实本机服务的请求范围。
 
 [设置语言测试](../apps/web-console/tests/settings-language.py)在隔离服务中切换中英文，检查浅色和深色主题下各设置栏目、模型子页、接入预览、帮助答案及窄窗口。英文检查覆盖控件名称、占位符、悬停提示和常见诊断消息。日志原始字段和实际导出的简报保留原文。向量索引状态使用模拟响应。
+
+[Work 测试](../apps/web-console/tests/work-progress.py)检查自动步数与手动上限、保存失败重试和重启读回。逐项确认两份合成文件，核对取消、缺回执、切换范围、最后一次写入后继续复核、重启续做、回滚与恢复。使用真实 HTTP 服务、审批与磁盘写入，模型、Rust IPC 和浏览器通知使用替身。另模拟网页收到终端外发提案，确认没有文件审批入口，并检查服务端拒绝网页直接申请或批准外发。
+
+[脚本验证测试](../apps/web-console/tests/verifier-preview.py)从 Work 申请运行合成 Node 脚本，核对完整预览、截短、脱敏、旧服务与摘要不符。信息不足时先检查本地原件，勾选只对当前提案有效，Esc 可取消。模拟丢失回执后重试，检查实际运行次数。测试使用真实 HTTP 审批与 Node 进程，桌面桥、模型和 Rust IPC 使用替身。
 
 [后台提醒测试](../apps/web-console/tests/completion-stream.py)使用隔离服务，在生成中切换提醒、切走窗口，验证保存失败回滚、重试、只提醒一次及中途失败不报完成。回复流、桌面桥和浏览器通知使用替身。桌面实机另验系统权限、最小化、收至托盘、主窗口和悬浮窗切换。确认锁屏通知不包含用户正文。
 

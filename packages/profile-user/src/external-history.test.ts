@@ -11,6 +11,27 @@ function session(session_id: string, ...messages: string[]): ConversationProfile
     ? { role: "assistant", text: text.slice(1) } : { role: "user", text }) };
 }
 
+test("short explanations need varied questions, subjects and independent conversations", () => {
+  const valid = ["给我讲讲日食，100 字以内。", "什么是折射？用两句话。", "Briefly explain phase changes."];
+  const sample = valid.map((text, i) => session("q" + i, text));
+  const [item] = learn(sample);
+  assert.ok(item);
+  assert.equal(item.observation_count, 3);
+  assert.doesNotMatch(JSON.stringify(item), /折射|100|日食|phase/);
+  assert.ok(applies(item, "介绍一下浮力的概念"));
+  for (const query of ["给我写一篇散文", "详细解释一下浮力", "翻译这句英文", "请别用我的偏好"]) {
+    assert.equal(applies(item, query), false, query);
+  }
+  for (const tail of [
+    "@Briefly explain refraction.", "帮我写一篇100字以内的说明", "请解释潮汐，1500字以内",
+    "这次简短解释一下潮汐", "老师说简短解释一下磁场", "用两句话解释日食", "讲讲力学，100字以内，不要记住",
+  ]) assert.deepEqual(learn([...sample.slice(0, 2), session("other", tail)]), [], tail);
+  assert.deepEqual(learn([session("one", ...valid)]), []);
+  assert.deepEqual(learn(sample.map((s, i) => i === 2 ? { ...s, partition_id: "private" } : s)), []);
+  assert.deepEqual(learn(["玻璃", "橡胶", "木材"].map(t => session(t, "解释" + t + "，100字以内。"))), []);
+  assert.ok(!learn([...sample, session("stop", "以后讲解不要限制字数。")]).some(d => d.value === item.value));
+});
+
 function applies(candidate: ProgrammaticCandidate, query: string) {
   const entry: UserProfileEntry = {
     scope: candidate.scope, key: candidate.key, value: candidate.value, category: candidate.category,
@@ -59,7 +80,8 @@ test("recurrence can precede or follow the activity, preserving order and compar
     ["相比木色，我更喜欢灰色。", "帮我挑木色或灰色", "更喜欢灰色"],
   ] as const) {
     const [item] = learn([session("private", statement)]);
-    assert.ok(item?.value.includes(result), statement);
+    assert.ok(item, statement);
+    assert.ok(item.value.includes(result), statement);
     assert.ok(applies(item, query), statement);
     assert.ok(!applies(item, "how to withdraw cash"), statement);
   }
@@ -79,7 +101,8 @@ test("everyday choices preserve timing and do not turn circumstances into prefer
     ["My go-to paper for printmaking is cotton rag.", "printmaking", "cotton rag"],
   ] as const) {
     const [draft] = learn([session("s", text)]);
-    assert.ok(draft?.value.includes(method), text);
+    assert.ok(draft, text);
+    assert.ok(draft.value.includes(method), text);
     assert.ok(applies(draft, topic), text);
     assert.ok(!applies(draft, "write an email"));
   }
@@ -94,9 +117,10 @@ test("an external field choice cannot leak its reason or become global response 
   for (const [task, field, reason] of [
     ["值班表", "时间统一用二十四小时制", "因为便于核对"],
     ["路线图", "距离都标公里数", "我没有换算工具"],
-  ]) {
+  ] as const) {
     const [item] = learn([session("s", "以后给我" + task + "，" + field + "吧，" + reason + "。")]);
-    assert.ok(item?.value.includes(field));
+    assert.ok(item, task);
+    assert.ok(item.value.includes(field));
     assert.ok(!JSON.stringify(item).includes(reason));
     assert.ok(applies(item, "做一份" + task));
     assert.ok(!applies(item, "翻译一首诗"));
@@ -143,7 +167,8 @@ test("mixed requests isolate scoped first-person routines without storing their 
     ["I prefer footnotes when we review manuscripts. Can you check the draft?", "review manuscripts", "footnotes"],
   ] as const) {
     const [item] = learn([session("s", text)]);
-    assert.ok(item?.value.includes(method), text);
+    assert.ok(item, text);
+    assert.ok(item.value.includes(method), text);
     assert.ok(applies(item, topic), text);
     assert.doesNotMatch(JSON.stringify(item), /录音工具|推荐一本|纸张|brushes|draft/);
     assert.ok(!applies(item, "prepare a packing list"));

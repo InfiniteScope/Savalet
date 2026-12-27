@@ -131,6 +131,7 @@ export interface AnswerPayload {
 }
 
 export interface ChatMessage {
+  workTaskId?: string;
   nextFile?: { workspace_id: string; rel_path: string };
   calibration?: EvidenceCalibration;
   id: string;
@@ -334,6 +335,8 @@ export interface PendingApproval {
   prompt?: string;
   command_preview?: string;
   script_preview?: string;
+  script_preview_complete?: boolean;
+  expected_sha256?: string;
   arguments?: Record<string, unknown>;
 }
 
@@ -343,8 +346,31 @@ export interface ChatStreamStart {
   role?: ViewerRole;
 }
 
+export interface WorkTask {
+  id: string;
+  session_id: string;
+  goal: string;
+  partition_id: string | null;
+  workspace_id?: string;
+  strict_grounding: boolean;
+  attachment_ids: string[];
+  stage: "running" | "approval" | "paused" | "verifying" | "completed" | "rolling_back" | "rolled_back" | "conflict";
+  plan: ("inspect" | "implement" | "write" | "tests" | "execute" | "verify" | "deliver")[];
+  inspected: string[];
+  files: string[];
+  read_count: number;
+  verification: "none" | "bytes" | "passed" | "failed";
+  needs_verification: boolean;
+  conflict?: string;
+  reason?: string;
+  requires_auto: boolean;
+  can_resume: boolean;
+  can_rollback: boolean;
+}
+
 export interface ChatStreamDone {
   answer?: AnswerPayload;
+  work_task?: WorkTask;
   interaction_mode?: ChatInteractionMode;
   escalated_to_work?: boolean;
   escalation_reason?: string;

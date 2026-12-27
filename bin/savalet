@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+SAVALET_HOME=$(CDPATH= cd -P "$(dirname "$0")/.." && pwd)
+export SAVALET_HOME
+exec node "$SAVALET_HOME/apps/cli/src/main.ts" "$@"

@@ -1,4 +1,4 @@
-import { needsCoverage, orderEvidence, searchForCoverage, selectCoverage } from "@savalet/contracts";
+import { IpcClientError, ipcDenialCode, needsCoverage, orderEvidence, searchForCoverage, selectCoverage } from "@savalet/contracts";
 import { randomUUID } from "node:crypto";
 import { findDocumentSeries, wantsSeriesOutline } from "./document-series.ts";
 import { roleForScopes } from "./access.ts";
@@ -62,14 +62,37 @@ export type ContextBriefErrorCode =
   | "POLICY_DENIED"
   | "SEARCH_FAILED";
 
+// Keep the external error classification independent of paths, endpoint URLs
+// and arbitrary backend messages. Do not relay unrecognized server codes.
+export function knowledgeFailureCode(error: unknown): string {
+  const denial = ipcDenialCode(error);
+  if (denial) return denial;
+  if (error instanceof IpcClientError) {
+    switch (error.code) {
+      case "INVALID_BASE_URL":
+      case "SQLITE_UNAVAILABLE":
+      case "SQLITE_READ_ERROR":
+      case "IPC_TIMEOUT":
+      case "IPC_NETWORK_ERROR":
+      case "IPC_HTTP_ERROR":
+      case "IPC_PROTOCOL_ERROR":
+        return error.code;
+    }
+  }
+  if (error instanceof Error && "code" in error && error.code === "ERR_SQLITE_ERROR") return "SQLITE_READ_ERROR";
+  return "TOOL_EXECUTION_FAILED";
+}
+
 /** 上下文打包的可预期错误；调用方可据此返回 HTTP 4xx，而不是泄露内部堆栈。 */
 export class ContextBriefError extends Error {
   readonly code: ContextBriefErrorCode;
+  readonly retrievalCode?: string;
 
-  constructor(code: ContextBriefErrorCode, message: string) {
+  constructor(code: ContextBriefErrorCode, message: string, failure?: unknown) {
     super(message);
     this.name = "ContextBriefError";
     this.code = code;
+    if (failure !== undefined) this.retrievalCode = knowledgeFailureCode(failure);
   }
 }
 
@@ -313,7 +336,8 @@ export async function searchContextEvidence(
     const result = await searchForCoverage(ipc, {
       ...params, query: text, top_k: Math.max(6, limit * 2), max_chunks_per_doc: limit,
     });
-    return (Array.isArray(result.hits) ? result.hits : []).filter(usable);
+    if (!Array.isArray(result?.hits)) throw new IpcClientError("IPC_PROTOCOL_ERROR", "检索结果格式无效");
+    return result.hits.filter(usable);
   };
   const focus = topic !== query && topic.length >= 4 ? topic : query;
   const ordinary = async () => {
@@ -324,7 +348,8 @@ export async function searchContextEvidence(
   try {
     const series = await findDocumentSeries(ipc, params, limit, hits ?? [], allowCatalog, usable, allowSlice);
     if (series) return series;
-  } catch {
+  } catch (error) {
+    if (ipcDenialCode(error)) throw error;
     // Optional expansion must not make an ordinary result unavailable.
   }
   return selectEvidence(query, hits ?? await ordinary(), limit);
@@ -368,8 +393,8 @@ export async function loadProfileMarkdown(
     : allowImplicitWorkspace && workspaces.length === 1 ? workspaces[0] : undefined;
   let scopeFilter = [...(workspace ? [workspace] : []), "global"];
   let domain: string = classifyScenarioDomain(query);
-  if (typeof requestedDomain === "string" && requestedDomain.trim().length > 0) {
-    const raw = requestedDomain.trim().toLowerCase();
+  const raw = requestedDomain?.trim().toLowerCase();
+  if (raw) {
     if (raw === "global") {
       scopeFilter = ["global"];
       domain = "global";
@@ -383,7 +408,7 @@ export async function loadProfileMarkdown(
   if (domain !== "global") scopeFilter.push(domain);
   // Only automatic task reads may consult transferable teaching preferences.
   // An explicit export/domain or a partition-only connection stays narrow.
-  const allowTaskContext = !requestedDomain && ownerScopes.includes("global");
+  const allowTaskContext = !raw && ownerScopes.includes("global");
   if (allowTaskContext) {
     for (const scope of taskSupplementScopes(query, domain)) {
       if (!scopeFilter.includes(scope) && policyFor(options, ctx, "profile.user.read", { scope }).allowed) {
@@ -401,11 +426,15 @@ export async function loadProfileMarkdown(
       include_drafts: false,
       omit_markdown: true,
     });
-    if (exported.matched_scenario) domain = exported.matched_scenario;
+    const matched = allowTaskContext ? exported.matched_scenario : undefined;
+    if (matched) domain = matched;
+    const scopes = allowTaskContext ? exported.scope_filter ?? scopeFilter
+      : scopeFilter.filter(scope => !exported.scope_filter || exported.scope_filter.includes(scope));
     const task = {
-      user_id: ctx.viewer.user_id, query, scopes: exported.scope_filter ?? scopeFilter, domain, now: Date.parse(ctx.received_at),
+      user_id: ctx.viewer.user_id, query, scopes, domain, now: Date.parse(ctx.received_at),
       workspaceScope: workspaceId ? workspace : undefined,
-      matchedScenarioLabel: exported.matched_scenario ? exported.scenario_labels?.[exported.matched_scenario] : undefined,
+      matchedScenarioLabel: matched ? exported.scenario_labels?.[matched] : undefined,
+      explicitDomain: !!raw && domain !== "global",
       small_talk: domain === "domain:casual_chat", allowTaskContext,
     };
     const { entries, exampleHint } = await selectTaskContext(exported.entries, task, embedding);
@@ -477,8 +506,9 @@ export async function buildContextBrief(
     includeProfile
       ? loadProfileMarkdown(options, ctx, scopes, query, profileBudget, { workspaceId, requestedDomain, allowImplicitWorkspace: true })
       : undefined]);
-  } catch {
-    throw new ContextBriefError("SEARCH_FAILED", "检索服务暂时不可用");
+  } catch (error) {
+    if (ipcDenialCode(error)) throw new ContextBriefError("POLICY_DENIED", "检索服务拒绝访问，请核对当前接入的授权。", error);
+    throw new ContextBriefError("SEARCH_FAILED", "检索服务暂时不可用", error);
   }
 
   let truncated = false;
@@ -575,7 +605,7 @@ export async function buildContextBrief(
 
   // 3) 若命中文档存在已生效的知识批注（按角色与作用域过滤），随上下文一并浮现并附漂移检测。
   let enrichedAnnotations: EnrichedDocumentAnnotation[] = [];
-  if (options.annotations && hits.length > 0) {
+  if (hits.length > 0 && options.annotations) {
     try {
       const docIds = [...new Set(hits.map((ev) => ev.doc_id).filter((id) => id.length > 0))];
       const rawAnns = options.annotations.list({

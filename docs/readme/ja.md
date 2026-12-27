@@ -100,6 +100,8 @@ pnpm start
 
 [デスクトップ版](../desktop-platforms.md)を起動するときは、最後の行を `pnpm --filter @savalet/app-desktop dev` に置き換えます。外部エージェントを中心に使う場合は、[コアの単独実行とオンデマンド起動](../core.md)をご覧ください。
 
+ローカルの作業画面を起動したら、[ターミナルで Work を使えます](../cli.md)。`savalet tui` で変更を個別に承認し、作業を再開できます。信頼できるプログラムからの読み取り専用の依頼には `savalet run` を使います。[外部エージェントへの相談](../agent-bridge.md)は毎回、依頼元のターミナルで本人が承認します。
+
 [ローカル設定とデプロイ](../usage-and-deploy.md) · [検索性能の評価](../../eval/README.md) · [開発への参加](../../CONTRIBUTING.md)
 
 ---

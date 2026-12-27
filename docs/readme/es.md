@@ -100,6 +100,8 @@ pnpm start
 
 Para usar la [aplicación de escritorio](../desktop-platforms.md), sustituye el último comando por `pnpm --filter @savalet/app-desktop dev`. Si trabajas sobre todo con otros agentes, consulta [Núcleo independiente e inicio bajo demanda](../core.md).
 
+Con el entorno local en marcha, usa [Work en la terminal](../cli.md) con `savalet tui` para aprobar cada cambio y reanudar tareas. Los programas de confianza pueden usar `savalet run` para tareas de solo lectura. Cada [consulta externa](../agent-bridge.md) requiere tu aprobación en la terminal de origen.
+
 [Configuración y despliegue](../usage-and-deploy.md) · [Evaluación de la búsqueda](../../eval/README.md) · [Cómo contribuir](../../CONTRIBUTING.md)
 
 ---

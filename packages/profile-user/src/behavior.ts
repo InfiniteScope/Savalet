@@ -70,7 +70,7 @@ function conversationalCue(text: string, answer: string): Signal | undefined {
   if (!/[?？]/.test(text)) {
     if (/^(?:解释|讲解?|介绍)(?:新的?|陌生的?|抽象的?)?(?:概念|原理|术语)(?:时|的时候)?[，, ]*我(?:比较|更|通常|习惯|喜欢|偏好|希望|想){1,3}(?:先|用|听|看|从|讲|你|说|一句){0,5}(?:大白话|通俗的说法|日常语言|人话)(?:说起|讲起|解释|讲|说明|解释一下)?$/.test(statement))
       return { style: "plain", kind: "habit" };
-    if (/^我(?:平时|一向|通常|一般|更|比较)?(?:希望你|习惯|喜欢|偏好)(?:先看|先听|先说|先给)(?:你的|最终的?)?结论[，, ]*再(?:看|听|说|讲|给|解释)(?:理由|原因|依据|过程|细节|分析)$/.test(statement))
+    if (/^我(?:平时|一向|通常|一般|更|比较)?(?:希望你|习惯|喜欢|偏好|通常|一般|总是|都会)(?:先看|先听|先说|先给)(?:你的|最终的?)?结论[，, ]*再(?:看|听|说|讲|给|解释)(?:理由|原因|依据|论据|过程|细节|分析)$/.test(statement))
       return { style: "takeaway", kind: "habit" };
     if (/^i (?:usually |generally |always )?(?:prefer|like) (?:short|brief|concise|succinct) (?:answers|responses|replies)$/.test(statement))
       return { style: "brief", kind: "habit" };

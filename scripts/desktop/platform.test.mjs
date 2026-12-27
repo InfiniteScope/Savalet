@@ -6,6 +6,45 @@ import { join } from "node:path";
 import { scanCommands } from "../../apps/server/src/agent-discovery.ts";
 import { distribution, bundleOptions } from "./package-unix.mjs";
 import { assessDistribution, createDmg, signingOptions } from "./macos-signing.mjs";
+import { buildScripts } from "./build-scripts.mjs";
+
+test("desktop Node bundles keep the terminal lean and resolve workers from scripts/", async () => {
+  // Inspect the real production graph in memory, without a Rust build or license downloads.
+  const { metafile: { outputs } } = await buildScripts("runtime", "org.savalet.test");
+  const files = Object.keys(outputs);
+  const cli = "runtime/apps/cli/src/main.mjs";
+  const offline = "runtime/apps/cli/src/index.mjs";
+  assert.ok(outputs[offline].inputs["apps/cli/src/index.ts"]);
+  assert.ok(outputs[cli].imports.some(i => i.path === offline && i.kind === "dynamic-import"));
+  for (const input of ["apps/server/src/agent-learning.ts", "apps/server/src/doc-parser.ts",
+    "apps/server/src/offline-translation.ts", "apps/server/src/local-extract.mjs", "apps/web-console/src/assets.ts"]) {
+    const owners = files.filter(path => outputs[path].inputs[input]);
+    assert.equal(owners.length, 1, input);
+    assert.match(owners[0], /^runtime\/scripts\/[^/]+\.mjs$/, input);
+  }
+
+  // Follow synchronous imports only. The command and TUI chunks are loaded on demand.
+  const seen = new Set();
+  const loading = new Set();
+  function visit(path) {
+    assert.ok(!loading.has(path), "circular import at " + path);
+    if (seen.has(path)) return;
+    loading.add(path);
+    for (const i of outputs[path].imports) if (!i.external && i.kind !== "dynamic-import") visit(i.path);
+    loading.delete(path);
+    seen.add(path);
+  }
+  visit(cli);
+  for (const name of ["command", "tui"]) {
+    const entry = files.find(path => outputs[path].entryPoint === `apps/cli/src/agent/${name}.ts`);
+    assert.ok(entry && !seen.has(entry), name + " must be lazy");
+    visit(entry);
+  }
+  const inputs = [...seen].flatMap(path => Object.keys(outputs[path].inputs));
+  assert.ok(inputs.includes("scripts/desktop/runtime-home.mjs"));
+  for (const input of inputs) assert.doesNotMatch(input, /^(apps\/(server|mcp-server|web-console)|plugins|node_modules)\//);
+  for (const path of files) visit(path);
+});
 
 test("macOS and Linux use the matching native runtime and an architecture-specific filename", () => {
   for (const arch of ["x64", "arm64"]) {

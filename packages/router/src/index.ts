@@ -3,7 +3,7 @@ import type { LlmGateway } from "@savalet/llm-gateway";
 import { declinesFileChanges, isFileEditQuestion, namedFileTask } from "./file-intent.ts";
 
 export { declinesFileChanges, namedFileTask };
-export { patchRestriction } from "./file-intent.ts";
+export { patchRestriction, fileInstructionText, fileClauses, isFileEditQuestion } from "./file-intent.ts";
 
 /**
  * 确定性规则优先路由器。

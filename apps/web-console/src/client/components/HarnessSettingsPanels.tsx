@@ -8,6 +8,7 @@ import { JSON_AGENT_CLIENTS, jsonAgentSnippet, type JsonAgentId } from "@savalet
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useScenarios } from "./ProfileScenarios.tsx";
 import { settingsMessage } from "../lib/settings-feedback.ts";
+import { mcpCheckText, type McpCheck } from "../lib/mcp-doctor.ts";
 import { SettingLabel } from "./SettingHelp.tsx";
 import { AgentLearning } from "./AgentLearning.tsx";
 import { DataTransferPanel } from "./DataTransferPanel.tsx";
@@ -15,6 +16,7 @@ import { ConfirmAction } from "./ActionMenu.tsx";
 import {
   ApiError,
   applyLocalAgentInstallApi,
+  checkLocalMcp,
   deletePersistedSession,
   detectLocalAgentsApi,
   exportLocalAgentSkill,
@@ -73,6 +75,7 @@ import type {
   StorageOverviewSnapshot,
 } from "../lib/types.ts";
 import {
+  ActivityIcon,
   ArchiveIcon,
   CheckIcon,
   CopyIcon,
@@ -732,7 +735,11 @@ export function OrchestrationSettingsPanel({
         <div className="v2-setting-row">
           <div className="v2-setting-info">
             <SettingLabel en={en} label={en ? "Agent steps" : "Agent 执行步数"}
-              hint={en ? "Slide left for Auto (5–20 steps by task) or set a limit of 2–32. The agent stops early when done." : "拖到最左侧自动分配 5–20 步，也可设为 2–32 步。任务完成会提前结束。"} />
+              hint={en ? "Slide left for Auto. Long tasks can grow by 4 steps at a time only while making progress, up to 80 steps. A limit of 2–32 stays fixed. Timeouts still apply."
+                : "最左侧为自动。长任务持续取得实质进展时才可每次增加 4 步，最多 80 步。手动设置的 2–32 步上限固定，超时限制仍有效。"} />
+            <span className="v2-setting-desc">
+              {en ? "Extra steps in Auto may increase model costs." : "自动加步可能增加模型费用。"}
+            </span>
           </div>
           <div className="v2-slider-ctrl">
             <input
@@ -1133,6 +1140,47 @@ const agentActionLabels = (en: boolean): Record<string, string> => ({
   error: en ? "Skipped due to an error" : "跳过（异常）",
 });
 
+function LocalMcpCheck({ en }: { en: boolean }) {
+  const pending = useRef<AbortController | null>(null);
+  const [result, setResult] = useState<McpCheck | "running" | null>(null);
+  useEffect(() => () => {
+    pending.current?.abort();
+    pending.current = null;
+  }, []);
+
+  async function check() {
+    if (pending.current) return;
+    const request = new AbortController();
+    pending.current = request;
+    setResult("running");
+    const timer = window.setTimeout(() => request.abort(), 30_000);
+    try {
+      const next = await checkLocalMcp(request.signal);
+      if (pending.current === request) setResult(next);
+    } finally {
+      window.clearTimeout(timer);
+      if (pending.current === request) pending.current = null;
+    }
+  }
+
+  const running = result === "running";
+  const failed = !!result && !running && !result.ok;
+  return <>
+    <button type="button" className="v2-btn-pill" disabled={running} onClick={() => void check()}
+      aria-describedby="local-mcp-status"
+      title={en ? "Check local MCP startup and brief retrieval once" : "检查一次本机 MCP 启动和简报检索"}>
+      <ActivityIcon width={14} height={14} />
+      {running ? (en ? "Checking MCP…" : "自检中…") : failed ? (en ? "Retry MCP check" : "重试 MCP 自检")
+        : (en ? "Check MCP" : "MCP 自检")}
+    </button>
+    <span id="local-mcp-status" className="v2-setting-desc" role="status" aria-live="polite"
+      data-state={failed ? "failed" : result && !running ? "passed" : undefined}>
+      {running ? (en ? "Checking startup and brief retrieval…" : "正在检查启动和简报检索…")
+        : result ? mcpCheckText(result, en) : (en ? "Local MCP not checked" : "本机 MCP 尚未检查")}
+    </span>
+  </>;
+}
+
 export function InteropSettingsPanel({
   en,
   view,
@@ -1368,15 +1416,18 @@ export function InteropSettingsPanel({
                   }}>{label}</button>
               ))}
             </div>
-            <button
-              type="button"
-              className="v2-btn-pill"
-              disabled={wizardBusy || detectingAgents}
-              onClick={() => void scanLocalAgents()}
-            >
-              <RefreshIcon width={13} height={13} />
-              <span>{detectingAgents ? en ? "Scanning…" : "扫描中…" : en ? "Scan again" : "重新扫描"}</span>
-            </button>
+            <div className="v2-btn-row">
+              <button
+                type="button"
+                className="v2-btn-pill"
+                disabled={wizardBusy || detectingAgents}
+                onClick={() => void scanLocalAgents()}
+              >
+                <RefreshIcon width={13} height={13} />
+                <span>{detectingAgents ? en ? "Scanning…" : "扫描中…" : en ? "Scan again" : "重新扫描"}</span>
+              </button>
+              <LocalMcpCheck en={en} />
+            </div>
           </div>
 
           {detectionError && <div role="alert" className="answer-error">{en ? "Could not read local clients. Scan again or use manual setup." : "无法读取本机客户端，请重新扫描或使用手动配置。"}</div>}

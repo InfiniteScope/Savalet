@@ -26,6 +26,7 @@ const time = Date.now() - 5000;
 const excluded = "以后叫我不该出现";
 type Result = {
   sessions: ConversationProfileSource[]; fingerprint?: string; unchanged?: boolean; error?: string;
+  refusedTurns?: string[]; pendingTurns?: string[];
   stats: { sessions: number; messages: number; limited: boolean; invalid?: true };
 };
 
@@ -133,6 +134,57 @@ test("OpenCode excludes vetoed conversations and surfaces row and turn limits wi
   assert.deepEqual(result.stats, { sessions: 1, messages: 48, limited: true });
   assert.equal(result.sessions[0]!.turns.at(-1)!.text, "普通提问381");
   assert.doesNotMatch(JSON.stringify(result), /不该出现|不要记录/);
+});
+
+test("OpenCode returns only hashes for confirmed and unfinished refusals and skips general privacy requests", async t => {
+  const read = fixture(t, modern, db => {
+    db.exec("INSERT INTO session_v2 VALUES ('incomplete-thread',NULL,NULL),('stale-thread',NULL,NULL)");
+    const message = db.prepare("INSERT INTO session_message VALUES(?,?,?,?,?,?)");
+    let n = 0;
+    const say = (chat: string, text: string, when: number) =>
+      message.run(String(++n), chat, "user", n, when, JSON.stringify({ text }));
+    for (const chat of ["root", "incomplete-thread"]) {
+      say(chat, excluded, time);
+      say(chat, "Do not save", time + 100);
+    }
+    say("root", "this conversation.", time + 200);
+    say("stale-thread", excluded, time);
+    say("stale-thread", "Please keep this conversation private.", time + 100);
+  });
+  const result = await read();
+  assert.deepEqual(result.sessions, []);
+  assert.doesNotMatch(JSON.stringify(result), /不该出现|incomplete-thread|stale-thread|Do not save|conversation|private/);
+  assert.equal(result.refusedTurns?.length, 1);
+  assert.equal(result.pendingTurns?.length, 1);
+  assert.notDeepEqual(result.refusedTurns, result.pendingTurns);
+  for (const hash of [...result.pendingTurns!, ...result.refusedTurns!]) assert.match(hash, /^[a-f0-9]{64}$/);
+});
+
+test("OpenCode remembers repeated cross-chat refusals before the turn limit, with no text across a skipped attachment", async t => {
+  const read = fixture(t, modern, db => {
+    db.exec("INSERT INTO session_v2 VALUES ('first',NULL,NULL),('second',NULL,NULL),('third',NULL,NULL),('other',NULL,NULL)");
+    const message = db.prepare("INSERT INTO session_message VALUES(?,?,?,?,?,?)");
+    let n = 0;
+    const say = (id: string, text: string, files: object[] = []) =>
+      message.run(String(++n), id, "user", n, time + n, JSON.stringify({ text, files }));
+    say("first", excluded);
+    say("root", "Please do not");
+    say("root", "remember the previous chat.");
+    say("second", excluded);
+    say("root", "上次对话");
+    say("root", "不要记录。");
+    say("third", excluded);
+    say("root", "Please do not");
+    say("root", "remember the previous chat.");
+    say("other", "以后叫我青山");
+    say("root", "不要记录");
+    say("root", "资料在附件中", [{ type: "file" }]);
+    say("root", "上次对话。");
+    for (let i = 0; i < 50; i++) say("root", "其他话题");
+  });
+  const result = await read();
+  assert.deepEqual(result.sessions.flatMap(s => s.turns.map(t => t.text)), ["以后叫我青山"]);
+  assert.doesNotMatch(JSON.stringify(result), /不该出现|不要记录|previous chat|上次对话/);
 });
 
 test("legacy OpenCode honors typed opt-outs alongside attachments but never learns from mixed messages", async t => {

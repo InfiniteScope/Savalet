@@ -10,6 +10,7 @@ import type {
   UserProfileStatus,
 } from "@savalet/contracts";
 import type { LlmGateway } from "@savalet/llm-gateway";
+import type { HistoryDraftBatch } from "./history-drafts.ts";
 
 export const PROFILE_USER_MODULE = "@savalet/profile-user";
 export { forProfileTask } from "./semantic.ts";
@@ -127,6 +128,8 @@ export interface ConversationProfileTurn {
 
 export interface ConversationProfileSource {
   session_id: string;
+  /** Local reader identity for detecting rotation. Never included in wire samples. */
+  history_identity?: string;
   title: string;
   partition_id?: string | null;
   updated_at?: string;
@@ -230,6 +233,7 @@ export interface UserProfileService {
   /** 本机已授权的外部记录。写锁内再检查授权，固定为待审建议。 */
   proposeFromLocalHistory?(
     ctx: RequestContext, inputs: UpsertProfileInput[], canLearn: () => boolean,
+    batch?: HistoryDraftBatch,
   ): Promise<UserProfileEntry[]>;
 
   /** 基于已索引私有知识库目录、文件清单、正文摘录与历史对话归纳用户画像草稿。 */
@@ -295,6 +299,7 @@ export { durableStatement, parseRoutine } from "./experiences.ts";
 export { behaviorSuggestions, excludedFeedback, observeStyle } from "./behavior.ts";
 export { externalOptOut, externalPreference, externalTurnStatement, safeExternalStatement } from "./external-feedback.ts";
 export { externalHistorySuggestions } from "./external-history.ts";
+export { prepareHistoryDrafts, type DraftReceipt } from "./history-drafts.ts";
 export { confirmedInterestTopics, isCurrentInterest, parseInterestStatement } from "./interests.ts";
 export {
   declinesTaskProfile, exampleContextHint, formatTaskBrief, selectTaskPreferences, selectTaskContext, taskSupplementScopes, type TaskProfileOptions,

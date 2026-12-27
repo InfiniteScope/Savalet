@@ -492,6 +492,14 @@ async function startLocal() {
     label: "工作台",
   });
   if (process.env.SAVALET_DESKTOP_HOST === "1") {
+    if (desktopParent && packaged && local && cwd === process.env.SAVALET_HOME) {
+      try {
+        const { publishDesktop } = await import("../apps/cli/src/agent/desktop.ts");
+        publishDesktop(cwd, address.port, process.env.SAVALET_DESKTOP_INSTANCE_ID);
+      } catch {
+        console.warn("未能写入终端连接信息。可用 savalet tui --server 指定工作台地址。");
+      }
+    }
     if (local && !attached) {
       const { rememberDataLocation } = await import("../apps/server/src/data-transfer.ts");
       rememberDataLocation(dataDir);

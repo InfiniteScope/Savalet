@@ -100,6 +100,8 @@ pnpm start
 
 要執行[桌面版](../desktop-platforms.md)，請將最後一行換成 `pnpm --filter @savalet/app-desktop dev`。如果平常主要使用外部助理，可以參考[獨立核心與隨需啟動](../core.md)。
 
+原始碼版工作台啟動後，可在[終端機使用 Work](../cli.md)。用 `savalet tui` 逐項確認並繼續任務，或用 `savalet run` 讓可信任的程式發起唯讀任務。[外部諮詢](../agent-bridge.md)需本人在原終端機逐次核准。
+
 [本機設定與獨立部署](../usage-and-deploy.md) · [檢索效能評測](../../eval/README.md) · [參與開發](../../CONTRIBUTING.md)
 
 ---

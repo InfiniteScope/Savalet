@@ -13,6 +13,28 @@ function makeTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
 }
 
+test("unreadable retrieval preferences cannot re-enable profile embeddings in either reader", t => {
+  const dir = makeTempDir("savalet-rag-profile-");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file_path = join(dir, "rag-settings.json");
+  const config = normalizeAppConfig({}, {});
+  function verify(enabled: boolean) {
+    const live = createRagSettingsStore({ config, file_path, env: {} }).resolveRetrieval();
+    assert.equal(live.preference_embedding_enabled, enabled);
+    assert.equal(readRetrievalPreferences(dir).preference_embedding_enabled, enabled);
+  }
+  verify(true);
+  writeFileSync(file_path, JSON.stringify({ retrieval: { top_k: 4 } }));
+  verify(true);
+  for (const invalid of ["{", "null", "{}", '{"retrieval":[]}', '{"retrieval":{"preference_embedding_enabled":"false"}}']) {
+    writeFileSync(file_path, invalid);
+    verify(false);
+  }
+  renameSync(file_path, join(dir, "before.json"));
+  mkdirSync(file_path);
+  verify(false);
+});
+
 test("RAG update and reset only publish successfully persisted settings", t => {
   const dir = makeTempDir("savalet-rag-write-");
   t.after(() => rmSync(dir, { recursive: true, force: true }));

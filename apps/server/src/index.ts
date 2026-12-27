@@ -331,6 +331,7 @@ export { createCorpusProfileService } from "@savalet/profile-corpus";
 export { redactText } from "@savalet/policy-core";
 
 import { join, resolve } from "node:path";
+import { embeddingSettingsPaths } from "@savalet/contracts/embedding";
 import { loadAppConfig, type LoadAppConfigOptions } from "./config.ts";
 import { createSavaletLogger, type SavaletLogger } from "./logger.ts";
 import { createIpcClient, type AppServices } from "./runtime.ts";
@@ -365,15 +366,7 @@ export async function createServerFromConfig(
     typeof env.SAVALET_TELEMETRY_PATH === "string" && env.SAVALET_TELEMETRY_PATH.trim().length > 0
       ? resolve(cwd, env.SAVALET_TELEMETRY_PATH.trim())
       : join(resolve(cwd, loaded.config.storage.data_dir), "agent-telemetry.jsonl");
-  const modelsPath =
-    typeof env.SAVALET_MODELS_PATH === "string" && env.SAVALET_MODELS_PATH.trim().length > 0
-      ? resolve(cwd, env.SAVALET_MODELS_PATH.trim())
-      : join(resolve(cwd, loaded.config.storage.data_dir), "models.json");
-  const ragSettingsPath =
-    typeof env.SAVALET_RAG_SETTINGS_PATH === "string" &&
-    env.SAVALET_RAG_SETTINGS_PATH.trim().length > 0
-      ? resolve(cwd, env.SAVALET_RAG_SETTINGS_PATH.trim())
-      : join(resolve(cwd, loaded.config.storage.data_dir), "rag-settings.json");
+  const settingsPaths = embeddingSettingsPaths(cwd, loaded.config.storage.data_dir, env);
   const harnessSettingsPath =
     typeof env.SAVALET_HARNESS_SETTINGS_PATH === "string" &&
     env.SAVALET_HARNESS_SETTINGS_PATH.trim().length > 0
@@ -407,8 +400,7 @@ export async function createServerFromConfig(
     savalet_logger: savaletLogger,
     sessions_dir: sessionsDir,
     telemetry_path: telemetryPath,
-    models_path: modelsPath,
-    rag_settings_path: ragSettingsPath,
+    ...settingsPaths,
     harness_settings_path: harnessSettingsPath,
     knowledge_org_path: knowledgeOrgPath,
     atlas_dir: atlasDir,

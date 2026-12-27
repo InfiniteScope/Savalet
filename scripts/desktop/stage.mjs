@@ -1,7 +1,7 @@
 // Stage an allowlist into a new directory. Never copy the repository or a user's data.
 import { fontSource, rustLicenses } from "./licenses.mjs";
 import { artifactDirectory } from "../artifacts.mjs";
-import { build } from "esbuild";
+import { buildScripts } from "./build-scripts.mjs";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
@@ -69,22 +69,7 @@ for (const dir of [canvas, native]) {
   }
 }
 
-const result = await build({
-  entryPoints: {
-    "scripts/start-local": "scripts/start-local.mjs",
-    "scripts/agent-learning-worker": "apps/server/src/agent-learning-worker.mjs",
-    "apps/mcp-server/src/main": "apps/mcp-server/src/main.ts",
-    "apps/cli/src/main": "apps/cli/src/main.ts",
-  },
-  outdir: destination, outExtension: { ".js": ".mjs" }, platform: "node", target: "node24",
-  format: "esm", bundle: true, minify: true, legalComments: "eof", metafile: true, write: false,
-  // The UMD wrapper passes require as a parameter. Its relative impl/*
-  // imports would otherwise be looked up next to the staged launcher.
-  alias: { "jsonc-parser": realpathSync("apps/server/node_modules/jsonc-parser/lib/esm/main.js") },
-  inject: ["scripts/desktop/runtime-home.mjs"],
-  define: { SAVALET_DESKTOP_IDENTIFIER: JSON.stringify(identity) },
-  banner: { js: "import {createRequire as __create} from 'node:module';const require=__create(import.meta.url);" },
-});
+const result = await buildScripts(destination, identity);
 // The build helper can be running at low integrity on Windows. Let the same
 // process that created the fresh stage write the bundle, without changing ACLs.
 for (const file of result.outputFiles) {

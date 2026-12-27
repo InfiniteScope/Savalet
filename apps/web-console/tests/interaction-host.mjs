@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { createSavaletServer, normalizeAppConfig } from "../../server/src/index.ts";
 import { createMockSavaletdClient } from "../../../packages/contracts/src/index.ts";
+import { MockLlmGateway } from "../../../packages/llm-gateway/src/index.ts";
 import { createUserProfileService } from "../../../packages/profile-user/src/index.ts";
 
 const root = process.cwd();
@@ -13,6 +14,8 @@ if (!basename(root).startsWith("savalet-ui-") || root !== homedir() || root !== 
 const profile = join(root, "profile.json");
 const fixture = join(root, "atlas-fixture.json");
 const atlas = existsSync(fixture) ? JSON.parse(readFileSync(fixture, "utf8")) : null;
+const work = existsSync(join(root, "work-fixture"));
+const verifier = work && existsSync(join(root, "work-fixture", "verify.mjs"));
 const ipc = createMockSavaletdClient(atlas?.ipc);
 if (atlas) {
   // The in-memory mock checks scope but otherwise returns the whole fixture.
@@ -35,13 +38,34 @@ const config = normalizeAppConfig({
   ...(atlas?.public ? { deployment: { mode: "server" } } : {}),
   server: { host: "127.0.0.1", port: 0 }, ipc: { endpoint: "http://127.0.0.1:1" },
   web_tools: { enabled: false },
-  workspaces: atlas?.workspaces ?? [], storage: { data_dir: join(root, "data"), sqlite_path: join(root, "db.sqlite") },
+  ...(work ? { plugins: { "local-notes": { enabled: true },
+    ...(verifier ? { "desktop-verifier": { enabled: true } } : {}) } } : {}),
+  workspaces: work ? [
+    { id: "ws_review", name: "Review", visibility: "ws:review", path: "./work-fixture", allow_owner_write: true },
+    { id: "ws_other", name: "Other", visibility: "ws:other", path: "./other", allow_owner_write: false },
+  ] : atlas?.workspaces ?? [],
+  storage: { data_dir: join(root, "data"), sqlite_path: join(root, "db.sqlite") },
   local_admin: { enabled: true, allow_loopback_without_token: !atlas?.public },
 }, env);
 const server = await createSavaletServer({
   cwd: root, config, env, ipc, config_path: null, agent_home_dir: root,
+  ...(verifier ? { desktop_bridge: { async request() { return { status: 200, body: {} }; } } } : {}),
+  ...(work ? { sessions_dir: join(root, "sessions"), harness_settings_path: join(root, "harness-settings.json") } : {}),
   // Exercise the real grant and usage paths without an external provider.
-  llm: {
+  llm: work ? new MockLlmGateway({
+    handler() {
+      if (verifier) return { tool_calls: [{
+        call_id: "review-script", tool_name: "verifier.run_script",
+        arguments: { workspace_id: "ws_review", ...(existsSync(join(root, "work-fixture", "Cargo.toml"))
+          ? { runner: "cargo_test" } : { runner: "node", rel_path: "verify.mjs" }) },
+      }] };
+      const path = ["alpha.md", "beta.md"].find(name => !existsSync(join(root, "work-fixture", name)));
+      return path ? { tool_calls: [{
+        call_id: "create-" + path, tool_name: "local_notes.write",
+        arguments: { workspace_id: "ws_review", rel_path: path, mode: "create", content: "ready" },
+      }] } : { text: "Both files contain ready." };
+    },
+  }) : {
     async generate() {
       return {
         text: JSON.stringify({ items: [] }),

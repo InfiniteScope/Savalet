@@ -14,6 +14,11 @@ use std::{
     sync::LazyLock,
 };
 
+mod preferences;
+
+#[cfg(test)]
+mod preference_tests;
+
 fn read_json(path: &Path) -> Result<Value, String> {
     let info = match std::fs::symlink_metadata(path) {
         Ok(info) => info,
@@ -418,9 +423,7 @@ impl Core {
         domain: Option<&str>,
         budget: usize,
     ) -> Result<(String, bool), String> {
-        let file = self.profile.as_ref().ok_or("SCOPE_FORBIDDEN")?;
-        let store = read_json(file)?;
-        select_preferences(&store, query, domain, budget)
+        read_preferences(self.profile.as_deref(), query, domain, budget)
     }
 }
 
@@ -511,14 +514,34 @@ fn prefer_current(query: &str, hits: &mut [Evidence]) {
     }
 }
 
+fn read_preferences(
+    file: Option<&Path>,
+    query: &str,
+    domain: Option<&str>,
+    budget: usize,
+) -> Result<(String, bool), String> {
+    let file = file.ok_or("SCOPE_FORBIDDEN")?;
+    let query = scenario_text(query);
+    if preferences::declined(&query) {
+        return Ok((String::new(), false));
+    }
+    select_preferences(&read_json(file)?, &query, domain, budget)
+}
+
 fn conflicts_with_language(query: &str, value: &str) -> bool {
     // Use ASCII boundaries so Chinese prose next to a language name is supported.
     static LANGUAGE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?:^|[^a-z0-9_])(c\+\+|cpp|c#|csharp|golang|go|rust|python|typescript|javascript|java|kotlin|swift|ruby|php|scala|lua|dart|c)(?:$|[^a-z0-9_+#])").unwrap()
     });
-    let parse = |s: &str| {
+    let parse = |s: &str, negative: bool| {
         LANGUAGE
             .captures_iter(s)
+            .filter(|m| {
+                preferences::negated(
+                    &s[..m.get(1).unwrap().start()],
+                    &s[m.get(1).unwrap().end()..],
+                ) == negative
+            })
             .map(|m| match &m[1] {
                 "cpp" => "c++".to_string(),
                 "csharp" => "c#".to_string(),
@@ -527,15 +550,20 @@ fn conflicts_with_language(query: &str, value: &str) -> bool {
             })
             .collect::<HashSet<_>>()
     };
-    let requested = parse(query);
-    let defaults = parse(value);
-    !requested.is_empty() && !defaults.is_empty() && requested.is_disjoint(&defaults)
+    let requested = parse(query, false);
+    let defaults = parse(value, false);
+    (!requested.is_empty() && !defaults.is_empty() && requested.is_disjoint(&defaults))
+        || !defaults.is_disjoint(&parse(query, true))
+        || !requested.is_disjoint(&parse(value, true))
 }
 
 // Mirror the literal user-defined triggers in profile-user/scenarios.ts, including
 // ASCII word boundaries for abbreviations embedded in otherwise non-Latin text.
 fn scenario_text(text: &str) -> String {
-    text.chars()
+    static FORMAT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\p{Cf}").unwrap());
+    FORMAT
+        .replace_all(text, "")
+        .chars()
         .map(|c| match c as u32 {
             0xff01..=0xff5e => char::from_u32(c as u32 - 0xfee0).unwrap(),
             _ => c,
@@ -548,12 +576,6 @@ fn scenario_text(text: &str) -> String {
 }
 
 fn scenario_match(text: &str, term: &str) -> bool {
-    static NEGATED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"(?:不要|不谈|不聊|不涉及|不用|不考虑|别用|排除|忽略|无关|不是|\bnot|\bwithout)\s*$",
-        )
-        .unwrap()
-    });
     let word = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
     !term.is_empty()
         && text.match_indices(term).any(|(offset, _)| {
@@ -561,7 +583,6 @@ fn scenario_match(text: &str, term: &str) -> bool {
             let right = &text[offset + term.len()..];
             !(word(left.as_bytes().last()) && word(term.as_bytes().first())
                 || word(right.as_bytes().first()) && word(term.as_bytes().last())
-                || NEGATED.is_match(left)
                 || right.starts_with("无关")
                 || right.starts_with("不相关"))
         })
@@ -578,9 +599,7 @@ fn profile_domain<'a>(
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|e| {
-            e["user_id"] == "owner" && e["visibility"] == "owner-private" && e["status"] == "active"
-        })
+        .filter(|e| approved(e))
         .filter_map(|e| e["scope"].as_str()?.strip_prefix("domain:"))
         .filter(|slug| SLUG.is_match(slug))
         .collect::<HashSet<_>>();
@@ -634,6 +653,15 @@ fn profile_domain<'a>(
         .map_or("global", |(name, _)| *name))
 }
 
+fn approved(entry: &Value) -> bool {
+    entry["user_id"] == "owner"
+        && entry["visibility"] == "owner-private"
+        && entry["status"] == "active"
+        && entry["rejected_at"].is_null()
+        && (entry["origin"] == "explicit"
+            || (entry["pinned"] == true && entry["origin"] == "inferred"))
+}
+
 // A conservative subset of profile-user/task-profile for the standalone binary.
 // Domain selection narrows an existing user_profile grant. No workspace preference is exported.
 fn select_preferences(
@@ -642,22 +670,11 @@ fn select_preferences(
     requested: Option<&str>,
     budget: usize,
 ) -> Result<(String, bool), String> {
-    let q = scenario_text(query);
-    let mentions = |keys: &[&str]| keys.iter().any(|k| q.contains(k));
-    if (mentions(&[
-        "不要",
-        "不用",
-        "忽略",
-        "别",
-        "禁用",
-        "without",
-        "ignore",
-        "do not use",
-    ]) && mentions(&["偏好", "画像", "preference", "profile"]))
-        || store["user_id"] != "owner"
-    {
+    if store["user_id"] != "owner" {
         return Ok((String::new(), false));
     }
+    let request = preferences::Request::new(query);
+    let q = request.positive.as_str();
     let domains: &[(&str, &[&str])] = &[
         (
             "design_ui",
@@ -721,9 +738,9 @@ fn select_preferences(
             &["闲聊", "聊聊天", "聊聊近况", "早安", "晚安"],
         ),
     ];
-    let domain = profile_domain(store, &q, requested, domains)?;
+    let domain = profile_domain(store, q, requested, domains)?;
     let coding = domain == "open_source"
-        || mentions(&[
+        || [
             "代码",
             "实现",
             "重构",
@@ -731,18 +748,38 @@ fn select_preferences(
             "typescript",
             "rust",
             "debug",
-        ]);
+            "code",
+            "implement",
+        ]
+        .iter()
+        .any(|k| scenario_match(q, k));
     let mut ranked = vec![];
     let domain_scope = format!("domain:{domain}");
-    for entry in store["entries"].as_array().into_iter().flatten() {
+    let visible = store["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| {
+            approved(e)
+                && (e["scope"] == "global" || (domain != "global" && e["scope"] == domain_scope))
+        });
+    // An override can veto a replacement, but cannot resurrect the old choice.
+    // A replacement in another category or scope cannot suppress this one.
+    fn identity<'a>(e: &'a Value, field: &str) -> Option<(&'a str, &'a str, &'a str)> {
+        Some((
+            e["scope"].as_str()?,
+            e["category"].as_str()?,
+            e[field].as_str()?,
+        ))
+    }
+    let replaced = visible
+        .clone()
+        .filter_map(|e| identity(e, "supersedes_entry_id"))
+        .collect::<HashSet<_>>();
+    for entry in visible {
         let local = domain != "global" && entry["scope"] == domain_scope;
         let pinned = entry["pinned"] == true;
-        if entry["user_id"] != "owner"
-            || entry["visibility"] != "owner-private"
-            || entry["status"] != "active"
-            || (!local && entry["scope"] != "global")
-            || (!pinned && entry["origin"] != "explicit")
-        {
+        if identity(entry, "entry_id").is_some_and(|id| replaced.contains(&id)) {
             continue;
         }
         let Some(value) = entry["value"].as_str() else {
@@ -750,82 +787,62 @@ fn select_preferences(
         };
         let key = entry["key"].as_str().unwrap_or_default();
         if key.starts_with("decision_")
-            || key.starts_with("routine_")
             || key.starts_with("lesson_")
+            || key.starts_with("episode_")
             || (key == "chat_tone" && domain != "casual_chat")
         {
             continue;
         }
-        let presentation = ["技术分享", "技术汇报", "做演讲", "做报告", "技术交流会"]
-            .iter()
-            .any(|s| value.starts_with(s) || value.starts_with(&format!("做{s}")));
-        if presentation
-            && !mentions(&[
-                "分享",
-                "汇报",
-                "演讲",
-                "讲座",
-                "交流会",
-                "开场白",
-                "幻灯片",
-                "演示文稿",
-            ])
-        {
+        let lower = scenario_text(value);
+        let Some((specificity, choices)) = request.applicable(&lower) else {
+            continue;
+        };
+        let conditional = specificity != preferences::Specificity::General;
+        // A routine label alone is not a task boundary. Do not forward the
+        // method unless its own approved text states the matching condition.
+        if key.starts_with("routine_") && (!conditional || entry["category"] != "workflow") {
             continue;
         }
         let rank = match entry["category"].as_str() {
             Some("constraint") => 4,
-            Some("communication") => 3,
+            Some("communication") if !request.reserved => 3,
             Some("coding_style") if coding || local => 2,
-            Some("workflow") if local || pinned || presentation => 1,
+            Some("workflow") if !request.reserved && (local || pinned || conditional) => 1,
             _ => continue,
         };
-        let lower = value.to_lowercase();
-        if (mentions(&[
-            "只给结论",
-            "只要代码",
-            "不要举例",
-            "不用举例",
-            "no example",
-            "without example",
-        ]) && ["例子", "举例", "类比", "example"]
-            .iter()
-            .any(|s| lower.contains(s)))
-            || (mentions(&["英文回答", "用英语", "in english"]) && lower.contains("中文"))
-            || (mentions(&["中文回答", "用中文", "in chinese"]) && lower.contains("英文"))
+        if rank == 2 && conflicts_with_language(query, &lower) {
+            continue;
+        }
+        let text = value.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.is_empty()
+            || clean(&text).contains("<redacted-")
+            || clean(&lower).contains("<redacted-")
         {
             continue;
         }
-        if rank == 2 && conflicts_with_language(&q, &lower) {
-            continue;
-        }
-        let text = clean(value);
-        if text.contains("<redacted-") {
-            continue;
-        }
-        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        ranked.push((!pinned, 4 - rank, !local, key, text));
+        let field = entry["meta"]["dimension"]
+            .as_str()
+            .or_else(|| entry["label"].as_str().filter(|s| s.contains(" · ")))
+            .map(scenario_text)
+            .filter(|s| !s.is_empty());
+        ranked.push(preferences::Candidate {
+            priority: (
+                pinned,
+                local,
+                specificity,
+                entry["origin"] == "explicit",
+                entry["updated_at"]
+                    .as_str()
+                    .and_then(preferences::updated_at),
+            ),
+            rank,
+            key,
+            field,
+            choices,
+            text,
+        });
     }
-    ranked.sort_by_key(|r| (r.0, r.1, r.2));
-    let mut keys = HashSet::new();
-    let mut seen = HashSet::new();
-    let mut text = String::new();
-    let mut truncated = false;
-    for (_, rank, _, key, value) in ranked {
-        if value.is_empty()
-            || (!key.is_empty() && !keys.insert((rank, key)))
-            || !seen.insert(value.clone())
-        {
-            continue;
-        }
-        let row = format!("- {value}\n");
-        if text.chars().count() + row.chars().count() <= budget {
-            text.push_str(&row)
-        } else {
-            truncated = true;
-        }
-    }
-    Ok((text.trim().into(), truncated))
+    Ok(preferences::render(ranked, budget))
 }
 
 #[cfg(test)]
@@ -881,7 +898,11 @@ mod tests {
         };
         let store = json!({"user_id":"owner","entries":[item("coding_style", "默认用 Python"),
             item("workflow", "做技术分享时，先演示再解释")]});
-        let pick = |q: &str| select_preferences(&store, q, None, 500).unwrap().0;
+        let pick = |q: &str| {
+            select_preferences(&store, &scenario_text(q), None, 500)
+                .unwrap()
+                .0
+        };
         assert!(pick("写代码实现求和").contains("Python"));
         for q in [
             "写一个 Rust 函数",
@@ -910,8 +931,11 @@ mod tests {
           {"scope":"domain:private","user_id":"owner","label":"厨房","keywords":[]},
           {"scope":"domain:plants","user_id":"another","label":"学校","keywords":[]}
         ]});
-        let pick =
-            |q: &str, scope: Option<&str>| select_preferences(&store, q, scope, 500).unwrap().0;
+        let pick = |q: &str, scope: Option<&str>| {
+            select_preferences(&store, &scenario_text(q), scope, 500)
+                .unwrap()
+                .0
+        };
         for q in ["如何阳台种菜", "HERBS", "ｈｅｒｂｓ", "家庭园艺"] {
             assert_eq!(pick(q, None), "- domain:plants");
         }
@@ -922,9 +946,13 @@ mod tests {
             "春日",
             "不要阳台种菜",
             "与家庭园艺无关",
+            "“阳台种菜”这句话是什么意思",
+            "别再讨论家庭园艺",
+            "Please ignore the herbs.",
         ] {
-            assert!(pick(q, None).is_empty());
+            assert!(pick(q, None).is_empty(), "{q}");
         }
+        assert_eq!(pick("不用家庭园艺，改为出门", None), "- domain:travel");
         assert_eq!(pick("家庭园艺", Some("travel")), "- domain:travel");
         assert!(pick("家庭园艺", Some("global")).is_empty());
     }
@@ -943,7 +971,6 @@ mod tests {
         assert_eq!(pick("调整界面", Some("writing"), 500).0, "- 先列提纲");
         assert_eq!(pick("调整界面", None, 4), (String::new(), true));
         assert!(pick("不要举例", None, 500).0.is_empty());
-        assert!(pick("不要使用画像", None, 500).0.is_empty());
         assert!(select_preferences(&store, "test", Some("ws:notes"), 500).is_err());
     }
 }

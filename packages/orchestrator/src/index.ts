@@ -1,5 +1,9 @@
 import { planWork } from "./work-plan.ts";
 export { planWork };
+export { literalTargets } from "./routes/work-targets.ts";
+export { rootTargets, type RootTarget } from "./routes/work-root-targets.ts";
+export { exactScalarPatch, matchesFileLimit } from "./routes/file-limits.ts";
+export { testEdit } from "./routes/work-progress.ts";
 import { declinesLocalLookup, declinesWeb, publicSearchTopics, requestsLocalLookup, webOnlyClause, webAvailable, webCapabilityReply } from "./web-intent.ts";
 import type {
   Answer,
@@ -10,6 +14,7 @@ import type {
   TraceStep,
 } from "@savalet/contracts";
 import { evaluatePolicy, type PolicyAction } from "@savalet/policy-core";
+import { declinesTaskProfile } from "@savalet/profile-user";
 import { UsageMeter } from "@savalet/llm-gateway";
 import { budgetForRoute, decideRouteByRules, hasReplyContext, isSmallTalkMessage, namedFileTask, planRoute } from "@savalet/router";
 import { exactIntegerReply, isCasualShare, isTimeBoxedPlan, type DialogueMode } from "./dialogue.ts";
@@ -201,12 +206,17 @@ export async function handleRequest(
   const meter = new UsageMeter();
   const capability = webCapabilityReply(ctx, deps);
   const arithmetic = exactIntegerReply(ctx);
-  const directText = capability ?? arithmetic;
+  const delegation = deps.agentDelegation && interactionMode === "work" && !ctx.strict_grounding &&
+    ctx.viewer.role === "owner" && deps.tools?.has("agent.delegate");
+  const directText = delegation ? undefined : capability ?? arithmetic;
   const fileTask = ctx.viewer.role === "owner" ? namedFileTask(ctx.message) : undefined;
   let decision: RouteDecision;
   let dialogue: DialogueMode | undefined;
   try {
-    if (directText !== undefined) {
+    if (delegation) {
+      decision = { route: "AGENT_LOOP", planner: "rule", reason: "本轮可提议向外部 Agent 发送纯文本",
+        needs_web: false, budget: budgetForRoute("AGENT_LOOP") };
+    } else if (directText !== undefined) {
       decision = { route: "DIRECT_QUERY", planner: "rule", reason: arithmetic !== undefined ? "直接计算整数结果" : "查询当前会话联网权限",
         needs_web: false, budget: budgetForRoute("DIRECT_QUERY") };
     } else if (webOnlyClause(ctx)) {
@@ -216,6 +226,10 @@ export async function handleRequest(
       dialogue = "no_lookup";
       decision = { route: "LOCAL_RAG", planner: "rule", reason: "本轮按要求仅使用对话或附件",
         needs_web: false, budget: budgetForRoute("LOCAL_RAG") };
+    } else if (interactionMode === "work" && ctx.viewer.role === "owner" && ctx.location?.workspace_id &&
+               !ctx.strict_grounding && planWork(ctx.message).change && deps.tools?.has("workspace.read_file")) {
+      decision = { route:"AGENT_LOOP", planner:"rule", reason:"按本轮要求核对并交付工作区文件",
+        needs_web:false, budget:budgetForRoute("AGENT_LOOP") };
     } else if (interactionMode === "chat" && deps.fileFollowUp &&
                deps.fileFollowUp.workspace_id === ctx.location?.workspace_id && canAutoEscalateToWork(ctx, deps) &&
                deps.tools?.has(deps.fileFollowUp.kind === "continue" ? "local_notes.write" : "workspace.read_file")) {
@@ -312,6 +326,7 @@ export async function handleRequest(
       ctx.viewer.role === "owner" &&
       ownerHarness?.auto_extract_profile_drafts !== false &&
       decision.route !== "DIRECT_QUERY" &&
+      !declinesTaskProfile(ctx.message) &&
       !isExplicitRememberMessage(ctx.message) &&
       deps.userProfile?.extractImplicitDrafts
     ) {

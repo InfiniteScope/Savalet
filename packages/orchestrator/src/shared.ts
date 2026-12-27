@@ -363,7 +363,7 @@ export async function tryGenerate(
   budget: RouteDecision["budget"],
   meter: UsageMeter,
   warnings: string[],
-  options: GatewayRequestOptions = {},
+  { retryReasoningLimit = true, ...options }: GatewayRequestOptions & { retryReasoningLimit?: boolean } = {},
   onError?: (detail: LlmFailureDetail) => void,
 ): Promise<GatewayResponse | null> {
   if (options.signal?.aborted) {
@@ -445,7 +445,7 @@ export async function tryGenerate(
     meter.record(response.usage);
     // Never replay a tool request, partial answer or cancellation. One bounded retry
     // shares the caller's watchdog and explicit output limit, including in SSE mode.
-    if (!response.text.trim() && !response.tool_calls?.length &&
+    if (retryReasoningLimit && !response.text.trim() && !response.tool_calls?.length &&
         (response.output_truncated || (response.reasoning?.trim() && response.usage.output_tokens >= budget.max_output_tokens))) {
       warnings.push("REASONING_LIMIT_RETRY");
       touchWatchdog();
@@ -693,7 +693,7 @@ export async function generateWithTrace(
   { deferTextForToolCall = false, acceptText, ...options }: GatewayRequestOptions & {
     deferTextForToolCall?: boolean;
     /** Validate a pending file operation before exposing a completion claim over SSE. */
-    acceptText?: (text: string) => boolean;
+    acceptText?: (text: string, response: GatewayResponse) => boolean;
   } = {},
   onError?: (detail: LlmFailureDetail) => void,
 ): Promise<GatewayResponse | null> {
@@ -797,7 +797,7 @@ export async function generateWithTrace(
   }
   finishThinking();
   if (
-    response && !flushedDeferred && deferredText.length > 0 && (!acceptText || acceptText(response.text)) &&
+    response && !flushedDeferred && deferredText.length > 0 && (!acceptText || acceptText(response.text, response)) &&
     !response.tool_calls?.some((call) => options.tools?.some((tool) => tool.name === call.tool_name))
   ) {
     for (const chunk of deferredText) onTrace({ type: "text_delta", text: chunk });

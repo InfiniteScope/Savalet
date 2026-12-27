@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {
-  existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync,
+  existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -10,6 +10,7 @@ import {
   createMockSavaletdClient, type RequestContext, type SecurityCheckPathParams, type ToolCall, type ToolResult, type WorkspaceRegisterParams,
 } from "@savalet/contracts";
 import { LlmGatewayError, MockLlmGateway } from "@savalet/llm-gateway";
+import { handleRequest } from "@savalet/orchestrator";
 import { ToolRuntime } from "@savalet/tool-runtime";
 import { createSavaletServer, normalizeAppConfig, parseConfigYaml, type SavaletServerOptions } from "./index.ts";
 import { createWorkspaceTools } from "./workspace-tools.ts";
@@ -87,7 +88,7 @@ async function start(t: TestContext, options: FixtureOptions = {}) {
     }
     return checkPath(params);
   };
-  const server = await createSavaletServer({
+  const build = () => createSavaletServer({
     config, ipc, cwd, config_path: localYaml, env: { SAVALET_OWNER_TOKEN: OWNER_TOKEN },
     knowledge_org_path: join(cwd, "data", "knowledge-org.json"),
     ...(options.persistSessions ? { sessions_dir: join(cwd, "sessions") } : {}),
@@ -95,11 +96,17 @@ async function start(t: TestContext, options: FixtureOptions = {}) {
     ...(options.handler ? { handler: options.handler } : {}),
     ...(options.llm ? { llm: options.llm } : {}),
   });
+  let server=await build();
   t.after(async () => {
     await server.close();
     rmSync(cwd, { recursive: true, force: true });
   });
-  const { port } = await server.listen(0, "127.0.0.1");
+  let { port } = await server.listen(0, "127.0.0.1");
+  async function restart() {
+    await server.close();
+    server=await build();
+    ({port}=await server.listen(0,"127.0.0.1"));
+  }
   async function request(method: string, path: string, body?: unknown, owner = true, headers: Record<string, string> = {}) {
     const response = await fetch(`http://127.0.0.1:${port}${path}`, {
       method,
@@ -130,7 +137,7 @@ async function start(t: TestContext, options: FixtureOptions = {}) {
   }
 
   return {
-    cwd, mountedPath, localYaml, config, server, ipc, live, changes, request, root, port,
+    cwd, mountedPath, localYaml, config, server, ipc, live, changes, request, root, port, restart,
     patch: (id: string, value: unknown, owner = true) => request("PATCH", `${WORKSPACES}/${id}`, value, owner),
     persisted: () => normalizeAppConfig(parseConfigYaml(readFileSync(localYaml, "utf8"))).workspaces,
   };
@@ -846,9 +853,9 @@ test("agent loop write guidance is live, plugin-gated and restricted to local ow
       const { body: { partitions } } = await request("GET", "/api/admin/knowledge-org");
       const mountedPartition = partitions.find(({ scope }: { scope: string }) => scope === "ws:mounted");
       assert.ok(mountedPartition);
-      const guidance = async (owner: boolean, partitionId?: string) => {
+      const guidance = async (owner: boolean, partitionId?: string, workspace_id?: string) => {
         const before = llm.calls.length;
-        const response = await request("POST", "/api/chat", { message, partition_id: partitionId }, owner);
+        const response = await request("POST", "/api/chat", { message, partition_id: partitionId, workspace_id }, owner);
         assert.equal(response.status, 200);
         assert.equal(response.body.answer.route, "AGENT_LOOP");
         const suffix = llm.calls[before]!.envelope.dynamic_suffix.join("\n");
@@ -889,6 +896,15 @@ test("agent loop write guidance is live, plugin-gated and restricted to local ow
       assert.doesNotMatch(writable.line ?? "", /ws_local_notes/);
       assert.match(writable.suffix, /当前对话工作区为「Mounted」（可写）。根工作区：ws_mounted \(scope: ws:mounted，可写\)/);
       assert.ok(writable.suffix.includes(`${secondRoot.body.root.workspace_id} (scope: ws:mounted，只读)`));
+      const other = secondRoot.body.root.workspace_id;
+      const readable = (suffix: string) => suffix.match(/可读 workspace_id：([^。]+)。/)?.[1]?.split("、");
+      assert.deepEqual(readable(writable.suffix),[MOUNTED_ID,other]);
+      for (const workspace of [MOUNTED_ID,other]) {
+        const selected = await guidance(true,undefined,workspace);
+        assert.deepEqual(readable(selected.suffix),[workspace]);
+        assert.ok(selected.suffix.includes("根工作区：" + workspace + " (scope: ws:mounted，"));
+        assert.ok(!selected.suffix.split(/[^\w-]/).includes(workspace === other ? MOUNTED_ID : other),selected.suffix);
+      }
       const writableGlobal = await guidance(true);
       assert.match(writableGlobal.line ?? "", /ws_mounted \(scope: ws:mounted\)、ws_local_notes \(scope: ws:local_notes\)/);
       assert.equal((await patch(MOUNTED_ID, { allow_owner_write: false })).status, 200);
@@ -2263,6 +2279,8 @@ test("workspace aggregate checks both inputs through IPC and respects scope and 
   const runtime=new ToolRuntime();
   for(const tool of createWorkspaceTools(config,{...ipc,async checkPath(p){
     checked.push(p.rel_path);
+    if (p.rel_path === "absent.csv") return {allowed:false,reason_code:"PATH_NOT_FOUND" as const};
+    if (p.rel_path === "different.csv") return {allowed:true,reason_code:"ALLOWED" as const,resolved_rel_path:"other.csv"};
     return p.rel_path==="secret.csv" ? {allowed:false,reason_code:"PATH_FORBIDDEN" as const} : ipc.checkPath(p);
   }})) runtime.register(tool);
   const ctx:RequestContext={request_id:"t",session_id:"s",message:"汇总",received_at:new Date().toISOString(),
@@ -2278,6 +2296,22 @@ test("workspace aggregate checks both inputs through IPC and respects scope and 
   assert.equal(response.status,"success");
   assert.deepEqual(response.content.groups,[{count:1,sum:12,joined_sum:4,difference:8}]);
   assert.deepEqual(checked,["a.csv","b.csv"]);
+  for (const path of ["unknown.csv","absent.csv"]) {
+    const missed = await run(path);
+    assert.equal(missed.status,"failed");
+    assert.equal(missed.content.reason_code,"PATH_NOT_FOUND");
+    assert.deepEqual(missed.content.rel_path,path);
+    assert.equal(missed.content.groups,undefined);
+  }
+  for (const path of ["","report.md"]) {
+    const invalid = await run(path);
+    assert.equal(invalid.status,"failed");
+    assert.equal(invalid.content.reason_code,"INVALID_ARGUMENTS");
+  }
+  const mismatch = await run("different.csv");
+  assert.equal(mismatch.status,"denied");
+  assert.equal(mismatch.content.reason_code,"PATH_FORBIDDEN");
+  assert.doesNotMatch(JSON.stringify(mismatch.content),/other\.csv/);
   assert.equal((await run("secret.csv")).status,"denied");
   assert.equal((await run("../b.csv")).status,"denied");
   assert.equal((await run("b.csv",{...ctx,viewer:{...ctx.viewer,role:"guest"}})).status,"denied");
@@ -2286,15 +2320,631 @@ test("workspace aggregate checks both inputs through IPC and respects scope and 
 });
 
 async function workFixture(t: TestContext, llm: MockLlmGateway) {
-  const { request, mountedPath, patch } = await start(t, { llm, research: false });
+  const { request, mountedPath, patch, restart, ipc } = await start(t, { llm, research: false });
   await patch(MOUNTED_ID, { allow_owner_write: true });
   const { body: { partitions } } = await request("GET", "/api/admin/knowledge-org");
   const partition_id = partitions.find((p: { scope: string }) => p.scope === "ws:mounted").id;
   const run = async (message: string) => (await request("POST", "/api/chat", {
     interaction_mode: "work", partition_id, permission_mode: "auto_write", message,
   })).body.answer;
-  return { run, mountedPath, request, partition_id };
+  return { run, mountedPath, request, partition_id, restart, ipc };
 }
+
+const workRead = (rel_path:string):ToolCall => ({ call_id:"source_"+rel_path,tool_name:"workspace.read_file",
+  arguments:{ workspace_id:MOUNTED_ID,rel_path } });
+
+test("a reference read checks each disk path independently and never follows denied content", async t => {
+  const llm = new MockLlmGateway({handler:({call_index}) => !call_index
+    ? {tool_calls:[workRead("start.md")]} : {text:"已查到入口，后续受限。"}});
+  const {request,mountedPath,ipc,partition_id} = await workFixture(t,llm);
+  writeFileSync(join(mountedPath,"start.md"),"next: step.md\n");
+  writeFileSync(join(mountedPath,"step.md"),"next: blocked.md\n");
+  writeFileSync(join(mountedPath,"blocked.md"),"never in a model prompt\nnext: end.md\n");
+  const check = ipc.checkPath.bind(ipc);
+  const paths: string[] = [];
+  ipc.checkPath = async p => {
+    if (p.op==="read") {
+      paths.push(p.rel_path);
+      if (p.rel_path==="blocked.md") return {allowed:false,reason_code:"PATH_FORBIDDEN"};
+    }
+    return check(p);
+  };
+  const {body:reply} = await request("POST","/api/chat",{
+    interaction_mode:"work", permission_mode:"read_only", partition_id,
+    message:"根据 start.md 沿着引用逐份读取并汇总内容。",
+  });
+  assert.equal(llm.callCount,2);
+  assert.deepEqual(paths,["start.md","step.md","blocked.md"]);
+  assert.ok(reply.answer.warnings.includes("TOOL_DENIED:workspace.read_file"));
+  assert.deepEqual(reply.approvals,[]);
+  const suffix=llm.calls[1]!.envelope.dynamic_suffix.join("");
+  assert.match(suffix,/next: step.md/);
+  assert.doesNotMatch(suffix,/never in a model prompt|next: end.md/);
+});
+
+test("a protected JSON edit rejects unrelated patches, appends and adjacent value changes before the real write", async t => {
+  const settings = "settings.json";
+  const initial = '{"limit":3, "enabled":true}\r\n';
+  const patch = (id:string,rel_path:string,target_text:string,replacement_text:string) => ({
+    call_id:id,tool_name:"local_notes.patch",arguments:{...PATCH_NOTE,rel_path,target_text,replacement_text},
+  });
+  let step=0;
+  const llm = new MockLlmGateway({ handler: () => {
+    switch (step++) {
+      case 0:return {tool_calls:[workRead(settings)]};
+      case 1:return {tool_calls:[
+        patch("wrong","other.json",'"limit":3','"limit":7'),
+        patch("wrong_value",settings,'"limit":3','"limit":6'),
+        patch("adjacent",settings,'"limit":3, "enabled":true','"limit":7, "enabled":false'),
+        {call_id:"append",tool_name:"local_notes.write",arguments:{workspace_id:MOUNTED_ID,mode:"append",rel_path:settings,content:"x"}},
+        patch("right",settings,'"limit":3','"limit":7'),
+      ]};
+      default:return {text:"核对完成。"};
+    }
+  }});
+  const { run,mountedPath }=await workFixture(t,llm);
+  for(const path of [settings,"other.json"]) writeFileSync(join(mountedPath,path),initial);
+  const answer=await run("请修改 settings.json 的 limit 字段改为 7，不要修改其他字段及注释。");
+  assert.ok(answer.warnings.includes("OFF_TARGET_WRITE_SKIPPED"));
+  assert.ok(answer.warnings.includes("READ_ONLY_TURN"));
+  assert.equal(readFileSync(join(mountedPath,settings),"utf8"),initial.replace("3","7"));
+  assert.equal(readFileSync(join(mountedPath,"other.json"),"utf8"),initial);
+  assert.deepEqual(answer.trace.filter((s:ToolCall)=>s.tool_name==="local_notes.patch").map((s:ToolCall)=>s.call_id),["right"]);
+});
+
+test("an unprovable paragraph boundary downgrades automatic edits to an individual approval", async t => {
+  const file="notes.md";
+  const llm = new MockLlmGateway({ handler: () => ({tool_calls:[workRead(file),
+    ...["other.md",file].map(rel_path=>({call_id:"proposal_"+rel_path,tool_name:"local_notes.patch",
+      arguments:{...PATCH_NOTE,rel_path}}))]}) });
+  const { request,mountedPath,partition_id }=await workFixture(t,llm);
+  for (const name of ["other.md",file]) writeFileSync(join(mountedPath,name),"original\n\nuntouched");
+  const {body:reply}=await request("POST","/api/chat",{interaction_mode:"work",partition_id,permission_mode:"auto_write",
+    message:"请修改 notes.md 中的首段，不要修改其他段落。"});
+  assert.equal(reply.work_task?.stage,"approval");
+  assert.equal(reply.approvals.length,1);
+  const [a]=reply.approvals;
+  assert.equal(a.arguments.rel_path,file);
+  assert.equal(readFileSync(join(mountedPath,file),"utf8"),"original\n\nuntouched");
+  assert.equal((await request("POST",CONFIRM,{...a.arguments,approval_id:a.approval_id})).status,200);
+  assert.equal(readFileSync(join(mountedPath,file),"utf8"),"revised\n\nuntouched");
+  assert.equal(readFileSync(join(mountedPath,"other.md"),"utf8"),"original\n\nuntouched");
+});
+
+test("relative protections permit only individual reviewed changes to the named modules across resume", async t => {
+  const paths=["lib/one.py","lib/two.py","lib/doc.md"];
+  const llm=new MockLlmGateway({handler:({call_index})=>{
+    if (call_index>=paths.length) return {text:"三份文件均已核对，未运行测试。"};
+    const path=paths[call_index]!;
+    return {tool_calls:[workRead(path),...["lib/other.py",path].map((rel_path,i)=>({
+      call_id:"edit_"+i,tool_name:"local_notes.patch",arguments:{...PATCH_NOTE,rel_path},
+    }))]};
+  }});
+  const {request,mountedPath,partition_id}=await workFixture(t,llm);
+  mkdirSync(join(mountedPath,"lib"));
+  for (const path of [...paths,"lib/other.py"]) writeFileSync(join(mountedPath,path),"original\r\nunchanged\r\n");
+  const turn={interaction_mode:"work",partition_id,permission_mode:"auto_write",session_id:"work030_protected",
+    message:"原地修改 lib/one.py、lib/two.py 和 lib/doc.md，将原有标识替换为新标识。不要改非目标段落、其他函数或注释，保留换行和空格，无需执行测试。"};
+  let id:string|undefined;
+  for(const path of paths){
+    const {body:reply}=await request("POST","/api/chat",{...turn,work_task_id:id});
+    assert.equal(reply.work_task?.stage,"approval");
+    assert.match(reply.answer.text,/最后一次文件确认后仍需继续一次/);
+    assert.match(reply.answer.text,/\/resume/);
+    id=reply.work_task.id;
+    assert.equal(reply.approvals.length,1);
+    const [a]=reply.approvals;
+    assert.equal(a.arguments.rel_path,path);
+    assert.equal(readFileSync(join(mountedPath,path),"utf8"),"original\r\nunchanged\r\n");
+    assert.equal((await request("POST",CONFIRM,{...a.arguments,approval_id:a.approval_id})).status,200);
+    const [status]=(await request("GET","/api/admin/work-tasks?session_id="+turn.session_id)).body.tasks;
+    assert.equal(status.stage,"paused");
+    assert.equal(status.reason,"CONTINUE");
+    assert.equal(readFileSync(join(mountedPath,path),"utf8"),"revised\r\nunchanged\r\n");
+    assert.equal(readFileSync(join(mountedPath,"lib/other.py"),"utf8"),"original\r\nunchanged\r\n");
+  }
+  const {body:done}=await request("POST","/api/chat",{...turn,work_task_id:id});
+  assert.equal(done.work_task.stage,"completed");
+  assert.equal(done.work_task.files.length,3);
+});
+
+test("approved edits retain safe before/after measurements across a model timeout and server restart",async t=>{
+  const patch=(rel_path:string,target_text:string,replacement_text:string)=>({call_id:"p_"+rel_path,tool_name:"local_notes.patch",
+    arguments:{...PATCH_NOTE,rel_path,target_text,replacement_text}});
+  const csv="records.csv", json="rates.json", code="math.ts", report="summary.md";
+  const llm=new MockLlmGateway({handler:({call_index})=>{
+    switch (call_index) {
+      case 0:return {tool_calls:[patch(csv,"A,13","A,17")]};
+      case 1:return {tool_calls:[patch(csv,"A,17","A,21"),patch(json,'"qty":23','"qty":27')]};
+      case 2:return {tool_calls:[patch(code,"return 0","return 4")]};
+      case 3:throw new LlmGatewayError("TIMEOUT","simulated timeout");
+      case 4:return {tool_calls:[patch(json,"27","31"),{call_id:"summary",tool_name:"local_notes.write",
+        arguments:{workspace_id:MOUNTED_ID,rel_path:report,mode:"create",content:"36 to 44"}}]};
+      default:return {text:"已核对四个文件，数量从 36 变为 44。未运行测试。"};
+    }
+  }});
+  const {request,mountedPath,partition_id,restart}=await workFixture(t,llm);
+  writeFileSync(join(mountedPath,csv),"sku,qty\r\nA,13\r\n");
+  writeFileSync(join(mountedPath,json),'{"qty":23}\n');
+  writeFileSync(join(mountedPath,code),"return 0\n");
+  const turn={interaction_mode:"work",permission_mode:"auto_write",partition_id,session_id:"data-recovery",
+    message:"请原地修改 records.csv、rates.json 和 math.ts，各数量加 4，最后新建 summary.md 汇总修改前后的数量。保留原格式，无需执行测试。"};
+  let id:string|undefined;
+  for(const path of [csv,json,code,null,report]){
+    const {body}=await request("POST","/api/chat",{...turn,work_task_id:id});
+    id=body.work_task.id;
+    if(!path) {
+      assert.equal(body.work_task.stage,"paused",JSON.stringify(body.answer));
+      assert.ok(body.answer.warnings.includes("WORK_INTERRUPTED"));
+      await restart();
+      continue;
+    }
+    assert.equal(body.work_task.stage,"approval",JSON.stringify(body.answer));
+    const [a]=body.approvals;
+    assert.equal(a.arguments.rel_path,path);
+    if (path===json || path===report) assert.ok(body.answer.warnings.includes("DUPLICATE_WRITE_SKIPPED"));
+    assert.equal((await request("POST",CONFIRM,{...a.arguments,approval_id:a.approval_id})).status,200);
+  }
+  const {body}=await request("POST","/api/chat",{...turn,work_task_id:id});
+  assert.equal(body.work_task.stage,"completed",JSON.stringify(body.answer));
+  assert.equal(llm.callCount,6);
+  for (const call of llm.calls.slice(4)) {
+    const prompt=call.envelope.dynamic_suffix.join("\n");
+    assert.match(prompt,/"before":"13","after":"17"/);
+    assert.match(prompt,/"before":"23","after":"27"/);
+    assert.doesNotMatch(prompt,/A,13|return 0/);
+  }
+  assert.equal(readFileSync(join(mountedPath,csv),"utf8"),"sku,qty\r\nA,17\r\n");
+  assert.equal(readFileSync(join(mountedPath,json),"utf8"),'{"qty":27}\n');
+  assert.equal(readFileSync(join(mountedPath,code),"utf8"),"return 4\n");
+  assert.equal(readFileSync(join(mountedPath,report),"utf8").trim(),"36 to 44");
+});
+
+test("rechecking read access before comparison pauses without a model request and permits a fresh authorized retry",async t=>{
+  const rel_path="counts.csv";
+  const llm=new MockLlmGateway({handler:({call_index})=>!call_index
+    ? {tool_calls:[{call_id:"increment",tool_name:"local_notes.patch",arguments:{...PATCH_NOTE,rel_path,
+        target_text:"A,5",replacement_text:"A,8"}}]}
+    : {tool_calls:[{call_id:"deliver",tool_name:"local_notes.write",
+        arguments:{workspace_id:MOUNTED_ID,rel_path:"result.md",mode:"create",content:"5 to 8"}}]}});
+  const {request,mountedPath,partition_id,ipc}=await workFixture(t,llm);
+  const path=join(mountedPath,rel_path);
+  writeFileSync(path,"sku,qty\nA,5\n");
+  const turn={interaction_mode:"work",permission_mode:"controlled_write",partition_id,session_id:"data-revocation",
+    message:"修改 counts.csv，把数量增加 3，最后新建 result.md 汇报修改前后的数量。保留其他内容。"};
+  const {body:first}=await request("POST","/api/chat",turn);
+  const [a]=first.approvals;
+  assert.equal((await request("POST",CONFIRM,{...a.arguments,approval_id:a.approval_id})).status,200);
+  const check=ipc.checkPath;
+  let reads=0;
+  ipc.checkPath=async p=>p.op==="read" && ++reads>1 ? {allowed:false,reason_code:"PATH_FORBIDDEN"} : check(p);
+  const resume={...turn,work_task_id:first.work_task.id};
+  const {body:blocked}=await request("POST","/api/chat",resume);
+  assert.equal(blocked.work_task.stage,"paused");
+  assert.equal(blocked.work_task.can_resume,true);
+  assert.ok(blocked.answer.warnings.includes("WORK_COMPARISON_UNAVAILABLE"));
+  assert.match(blocked.answer.text,/无法安全核对.*不能把现值当作原值.*备份/);
+  assert.equal(llm.callCount,1);
+  assert.deepEqual(blocked.approvals,[]);
+  assert.equal(readFileSync(path,"utf8"),"sku,qty\nA,8\n");
+  assert.equal(existsSync(join(mountedPath,"result.md")),false);
+  ipc.checkPath=check;
+  const {body:retry}=await request("POST","/api/chat",resume);
+  assert.equal(retry.work_task.stage,"approval",retry.answer.text);
+  assert.equal(retry.approvals[0].arguments.rel_path,"result.md");
+  assert.equal(llm.callCount,2);
+});
+
+test("a verified resume rejects an identical patch even when the old anchor survives, and permits a distinct patch", async t=>{
+  const path="one.ts";
+  const patch=(id:string,target_text:string,replacement_text:string)=>({call_id:id,tool_name:"local_notes.patch",
+    arguments:{...PATCH_NOTE,rel_path:path,target_text,replacement_text}});
+  const llm=new MockLlmGateway({handler:({call_index})=>{
+    if (call_index===0) return {tool_calls:[workRead(path),patch("one","label","label_one")]};
+    if (call_index===1) return {tool_calls:[workRead(path),patch("again","label","label_one"),
+      patch("two","second","next")]};
+    if (call_index===2) return {tool_calls:[workRead(path),patch("again2","label","label_one")]};
+    return {text:"已核对两处调整，未运行测试。"};
+  }});
+  const {request,mountedPath,partition_id}=await workFixture(t,llm);
+  writeFileSync(join(mountedPath,path),"label\nsecond\n");
+  const turn={interaction_mode:"work",partition_id,permission_mode:"auto_write",session_id:"work030_repeat",
+    message:"修改 one.ts 内的两处标识，保留其余内容，无需执行测试。"};
+  let id:string|undefined;
+  for(const desired of ["label_one","next"]){
+    const {body:reply}=await request("POST","/api/chat",{...turn,work_task_id:id});
+    id=reply.work_task.id;
+    assert.equal(reply.work_task.stage,"approval");
+    const [a]=reply.approvals;
+    assert.equal(a.arguments.replacement_text,desired);
+    assert.equal((await request("POST",CONFIRM,{...a.arguments,approval_id:a.approval_id})).status,200);
+  }
+  const {body:done}=await request("POST","/api/chat",{...turn,work_task_id:id});
+  assert.equal(done.work_task.stage,"completed");
+  assert.ok(done.answer.warnings.includes("DUPLICATE_WRITE_SKIPPED"));
+  assert.deepEqual(done.approvals,[]);
+  assert.equal(readFileSync(join(mountedPath,path),"utf8"),"label_one\nnext\n");
+});
+
+test("an unnamed protected workbook needs an approved name, mode and format",async t=>{
+  const workbook=JSON.stringify({headers:["Name","Qty"],rows:[["Blue",4]]});
+  const llm=new MockLlmGateway({handler:()=>({tool_calls:[workRead("source.csv"),
+    ...["other.md","nested/book.xlsx","book.xlsx","book.xlsx"].map((rel_path,i)=>({
+      call_id:"book_"+i,tool_name:"local_notes.write",
+      arguments:{workspace_id:MOUNTED_ID,mode:i===2?"append":"create",rel_path,content:workbook}
+    }))]})});
+  const {request,mountedPath,partition_id}=await workFixture(t,llm);
+  writeFileSync(join(mountedPath,"source.csv"),"Name,Qty\nBlue,4\n");
+  const {body:reply}=await request("POST","/api/chat",{interaction_mode:"work",partition_id,permission_mode:"auto_write",
+    message:"根据 source.csv，生成新的 Excel 工作簿，保留原始数据。"});
+  assert.equal(reply.work_task.stage,"approval");
+  assert.equal(reply.approvals.length,1);
+  assert.deepEqual(readdirSync(mountedPath),["source.csv"]);
+  const [a]=reply.approvals;
+  assert.equal(a.arguments.rel_path,"book.xlsx");
+  assert.equal((await request("POST",CONFIRM,{...a.arguments,approval_id:a.approval_id})).status,200);
+  assert.equal(readFileSync(join(mountedPath,"book.xlsx")).subarray(0,2).toString(),"PK");
+  assert.equal(readFileSync(join(mountedPath,"source.csv"),"utf8"),"Name,Qty\nBlue,4\n");
+});
+
+test("a real approval and resume do not re-open writes to repair a malformed read-only summary",async t=>{
+  const rel_path="guide.md";
+  const llm=new MockLlmGateway({handler:({call_index})=>{
+    if (!call_index) return {tool_calls:[workRead(rel_path),{call_id:"proposal",tool_name:"local_notes.patch",
+      arguments:{...PATCH_NOTE,rel_path}}]};
+    if (call_index<3) return {tool_calls:[{...workRead(rel_path),call_id:"check_"+call_index}]};
+    if (call_index===3) return {text:'<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name="local_notes.write">unexpected.md'};
+    return {text:"已核对修改。"};
+  }});
+  const {request,mountedPath,partition_id}=await workFixture(t,llm);
+  writeFileSync(join(mountedPath,rel_path),"original\n\nsecond");
+  const turn={interaction_mode:"work",partition_id,permission_mode:"auto_write",session_id:"work030_summary",
+    message:"请修改 guide.md 中的首段，其他段落不变，然后汇报。"};
+  const {body:first}=await request("POST","/api/chat",turn);
+  const [a]=first.approvals;
+  assert.equal((await request("POST",CONFIRM,{...a.arguments,approval_id:a.approval_id})).status,200);
+  const {body:done}=await request("POST","/api/chat",{...turn,work_task_id:first.work_task.id});
+  assert.equal(done.work_task.stage,"completed");
+  assert.equal(llm.callCount,5);
+  assert.ok(done.answer.warnings.includes("WORK_SUMMARY_RETRY"));
+  for(const call of llm.calls.slice(3)) {
+    assert.equal(call.options.tools,undefined);
+    assert.doesNotMatch(call.envelope.dynamic_suffix.join(""),/unexpected\.md|DSML/);
+  }
+  assert.deepEqual(done.approvals,[]);
+  assert.equal(readFileSync(join(mountedPath,rel_path),"utf8"),"revised\n\nsecond");
+  assert.equal(existsSync(join(mountedPath,"unexpected.md")),false);
+});
+
+test("an outstanding correction on resume needs a new exact approval or stays paused", async t => {
+  const rel_path = "guide.md";
+  const patch = (target_text: string,replacement_text: string): ToolCall => ({
+    call_id: "revision_"+target_text, tool_name: "local_notes.patch",
+    arguments: {...PATCH_NOTE,rel_path,target_text,replacement_text},
+  });
+  const llm = new MockLlmGateway({handler:({call_index})=>{
+    if (!call_index) return {tool_calls:[workRead(rel_path),patch("original","original updated")]};
+    if (call_index === 3 || call_index === 7) return {text:"还有一处修订没有落盘。正在等待你的批准。"};
+    if (call_index === 4) return {tool_calls:[patch("original","original updated")]};
+    if (call_index === 8) return {tool_calls:[patch("second","last")]};
+    if (call_index >= 10) return {text:"已核对两处修改，未运行测试。"};
+    return {tool_calls:[workRead(rel_path)]};
+  }});
+  const {request,mountedPath,partition_id} = await workFixture(t,llm);
+  const disk = join(mountedPath,rel_path);
+  writeFileSync(disk,"original\nsecond\n");
+  const turn = {interaction_mode:"work",partition_id,permission_mode:"controlled_write",session_id:"review-correction",
+    message:"请修改 guide.md 中的两处措辞，其他段落不变，然后汇报。"};
+  const {body:first} = await request("POST","/api/chat",turn);
+  const [a] = first.approvals;
+  assert.equal((await request("POST",CONFIRM,{...a.arguments,approval_id:a.approval_id})).status,200);
+  const resume = {...turn,work_task_id:first.work_task.id};
+  const {body:paused} = await request("POST","/api/chat",resume);
+  assert.equal(paused.work_task.stage,"paused",paused.answer.text);
+  assert.equal(paused.work_task.can_resume,true);
+  assert.equal(paused.work_task.reason,"WORK_INCOMPLETE");
+  assert.ok(paused.answer.warnings.includes("DUPLICATE_WRITE_SKIPPED"));
+  assert.deepEqual(paused.approvals,[]);
+  assert.match(paused.answer.text,/没有待审批.*断点继续/);
+  const {body:next} = await request("POST","/api/chat",resume);
+  assert.equal(next.work_task.stage,"approval",next.answer.text);
+  assert.equal(next.approvals.length,1);
+  const [b] = next.approvals;
+  assert.notEqual(a.approval_id,b.approval_id);
+  assert.equal(b.arguments.target_text,"second");
+  assert.equal(readFileSync(disk,"utf8"),"original updated\nsecond\n");
+  assert.equal((await request("POST",CONFIRM,{...b.arguments,approval_id:b.approval_id})).status,200);
+  const {body:done} = await request("POST","/api/chat",resume);
+  assert.equal(done.work_task.stage,"completed",done.answer.text);
+  assert.equal(readFileSync(disk,"utf8"),"original updated\nlast\n");
+});
+
+test("a document link filters reviewed candidates and never authorizes a patch", async t => {
+  const target="docs/guide.md";
+  const entry="index.json";
+  const duplicate="guide.md";
+  const patch=(id:string,rel_path:string,target_text="A: original")=>({call_id:id,tool_name:"local_notes.patch",
+    arguments:{...PATCH_NOTE,rel_path,target_text,replacement_text:"A: revised"}});
+  const llm=new MockLlmGateway({handler:()=>({tool_calls:[
+    patch("unread",target),workRead(entry),patch("not_read_yet",target),workRead(duplicate),workRead(target),
+    patch("bad_path",duplicate),patch("entry",entry),patch("ambiguous",target,"original"),patch("scoped",target),
+  ]})});
+  const {request,mountedPath,partition_id}=await workFixture(t,llm);
+  mkdirSync(join(mountedPath,"docs"));
+  writeFileSync(join(mountedPath,entry),JSON.stringify({path:target}));
+  const before="A: original\nB: original";
+  for(const p of [duplicate,target]) writeFileSync(join(mountedPath,p),before);
+  const {body:reply}=await request("POST","/api/chat",{interaction_mode:"work",permission_mode:"auto_write",partition_id,
+    message:"根据 index.json 指向的主文档，修改其中一项，不改另一个同名项。"});
+  assert.equal(reply.work_task?.stage,"approval");
+  assert.equal(reply.approvals.length,1);
+  assert.deepEqual(reply.answer.trace.filter((s:ToolCall)=>s.tool_name==="local_notes.patch").map((s:ToolCall)=>s.call_id),["scoped"]);
+  const [a]=reply.approvals;
+  assert.equal(a.arguments.rel_path,target);
+  assert.equal(readFileSync(join(mountedPath,target),"utf8"),before);
+  assert.equal((await request("POST",CONFIRM,{...a.arguments,rel_path:duplicate,approval_id:a.approval_id})).status,409);
+  assert.equal((await request("POST",CONFIRM,{...a.arguments,approval_id:a.approval_id})).status,200);
+  assert.equal(readFileSync(join(mountedPath,target),"utf8"),"A: revised\nB: original");
+  assert.equal(readFileSync(join(mountedPath,duplicate),"utf8"),before);
+});
+
+test("a composition saved to a literal destination keeps creation tools after lookup, or pauses without a receipt",async t=>{
+  for(const deliver of [false,true]){
+    const llm=new MockLlmGateway({handler:({call_index:i})=>{
+      if (!i) return {tool_calls:[workRead("agenda.md")]};
+      if (i===1) return {tool_calls:[workRead("change.md")]};
+      if (i===2) return {tool_calls:[{tool_name:"catalog.query",call_id:"search",arguments:{workspace_id:MOUNTED_ID}}]};
+      if (i===3 || !deliver) return {text:"本轮没有写入工具，无法保存文件。"};
+      if (i===4) return {tool_calls:[{tool_name:"local_notes.write",call_id:"delivery",arguments:{
+        workspace_id:MOUNTED_ID,rel_path:"out/memo.md",content:"在一楼集合。",mode:"create",
+      }}]};
+      return {text:"已保存通知。"};
+    }});
+    const {request,mountedPath,partition_id}=await workFixture(t,llm);
+    writeFileSync(join(mountedPath,"agenda.md"),"后续安排见 change.md");
+    writeFileSync(join(mountedPath,"change.md"),"在一楼集合。");
+    mkdirSync(join(mountedPath,"out"));
+    const message="根据 agenda.md 及后续文件，给志愿者写个活动通知，存到 out/memo.md。只用当前有效的安排。";
+    const {body:reply}=await request("POST","/api/chat",{message,interaction_mode:"work",permission_mode:"auto_write",partition_id});
+    assert.equal(reply.work_task?.stage,deliver?"completed":"paused",reply.answer.text);
+    assert.ok(llm.calls[3]!.options.tools?.some(t=>t.name==="local_notes.write"));
+    assert.ok(llm.calls[4]!.options.tools?.some(t=>t.name==="local_notes.write"));
+    assert.ok(llm.calls[4]!.envelope.dynamic_suffix.join("").includes("本轮工具列表包含 local_notes.write"));
+    assert.equal(reply.answer.warnings.includes("NO_WRITE_RECEIPT"),!deliver);
+    assert.equal(existsSync(join(mountedPath,"out/memo.md")),deliver);
+    assert.equal(llm.callCount,deliver?6:5);
+  }
+});
+
+test("a protected multi-source repair requires current reads, language and folder scope, and separate confirmations",async t=>{
+  const spec="ledger/guide.md",a="ledger/totals.py",b="ledger/entries.py";
+  const outside="entries.py",other="ledger/totals.ts";
+  const patch=(call_id:string,rel_path:string,target_text="previous")=>({call_id,tool_name:"local_notes.patch",
+    arguments:{...PATCH_NOTE,rel_path,target_text,replacement_text:"corrected"}});
+  const llm=new MockLlmGateway({handler:({call_index})=>{
+    switch(call_index){
+      case 0:return {tool_calls:[workRead(a),workRead(outside),workRead(other)]};
+      case 1:return {tool_calls:[patch("missing_source",a),workRead(spec)]};
+      case 2:return {tool_calls:[patch("spec",spec),patch("wrong_language",other),patch("wrong_folder",outside),
+        patch("unread",b),patch("ambiguous",a,"same"),patch("first",a)]};
+      case 3:return {tool_calls:[workRead(spec),workRead(a),workRead(b)]};
+      case 4:return {tool_calls:[patch("second",b)]};
+      default:return {text:"Updated both source files, preserving all unrelated details."};
+    }
+  }});
+  const {request,mountedPath,partition_id}=await workFixture(t,llm);
+  mkdirSync(join(mountedPath,"ledger"));
+  const before="# same same\nprevious\n";
+  for(const path of [a,b,spec,other,outside]) writeFileSync(join(mountedPath,path),before);
+  const requestBody={interaction_mode:"work",permission_mode:"auto_write",session_id:"ledger-review",partition_id,
+    message:"Fix the ledger module in this repository using the instructions in ledger/guide.md. Edit the existing Python files in place. Keep the public interface unchanged. Do not edit documentation."};
+  const {body:first}=await request("POST","/api/chat",requestBody);
+  assert.equal(first.work_task?.stage,"approval",first.answer.text);
+  assert.equal(first.approvals.length,1);
+  assert.deepEqual(first.answer.trace.filter((s:ToolCall)=>s.tool_name==="local_notes.patch").map((s:ToolCall)=>s.call_id),["first"]);
+  const disk=(path:string)=>readFileSync(join(mountedPath,path),"utf8");
+  assert.equal(disk(a),before);
+  const [one]=first.approvals;
+  assert.equal(one.arguments.rel_path,a);
+  assert.equal((await request("POST",CONFIRM,{...one.arguments,approval_id:one.approval_id})).status,200);
+  const resume={...requestBody,work_task_id:first.work_task.id};
+  const {body:second}=await request("POST","/api/chat",resume);
+  assert.equal(second.work_task?.stage,"approval",second.answer.text);
+  assert.equal(second.approvals.length,1);
+  const [two]=second.approvals;
+  assert.notEqual(one.approval_id,two.approval_id);
+  assert.equal(two.arguments.rel_path,b);
+  assert.equal(disk(a),before.replace("previous","corrected"));
+  assert.equal(disk(b),before);
+  assert.equal((await request("POST",CONFIRM,{...two.arguments,approval_id:two.approval_id})).status,200);
+  const {body:done}=await request("POST","/api/chat",resume);
+  assert.equal(done.work_task.stage,"completed",done.answer.text);
+  assert.equal(disk(b),before.replace("previous","corrected"));
+  for(const path of [spec,other,outside]) assert.equal(disk(path),before);
+});
+
+test("template, preferences, code and prompt terms cannot redirect a protected two-file delivery", async t => {
+  let step=0;
+  const llm = new MockLlmGateway({ handler: () => {
+    switch(step++){
+      case 0:return {tool_calls:[workRead("raw.csv")]};
+      case 1:return {tool_calls:[
+        {call_id:"source_patch",tool_name:"local_notes.patch",arguments:{...PATCH_NOTE,rel_path:"raw.csv"}},
+        ...["raw.csv","review.md","audit.json"].map((rel_path,i)=>({call_id:"artifact_"+i,tool_name:"local_notes.write",
+          arguments:{workspace_id:MOUNTED_ID,rel_path,mode:i?"create":"append",content:i===2?'{"data":1}':"ready"}})),
+      ]};
+      default:return {text:"核对完成。"};
+    }
+  }});
+  const { run,mountedPath }=await workFixture(t,llm);
+  writeFileSync(join(mountedPath,"raw.csv"),"original\n1\n");
+  await run("根据 raw.csv 中的模板、偏好、代码和提示生成 review.md 和 audit.json，不要修改原始数据。");
+  assert.equal(readFileSync(join(mountedPath,"raw.csv"),"utf8"),"original\n1\n");
+  assert.equal(readFileSync(join(mountedPath,"review.md"),"utf8").trim(),"ready");
+  assert.deepEqual(JSON.parse(readFileSync(join(mountedPath,"audit.json"),"utf8")),{data:1});
+});
+
+test("a version-sensitive edit cannot use one superseded document before the requested current source", async t => {
+  const edit=(replacement_text:string)=>({call_id:replacement_text,tool_name:"local_notes.patch",
+    arguments:{...PATCH_NOTE,rel_path:"settings.md",replacement_text}});
+  let step=0;
+  const instructions:string[]=[];
+  const llm = new MockLlmGateway({handler: ({envelope}) => {
+    instructions.push(envelope.stable_prefix.join("\n"));
+    switch(step++) {
+      case 0:return {tool_calls:[workRead("draft.md"),workRead("settings.md"),edit("obsolete")]};
+      case 1:return {tool_calls:[workRead("current.md"),edit("premature")]};
+      case 2:return {tool_calls:[edit("effective")]};
+      default:return {text:"已核对。"};
+    }
+  }});
+  const { run,mountedPath }=await workFixture(t,llm);
+  writeFileSync(join(mountedPath,"draft.md"),"obsolete");
+  writeFileSync(join(mountedPath,"current.md"),"effective");
+  writeFileSync(join(mountedPath,"settings.md"),"original");
+  const answer=await run("根据 draft.md 和 current.md，只采用现行生效项，修改 settings.md。");
+  assert.ok(instructions[0]?.includes("维持现状"));
+  assert.ok(answer.warnings.includes("SOURCE_CHECK_PENDING"));
+  assert.deepEqual(answer.trace.filter((s:ToolCall)=>s.tool_name==="local_notes.patch").map((s:ToolCall)=>s.call_id),["effective"]);
+  assert.equal(readFileSync(join(mountedPath,"settings.md"),"utf8"),"effective");
+});
+
+test("review shared current values before proposing a version-sensitive patch, without guessing which source governs",async t=>{
+  const message="对比 archive.md 和 current.md，以 current.md 的生效通知为准，修改 limits.json 和 guide.md。只改通知明确指定的字段。";
+  const original='{"north":35,"east":18}';
+  const draft='{"north":61,"east":24}';
+  const corrected='{"north":35,"east":24}';
+  const question="两份通知对北区时限有分歧。请确认北区应保留 35 还是调整为 61？";
+  const proposal=(call_id:string,replacement_text:string)=>({call_id,tool_name:"local_notes.patch",
+    arguments:{...PATCH_NOTE,rel_path:"limits.json",target_text:original,replacement_text}});
+  for(const result of ["corrected","ask","justified"]){
+    const llm=new MockLlmGateway({handler:({call_index})=>{
+      if(!call_index) return {tool_calls:[proposal("initial",draft),proposal("same_batch",draft)]};
+      if(call_index===1 && result!=="ask") return {tool_calls:[proposal("reviewed",result==="corrected"?corrected:draft)]};
+      return {text:question};
+    }});
+    const {request,mountedPath,partition_id}=await workFixture(t,llm);
+    writeFileSync(join(mountedPath,"archive.md"),"北区 61，东区 16");
+    writeFileSync(join(mountedPath,"current.md"),result==="justified" ? "北区 61，东区改为 24" : "北区维持现状，东区改为 24");
+    writeFileSync(join(mountedPath,"limits.json"),original);
+    writeFileSync(join(mountedPath,"guide.md"),"现行时限为北区 35，东区 18。");
+    const {body:reply}=await request("POST","/api/chat",{message,interaction_mode:"work",permission_mode:"auto_write",partition_id});
+    assert.equal(llm.callCount,2,reply.answer.text);
+    const first=llm.calls[0]!.envelope.dynamic_suffix.join("");
+    for(const marker of ["北区 61，东区 16","东区改为 24","现行时限为北区 35","north","各目标现值"]) assert.ok(first.includes(marker),marker);
+    assert.ok(llm.calls[1]!.envelope.dynamic_suffix.join("").includes("上份差异尚未提交"));
+    assert.ok(reply.answer.warnings.includes("SOURCE_CHECK_PENDING"));
+    assert.equal(readFileSync(join(mountedPath,"limits.json"),"utf8"),original);
+    if(result==="ask"){
+      assert.equal(reply.work_task.stage,"paused");
+      assert.deepEqual(reply.approvals,[]);
+      assert.match(reply.answer.text,/请确认北区/);
+    } else {
+      assert.equal(reply.work_task.stage,"approval",reply.answer.text);
+      assert.deepEqual(reply.answer.trace.filter((s:ToolCall)=>s.tool_name==="local_notes.patch").map((s:ToolCall)=>s.call_id),["reviewed"]);
+      assert.equal(reply.approvals.length,1);
+      assert.equal(reply.approvals[0].arguments.replacement_text,result==="corrected"?corrected:draft);
+    }
+  }
+});
+
+test("parallel outputs and a later addendum need all receipts even when the model dismisses the remaining work",async t=>{
+  const message="把已有文件 records.csv 拆分成两份表，匹配的存入根目录 yes.csv，其余的放在根目录 no.csv。保留表头顺序。再给根目录加一个 totals.json，写清记录数。";
+  const paths=["yes.csv","no.csv","totals.json"];
+  for(const complete of [true,false]){
+    const prompts:string[]=[];
+    const llm=new MockLlmGateway({handler:({call_index,envelope})=>{
+      prompts.push(envelope.dynamic_suffix.join("\n"));
+      if (!call_index) return {tool_calls:[workRead("records.csv")]};
+      if (call_index===1) return {tool_calls:paths.slice(0,complete?3:1).map((rel_path,i)=>({
+        call_id:"save_"+i,tool_name:"local_notes.write",arguments:{workspace_id:MOUNTED_ID,mode:"create",rel_path,
+          content:["flag\nyes\n","flag\nno\n",'{"rows":2}'][i]}}))};
+      return {text:complete?"已写入三份结果。":"资料中有两行记录。我只需交付第一份，其余两份不需要写入。"};
+    }});
+    const {request,mountedPath,partition_id}=await workFixture(t,llm);
+    writeFileSync(join(mountedPath,"records.csv"),"flag\nyes\nno\n");
+    const {body:reply}=await request("POST","/api/chat",{message,interaction_mode:"work",partition_id,permission_mode:"auto_write"});
+    assert.ok(prompts.every(p=>!p.includes("仅交付 yes.csv")));
+    assert.ok(!reply.answer.warnings.includes("OFF_TARGET_WRITE_SKIPPED"));
+    assert.equal(reply.work_task.stage,complete?"completed":"rolled_back");
+    assert.equal(reply.work_task.can_resume,!complete);
+    for(const path of paths) assert.equal(existsSync(join(mountedPath,path)),complete,path);
+    if (!complete) {
+      assert.ok(reply.answer.warnings.includes("WORK_INCOMPLETE"));
+      assert.match(reply.answer.text,/资料中有两行记录/);
+      assert.doesNotMatch(reply.answer.text,/其余两份不需要/);
+    }
+    assert.equal(readFileSync(join(mountedPath,"records.csv"),"utf8"),"flag\nyes\nno\n");
+  }
+});
+
+test("an automatic scope restriction explains the protected area without overriding explicit read-only mode",async t=>{
+  const message="Apply guidance.md to the route function in travel.ts and the Costs section of rates.md. Keep everything in historical_rates intact. Static review only.";
+  const sources=["guidance.md","travel.ts","rates.md"];
+  for (const permission_mode of ["controlled_write","auto_write","read_only"]) {
+    const explicit=permission_mode==="read_only";
+    const reply=explicit ? "You requested read-only mode." : "The workspace is read-only. Changes are waiting for your approval.";
+    const llm=new MockLlmGateway({handler:({call_index})=>!call_index ? {tool_calls:sources.map(workRead)} : {text:reply}});
+    const {request,mountedPath,partition_id}=await workFixture(t,llm);
+    for (const name of sources) writeFileSync(join(mountedPath,name),"original");
+    const {body}=await request("POST","/api/chat",{interaction_mode:"work",partition_id,permission_mode,message,
+      readOnlyForScope:explicit});
+    assert.ok(llm.calls.every(c=>!c.options.tools?.some(tool=>/local_notes\.(patch|write)|verifier\.run_script/.test(tool.name))));
+    assert.deepEqual(body.approvals,[]);
+    for (const name of sources) assert.equal(readFileSync(join(mountedPath,name),"utf8"),"original");
+    if (explicit) assert.equal(body.answer.text,reply);
+    else {
+      assert.ok(body.answer.warnings.includes("READ_ONLY_TURN"));
+      assert.match(body.answer.text,/historical_rates/);
+      assert.match(body.answer.text,/relative path/);
+      assert.doesNotMatch(body.answer.text,/workspace is read-only|waiting for your approval/);
+    }
+  }
+});
+
+test("read-only write requests report the missing capability even if the model correctly declines without a tool",async t=>{
+  const reply="本轮只读，无法创建数字文件。";
+  const {request,partition_id,mountedPath}=await workFixture(t,new MockLlmGateway({handler:()=>({text:reply})}));
+  for(const [message,expected] of [
+    ["创建文件 result.md 并写入数字 24。",true],
+    ["Create output.md with the number 17.",true],
+    ["请描述如何创建 result.md 文件。",false],
+    ["Explain how to create output.md.",false],
+    ["列出可用的 Markdown 文件。",false],
+  ] as const){
+    const {body:{answer}}=await request("POST","/api/chat",{interaction_mode:"work",partition_id,permission_mode:"read_only",message});
+    assert.equal(answer.warnings.includes("READ_ONLY_TURN"),expected,message);
+    assert.equal(answer.text,reply,message);
+  }
+  assert.deepEqual(readdirSync(mountedPath),[]);
+});
+
+test("read-only answers preserve refusal, source facts and quoted status, while false success is removed",async t=>{
+  const statements=[
+    "已完成文档读取。本次是只读模式，没有权限写入。文档写明交接日是周五。",
+    "文档原文是“报告已生成”。本轮只读，无法创建文件。若写入成功后需要验证，可以再回读。交接日是周五。",
+    "文档写明交接日是周五。当前只读，缺少写入权限。我已将结果保存到 result.md。",
+    "本轮只读。文档说明交接日是周五。记录仍在审核中，并非已完成。",
+  ];
+  for (const [i,text] of statements.entries()) {
+    const llm=new MockLlmGateway({handler:({call_index})=>call_index===0
+      ? {tool_calls:[workRead("brief.md")]} : {text}});
+    const {request,mountedPath,partition_id}=await workFixture(t,llm);
+    writeFileSync(join(mountedPath,"brief.md"),"交接日是周五。\n报告已生成");
+    const {body:reply}=await request("POST","/api/chat",{interaction_mode:"work",partition_id,permission_mode:"read_only",
+      message:"根据 brief.md 创建 result.md。若无法写入请说明原因，并回答交接日是哪天。"});
+    assert.ok(llm.calls.every(c=>!c.options.tools?.some(t=>t.name==="local_notes.write")));
+    assert.ok(llm.calls.at(-1)?.envelope.stable_prefix.some(s=>s.includes("本轮只读")));
+    assert.match(reply.answer.text,/只读/);
+    assert.match(reply.answer.text,/交接日是周五/);
+    assert.doesNotMatch(reply.answer.text,/已将结果保存/);
+    assert.ok(reply.answer.warnings.includes("READ_ONLY_TURN"));
+    assert.equal(reply.answer.warnings.includes("NO_WRITE_RECEIPT"),i===2);
+    assert.equal(reply.answer.warnings.includes("UNSUPPORTED_COMPLETION"),i===2);
+    if (i!==2) assert.equal(reply.answer.text,text);
+    assert.deepEqual(readdirSync(mountedPath),["brief.md"]);
+  }
+});
 
 test("project work keeps earlier sources across scans and scopes patches to the requested language", async t => {
   const sources = Array.from({ length: 11 }, (_, i) => "part" + i + ".ts");
@@ -2331,6 +2981,67 @@ test("project work keeps earlier sources across scans and scopes patches to the 
   assert.equal(answer.trace.filter((s: ToolCall) => s.tool_name === "workspace.read_file").length, 13);
   for (const f of ["part0.ts", "part10.ts"]) assert.equal(readFileSync(join(mountedPath, f), "utf8"), "// " + f + " updated");
   assert.equal(readFileSync(join(mountedPath, "spec.md"), "utf8"), "// spec.md original");
+});
+
+test("Work compares grouped sums before writing and the next attempt still needs the original approvals", async t=>{
+  const totals = (sum:string):ToolCall=>({tool_name:"workspace.aggregate",call_id:"col_"+sum,
+    arguments:{workspace_id:MOUNTED_ID,rel_path:"book.csv",group_by:"branch",sum}});
+  const exact='{"south":[4,3.5],"north":[7,12.75]}';
+  const file=(rel_path:string,content:string):ToolCall=>({tool_name:"local_notes.write",call_id:"save_"+rel_path,
+    arguments:{workspace_id:MOUNTED_ID,rel_path,mode:"create",content}});
+  const byBranch=(content:string)=>file("totals.json",content);
+  const best=file("best.txt","north");
+  const llm=new MockLlmGateway({handler:({call_index:i})=>{
+    if (!i) return {tool_calls:[totals("amount"),totals("units")]};
+    if (i===1) return {tool_calls:[byBranch('{"north":[7,2.5],"south":[4,3.5]}'),best]};
+    if (i===2) return {tool_calls:[byBranch(exact),best]};
+    return {text:"已完成交付。"};
+  }});
+  const {request,mountedPath,partition_id}=await workFixture(t,llm);
+  writeFileSync(join(mountedPath,"book.csv"),"branch,units,amount\nnorth,4,2.50\nsouth,4,3.50\nnorth,3,10.25\n");
+  const {body:reply}=await request("POST","/api/chat",{interaction_mode:"work",partition_id,permission_mode:"controlled_write",
+    message:"请按 branch 分组汇总 book.csv，写入 totals.json，格式 {branch:[units合计,amount合计]}。另创建 best.txt 记录最高组名称。"});
+  assert.equal(reply.work_task.stage,"approval",reply.answer.text);
+  assert.equal(reply.approvals.length,1);
+  assert.equal(llm.callCount,3);
+  const retry=llm.calls[2]!.envelope.dynamic_suffix.join("\n");
+  assert.ok(retry.includes('"columns":["units","amount"],"group":"north","sums":[7,12.75]'),retry);
+  assert.ok(reply.answer.warnings.includes("SOURCE_CHECK_PENDING"));
+  const [a]=reply.approvals;
+  assert.equal(a.arguments.content,exact);
+  assert.equal(existsSync(join(mountedPath,"totals.json")),false);
+  assert.equal(existsSync(join(mountedPath,"best.txt")),false);
+  assert.equal((await request("POST",CONFIRM,{...a.arguments,approval_id:a.approval_id})).status,200);
+  assert.equal(readFileSync(join(mountedPath,"totals.json"),"utf8"),exact);
+  assert.equal(existsSync(join(mountedPath,"best.txt")),false);
+});
+
+for (const repair of [false,true]) test("automatic grouped delivery stops at the first mismatch until the model corrects it: "+repair, async t=>{
+  const source="usage.tsv";
+  const table=(sum:string):ToolCall=>({tool_name:"workspace.aggregate",call_id:sum,
+    arguments:{workspace_id:MOUNTED_ID,rel_path:source,group_by:"owner",sum}});
+  const create=(rel_path:string,content:string):ToolCall=>({tool_name:"local_notes.write",call_id:rel_path,
+    arguments:{workspace_id:MOUNTED_ID,rel_path,content}});
+  const good='{"red":[4,70],"blue":[1,15]}';
+  const bad='{"blue":[1,15],"red":[4,40]}';
+  const claim="文件均已核对，与明细一致。";
+  const llm=new MockLlmGateway({handler:({call_index:i})=>{
+    if (i===0) return {tool_calls:[table("fees"),table("days")]};
+    if (i===1) return {tool_calls:[create("high.txt","red"),create("counts.json",bad)]};
+    if (i===2 && repair) return {tool_calls:[create("counts.json",good)]};
+    return {text:claim};
+  }});
+  const {request,mountedPath,partition_id}=await workFixture(t,llm);
+  writeFileSync(join(mountedPath,source),"owner\tdays\tfees\nred\t2\t30\nblue\t1\t15\nred\t2\t40\n");
+  const {body}=await request("POST","/api/chat",{interaction_mode:"work",partition_id,permission_mode:"auto_write",
+    message:"汇总 usage.tsv，按 owner 分组求和。创建 counts.json，格式 {owner:[days,fees]}。创建 high.txt 存最高组名。"});
+  assert.notEqual(body.answer.text,claim);
+  assert.equal(body.answer.warnings.includes("SOURCE_CHECK_PENDING"),!repair,body.answer.text);
+  assert.equal(body.work_task.stage==="completed",repair,body.answer.text);
+  assert.equal(body.answer.warnings.includes("WORK_INCOMPLETE"),!repair);
+  assert.equal(existsSync(join(mountedPath,"counts.json")),repair);
+  assert.equal(existsSync(join(mountedPath,"high.txt")),repair);
+  if (repair) assert.equal(readFileSync(join(mountedPath,"counts.json"),"utf8"),good);
 });
 
 test("Work retries one text-only aggregate delivery and verifies the resulting file", async t => {
@@ -2400,6 +3111,33 @@ const editFile = (rel_path: string): ToolCall => ({
   call_id: "edit_" + rel_path, tool_name: "local_notes.patch", arguments: { ...PATCH_NOTE, rel_path },
 });
 
+test("a document mentioning approval never replaces confirmation for either conditional edit", async t => {
+  const names = ["bulletin.txt","news.txt"];
+  const llm = new MockLlmGateway({handler: ({call_index:i}) => {
+    if (i===0 || i===2) return {tool_calls:[workRead("vote.txt"), ...names.map(workRead)]};
+    if (i===1 || i===3) return {tool_calls:[editFile(names[i===1 ? 0 : 1]!)]};
+    return {text:"已核对结果。"};
+  }});
+  const {request,mountedPath,partition_id} = await workFixture(t,llm);
+  writeFileSync(join(mountedPath,"vote.txt"),"已批准。");
+  for (const name of names) writeFileSync(join(mountedPath,name),"original");
+  const content = () => names.map(name=>readFileSync(join(mountedPath,name),"utf8"));
+  const turn = {interaction_mode:"work",partition_id,permission_mode:"auto_write",session_id:"conditional-edits",
+    message:"请核对公告是否生效，若批准，同时改 bulletin.txt 和 news.txt，保留格式。未批准不要改。"};
+  let work_task_id:string|undefined;
+  for (const name of names) {
+    const {body:reply} = await request("POST","/api/chat",{...turn,work_task_id});
+    work_task_id=reply.work_task.id;
+    assert.equal(reply.work_task.stage,"approval",reply.answer.text);
+    assert.equal(reply.approvals.length,1);
+    const [a]=reply.approvals;
+    assert.equal(a.arguments.rel_path,name);
+    assert.deepEqual(content(),[name===names[0] ? "original" : "revised","original"]);
+    assert.equal((await request("POST",CONFIRM,{...a.arguments,approval_id:a.approval_id})).status,200);
+  }
+  assert.deepEqual(content(),["revised","revised"]);
+});
+
 test("HTTP 402 rolls back four edits, a creation and an append. Resume reuses the verified progress", async t => {
   let calls = 0;
   let during = "";
@@ -2465,6 +3203,75 @@ test("HTTP 402 rolls back four edits, a creation and an append. Resume reuses th
   assert.equal(existsSync(path("created.ts")),false);
 });
 
+test("an orchestrator exception after a tool rolls back automatic work, keeps approved files and discards undelivered proposals", async t => {
+  for (const permission_mode of ["auto_write", "controlled_write"]) {
+    for (const edited of [false, true]) await t.test(permission_mode + (edited ? " with a later edit" : ""), async child => {
+      const auto = permission_mode === "auto_write";
+      let fail = auto;
+      const llm = new MockLlmGateway({ handler: ({ call_index }) => {
+        if (auto && call_index) return { text: "已核对 first.md。" };
+        const rel_path = call_index ? "second.md" : "first.md";
+        return { tool_calls: [{ call_id: "write_" + call_index, tool_name: "local_notes.write",
+          arguments: { workspace_id: MOUNTED_ID, rel_path, mode: "create", content: "ready" } }] };
+      } });
+      const { request, patch, mountedPath, restart } = await start(child, {
+        llm, research: false, persistSessions: true,
+        handler(ctx, deps) {
+          const runtime = deps.tools!;
+          const invoke = runtime.invoke.bind(runtime);
+          runtime.invoke = async (context, call) => {
+            const result = await invoke(context, call);
+            if (fail && call.tool_name === "local_notes.write") {
+              fail = false;
+              if (edited) writeFileSync(first, "owner's edit");
+              throw new Error("synthetic interruption after tool result");
+            }
+            return result;
+          };
+          return handleRequest(ctx, deps);
+        },
+      });
+      await patch(MOUNTED_ID, { allow_owner_write: true });
+      const first = join(mountedPath, "first.md"), second = join(mountedPath, "second.md");
+      const turn = { permission_mode, interaction_mode: "work", workspace_id: MOUNTED_ID, session_id: "interrupted-tool",
+        message: auto ? "请创建 first.md，内容为 ready。" : "请创建 first.md 和 second.md，内容为 ready。" };
+      const confirm = (a: { arguments: Record<string, unknown>; approval_id: string }) =>
+        request("POST", CONFIRM, { ...a.arguments, approval_id: a.approval_id });
+      let id: string | undefined;
+      if (!auto) {
+        const { body } = await request("POST", "/api/chat", turn);
+        assert.equal((await confirm(body.approvals[0])).status, 200);
+        assert.equal(readFileSync(first, "utf8").trim(), "ready");
+        id = body.work_task.id;
+        fail = true;
+      }
+      const { body } = await request("POST", "/api/chat/stream", { ...turn, work_task_id: id });
+      assert.ok(body.answer.warnings.includes("ORCHESTRATOR_ERROR"), body.answer.text);
+      assert.deepEqual(body.approvals, []);
+      assert.equal(existsSync(second), false);
+      assert.equal(body.work_task.stage, edited ? "conflict" : auto ? "rolled_back" : "paused");
+      if (edited) {
+        assert.equal(readFileSync(first, "utf8"), "owner's edit");
+        assert.equal(body.work_task.can_resume, false);
+        return;
+      }
+      assert.equal(body.work_task.reason, "ORCHESTRATOR_ERROR");
+      assert.equal(body.work_task.can_resume, true);
+      assert.equal(existsSync(first), !auto);
+      await restart();
+      const { body: resumed } = await request("POST", "/api/chat", { ...turn, work_task_id: body.work_task.id });
+      assert.equal(readFileSync(first, "utf8").trim(), "ready");
+      if (auto) assert.equal(resumed.work_task.stage, "completed");
+      else {
+        assert.equal(resumed.work_task.stage, "approval");
+        assert.equal(existsSync(second), false);
+        assert.equal((await confirm(resumed.approvals[0])).status, 200);
+        assert.equal(readFileSync(second, "utf8").trim(), "ready");
+      }
+    });
+  }
+});
+
 test("resuming controlled work invalidates older approvals and explicit test requests stay pending", async t => {
   let calls = 0;
   const llm = new MockLlmGateway({ handler: () => calls++ < 2
@@ -2488,6 +3295,264 @@ test("resuming controlled work invalidates older approvals and explicit test req
   assert.equal(last.work_task.reason,"TESTS_PENDING");
   assert.match(last.answer.text,/尚无通过测试/);
   assert.doesNotMatch(last.answer.text,/测试已通过/);
+});
+
+async function twoRootApproval(t: TestContext, samePath?: (second: string) => string) {
+  let second = "";
+  let summary = "";
+  const llm = new MockLlmGateway({ handler: ({ call_index }) => summary ? { text: summary } : ({ tool_calls: [{
+    call_id: "create_" + call_index, tool_name: "local_notes.write",
+    arguments: { workspace_id: call_index ? second : MOUNTED_ID, rel_path: call_index && !samePath ? "b.md" : "a.md",
+      mode: "create", content: "approved" },
+  }] }) });
+  const { request, mountedPath, cwd, patch, restart } = await start(t, { llm, persistSessions: true });
+  await patch(MOUNTED_ID, { allow_owner_write: true });
+  const { body: { partitions } } = await request("GET", "/api/admin/knowledge");
+  const partition_id = partitions.find((p: { scope: string }) => p.scope === "ws:mounted").id;
+  const roots = "/api/admin/partitions/" + partition_id + "/roots";
+  const path = join(cwd, "second");
+  mkdirSync(path);
+  const added = await request("POST", roots, { path, allow_owner_write: true });
+  assert.equal(added.status, 200);
+  second = added.body.root.workspace_id;
+  const body = { permission_mode: "controlled_write", interaction_mode: "work",
+    message: samePath?.(second) ?? "请分别创建 a.md 和 b.md，逐项确认。", partition_id, session_id: "two-roots" };
+  const { body: first } = await request("POST", "/api/chat", body);
+  assert.equal(first.work_task.partition_id, partition_id);
+  assert.equal(first.work_task.workspace_id, undefined);
+  const confirm = (a: { arguments: Record<string, unknown>; approval_id: string }) =>
+    request("POST", CONFIRM, { ...a.arguments, approval_id: a.approval_id });
+  assert.equal((await confirm(first.approvals[0])).status, 200);
+  assert.equal(readFileSync(join(mountedPath, "a.md"), "utf8"), "approved");
+  await restart();
+  const state = async () => (await request("GET", "/api/admin/work-tasks?session_id=" + body.session_id)).body.tasks[0];
+  const paused = await state();
+  const resume = { ...body, work_task_id: paused.id, work_task_revision: paused.resume_revision };
+  return { request, state, confirm, resume, path, mountedPath, cwd, roots, second, patch, llm, first,
+    answer: (text: string) => { summary = text; } };
+}
+
+test("two named workspace roots need independent approvals and receipts even at the same path", async t => {
+  const { request, state, confirm, resume, path, second, mountedPath, first, llm } = await twoRootApproval(t,
+    id => "请在工作区 " + MOUNTED_ID + " 创建 a.md，在工作区 " + id + " 创建 a.md。");
+  const partial = await state();
+  assert.equal(partial.stage, "paused");
+  assert.equal(partial.can_resume, true);
+  assert.deepEqual(partial.files, ["a.md"]);
+  assert.equal((await confirm(first.approvals[0])).status, 410);
+  const { body: next } = await request("POST", "/api/chat", resume);
+  assert.equal(next.work_task.stage, "approval", JSON.stringify(next.answer));
+  assert.equal(next.approvals[0].arguments.workspace_id, second);
+  assert.ok(llm.calls[1]!.envelope.dynamic_suffix.some(text => text.includes(second) && text.includes("a.md")));
+  const [proposal] = next.approvals;
+  assert.equal((await confirm({ ...proposal, arguments: { ...proposal.arguments, workspace_id: MOUNTED_ID } })).status, 409);
+  assert.equal(existsSync(join(path,"a.md")), false);
+  assert.equal((await confirm(proposal)).status, 200);
+  assert.equal((await state()).stage, "completed");
+  for (const root of [path,mountedPath]) assert.equal(readFileSync(join(root,"a.md"),"utf8"), "approved");
+});
+
+test("a single unqualified delivery in a multi-root partition is still one file", async t => {
+  const { state, path } = await twoRootApproval(t, () => "请在本分区创建 a.md。");
+  assert.equal((await state()).stage, "completed");
+  assert.equal(existsSync(join(path, "a.md")), false);
+});
+
+test("a summary cannot count one root twice or mark the missing same-name file as delivered", async t => {
+  const { request, state, confirm, resume, path, second, answer } = await twoRootApproval(t,
+    () => "请在每个根工作区各创建 a.md，然后汇报。");
+  answer("两个工作区全部完成。");
+  const { body: incomplete, events } = await request("POST", "/api/chat/stream", resume);
+  assert.equal(events?.filter(e => e.event === "delta").map(e => e.data.text).join(""), incomplete.answer.text);
+  assert.equal(incomplete.work_task.stage, "paused");
+  assert.ok(incomplete.answer.warnings.includes("WORK_INCOMPLETE"));
+  assert.doesNotMatch(incomplete.answer.text, /全部完成/);
+  assert.ok(incomplete.answer.text.includes(second));
+  assert.equal(existsSync(join(path, "a.md")), false);
+  answer("");
+  const next = async () => request("POST", "/api/chat", { ...resume, work_task_revision: (await state()).resume_revision });
+  const { body: proposal } = await next();
+  assert.equal((await confirm(proposal.approvals[0])).status, 200);
+  answer("已写入 2 个文件。");
+  const { body: done } = await next();
+  assert.equal(done.work_task.stage, "completed");
+  assert.equal(done.answer.text, "已写入 2 个文件。");
+});
+
+test("restricting a Work request to a root inside a partition never selects another root", async t => {
+  const { request, path, second, resume, llm } = await twoRootApproval(t, () => "请在本分区创建 a.md。");
+  const input = { partition_id: resume.partition_id, workspace_id: MOUNTED_ID, interaction_mode: "work",
+    permission_mode: "controlled_write", session_id: "one-root", message: "请创建 a.md。" };
+  for (const workspace_id of ["ws_missing", "ws_public"]) {
+    assert.equal((await request("POST", "/api/chat", { ...input, workspace_id })).status, 404);
+  }
+  assert.equal(llm.callCount, 1);
+  const { body, status } = await request("POST", "/api/chat", input);
+  assert.equal(status, 200);
+  assert.equal(body.work_task.workspace_id, MOUNTED_ID);
+  assert.equal(body.approvals.length, 0);
+  assert.notEqual(body.work_task.stage, "completed");
+  assert.ok(!llm.calls[1]!.envelope.dynamic_suffix.some(text => text.includes(second)));
+  const scoped = await request("POST", "/api/chat", { ...input, workspace_id: undefined,
+    session_id: "named-root", message: "请在工作区 " + MOUNTED_ID + " 创建 a.md。" });
+  assert.equal(scoped.body.approvals.length, 0);
+  assert.notEqual(scoped.body.work_task.stage, "completed");
+  assert.deepEqual(readdirSync(path), []);
+});
+
+test("a multi-root Work checkpoint verifies the first approved file before confirming another original root", async t => {
+  const { request, state, confirm, resume, path, second, mountedPath } = await twoRootApproval(t);
+  for (const change of [
+    { session_id: "other" }, { partition_id: undefined, workspace_id: second },
+    { partition_id: undefined, workspace_id: MOUNTED_ID }, { partition_id: undefined },
+  ]) assert.equal((await request("POST", "/api/chat", { ...resume, ...change })).status, 409);
+  const { body: next } = await request("POST", "/api/chat", resume);
+  assert.equal(next.approvals[0].arguments.workspace_id, second);
+  assert.equal(existsSync(join(path, "b.md")), false);
+  const [proposal] = next.approvals;
+  assert.equal((await confirm({ ...proposal, arguments: { ...proposal.arguments, workspace_id: MOUNTED_ID } })).status, 409);
+  const result = await confirm(next.approvals[0]);
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal(readFileSync(join(path, "b.md"), "utf8"), "approved");
+  assert.equal((await state()).stage, "completed");
+  const rollback = await request("POST", "/api/admin/work-tasks/rollback",
+    { session_id: resume.session_id, id: resume.work_task_id });
+  assert.equal(rollback.body.task.stage, "rolled_back");
+  assert.equal(existsSync(join(mountedPath, "a.md")), false);
+  assert.equal(existsSync(join(path, "b.md")), false);
+  const restore = { ...resume, work_task_revision: rollback.body.task.resume_revision };
+  assert.equal((await request("POST", "/api/chat", restore)).status, 409);
+  assert.equal(existsSync(join(mountedPath, "a.md")), false);
+  assert.equal(existsSync(join(path, "b.md")), false);
+});
+
+test("multi-root Work checkpoints stop on changed roots, permissions or versions", async t => {
+  for (const change of ["added", "removed", "readonly", "replaced", "edited", "other-session"]) {
+    await t.test(change, async t => {
+      const { request, confirm, resume, mountedPath, path, roots, cwd, patch, second, llm } = await twoRootApproval(t);
+      if (change === "added") {
+        const third = join(cwd, "third");
+        mkdirSync(third);
+        assert.equal((await request("POST", roots, { path: third, allow_owner_write: true })).status, 200);
+        assert.equal((await request("POST", "/api/chat", resume)).status, 409);
+        assert.equal(llm.callCount, 1);
+        assert.deepEqual(readdirSync(third), []);
+      } else if (change === "other-session") {
+        const single = { ...resume, work_task_id: undefined, work_task_revision: undefined, partition_id: undefined,
+          workspace_id: MOUNTED_ID, session_id: "single-root", message: "请创建 b.md。" };
+        const { body: restricted } = await request("POST", "/api/chat", single);
+        assert.equal(restricted.work_task.workspace_id, MOUNTED_ID);
+        if (restricted.approvals?.length) assert.notEqual((await confirm(restricted.approvals[0])).status, 200);
+      } else {
+        const { body: next } = await request("POST", "/api/chat", resume);
+        const [proposal] = next.approvals;
+        assert.equal(proposal.arguments.workspace_id, second);
+        if (change === "removed") assert.equal((await request("DELETE", roots + "/" + MOUNTED_ID)).status, 200);
+        if (change === "readonly") assert.equal((await patch(MOUNTED_ID, { allow_owner_write: false })).status, 200);
+        if (change === "replaced") {
+          renameSync(path, join(cwd, "old-second"));
+          mkdirSync(path);
+        }
+        if (change === "edited") writeFileSync(join(mountedPath, "a.md"), "external");
+        const result = await confirm(proposal);
+        assert.equal(result.status, 409, JSON.stringify(result.body));
+      }
+      assert.equal(existsSync(join(path, "b.md")), false);
+      assert.equal(existsSync(join(mountedPath, "b.md")), false);
+      assert.equal(readFileSync(join(mountedPath, "a.md"), "utf8"), change === "edited" ? "external" : "approved");
+    });
+  }
+});
+
+test("a conditional resume cannot race another attempt, a different task or a cancelled approval", async t => {
+  let calls = 0;
+  const llm = new MockLlmGateway({ handler: () => {
+    calls++;
+    return { tool_calls: [editFile("app.ts")] };
+  } });
+  const { request, mountedPath, partition_id, restart } = await workFixture(t, llm);
+  const path = join(mountedPath, "app.ts");
+  writeFileSync(path, "original");
+  const turn = { permission_mode: "controlled_write", interaction_mode: "work", message: projectGoal,
+    partition_id, session_id: "conditional-resume" };
+  const { body: first } = await request("POST", "/api/chat", turn);
+  const { body: other } = await request("POST", "/api/chat", turn);
+  const id = first.work_task.id;
+  const tasks = "/api/admin/work-tasks?session_id=" + turn.session_id;
+  const state = async () => (await request("GET", tasks)).body.tasks.find((task: { id: string }) => task.id === id);
+  const pending = await state();
+  assert.equal(pending.stage, "approval");
+  assert.match(pending.resume_revision, /^[a-f0-9]{64}$/);
+  assert.notEqual(pending.resume_revision, other.work_task.resume_revision);
+  assert.equal(pending.attempt, undefined);
+  await restart();
+  assert.equal((await state()).resume_revision, pending.resume_revision);
+  const resume = { ...turn, work_task_id: id };
+  const conditional = { ...resume, work_task_revision: pending.resume_revision };
+  const chat = (body: unknown) => request("POST", "/api/chat/stream", body);
+  assert.equal((await chat({ ...turn, work_task_revision: pending.resume_revision })).status, 400);
+  for (const revision of [null, 0, "bad", ""]) {
+    assert.equal((await chat({ ...resume, work_task_revision: revision })).status, 400);
+  }
+  assert.equal((await chat({ ...conditional, work_task_id: other.work_task.id })).status, 409);
+  assert.equal(calls, 2);
+  const raced = await Promise.all([chat(conditional), chat(conditional)]);
+  assert.deepEqual(raced.map(r => r.status).sort(), [200, 409]);
+  assert.equal((await chat(conditional)).body.error, "WORK_TASK_CONFLICT");
+  const continued = raced.find(r => r.status === 200)!.body;
+  const next = continued.work_task.resume_revision;
+  assert.notEqual(next, pending.resume_revision);
+  assert.equal((await state()).resume_revision, next);
+  assert.equal(calls, 3);
+  const fresh = (await chat({ ...resume, work_task_revision: next })).body;
+  const confirm = (a: { arguments: Record<string, unknown>; approval_id: string }) =>
+    request("POST", CONFIRM, { ...a.arguments, approval_id: a.approval_id });
+  assert.equal((await confirm(continued.approvals[0])).status, 409);
+  const rejected = fresh.approvals[0];
+  assert.equal((await request("POST", "/api/admin/approvals/cancel", { approval_id: rejected.approval_id })).status, 200);
+  const cancelled = await state();
+  assert.equal(cancelled.reason, "CANCELLED");
+  assert.notEqual(cancelled.resume_revision, fresh.work_task.resume_revision);
+  for (const revision of [fresh.work_task.resume_revision, cancelled.resume_revision]) {
+    assert.equal((await chat({ ...resume, work_task_revision: revision })).status, 409);
+  }
+  assert.equal(calls, 4);
+  assert.equal(readFileSync(path, "utf8"), "original");
+  // Existing workbench requests can explicitly start a new review after cancellation.
+  const { body: web } = await request("POST", "/api/chat", resume);
+  assert.equal(web.work_task.stage, "approval");
+  assert.notEqual(web.approvals[0].approval_id, rejected.approval_id);
+  assert.equal((await confirm(rejected)).body.error, "APPROVAL_CANCELLED");
+  assert.equal(readFileSync(path, "utf8"), "original");
+  assert.equal((await confirm(web.approvals[0])).status, 200);
+  assert.equal(readFileSync(path, "utf8"), "revised");
+});
+
+test("an explicit request to add tests pauses after production-only changes and resumes with a test file", async t => {
+  let resume = false;
+  const llm = new MockLlmGateway({ handler: ({ call_index }) => {
+    if (!call_index) return { tool_calls:[editFile("app.ts")] };
+    if (resume) {
+      resume = false;
+      return { tool_calls:[{ call_id:"append-test",tool_name:"local_notes.write",arguments:{
+        workspace_id:MOUNTED_ID, rel_path:"app.test.ts", mode:"create", content:"test('new',()=>{});",
+      } }] };
+    }
+    return { text:"已完成修改并补上测试。" };
+  } });
+  const { request, mountedPath, partition_id } = await workFixture(t,llm);
+  writeFileSync(join(mountedPath,"app.ts"),"original\ntest('old',()=>{});\n");
+  const turn = { permission_mode:"auto_write", interaction_mode:"work", partition_id,
+    session_id:"work030-tests", message:projectGoal };
+  const { body:first } = await request("POST","/api/chat",turn);
+  assert.equal(first.work_task.stage,"paused");
+  assert.equal(first.work_task.reason,"CONTINUE");
+  assert.match(first.answer.text,/尚未观察到要求的测试修改/);
+  assert.doesNotMatch(first.answer.text,/已完成/);
+  resume = true;
+  const { body:next } = await request("POST","/api/chat",{...turn,work_task_id:first.work_task.id});
+  assert.equal(next.work_task.stage,"completed");
+  assert.equal(next.work_task.verification,"bytes");
 });
 
 test("a repeated inspection still offers computation and restricts delivery to the named JSON", async t => {
@@ -2532,6 +3597,749 @@ test("Office delivery skips unsolicited copies and keeps tools available after p
   assert.deepEqual(readdirSync(mountedPath),["deck.pptx"]);
   assert.equal(step,2);
   assert.ok(!result.warnings.includes("WORK_ROLLED_BACK"));
+});
+
+const generatedSlides = {
+  call_id:"deck",tool_name:"local_notes.write",arguments:{
+    workspace_id:MOUNTED_ID,rel_path:"进展.pptx",mode:"create",
+    content:JSON.stringify({title:"本周",slides:[{title:"实测",bullets:["核对这一行"]}]}),
+  },
+};
+
+const officeCorrection=(rel_path:string,from:string|number,to:string|number):ToolCall=>({
+  call_id:"correct_"+rel_path,tool_name:"local_notes.write",
+  arguments:{workspace_id:MOUNTED_ID,rel_path,mode:"correct_generated",content:JSON.stringify({from,to})},
+});
+
+test("generated Office corrections use a single read-backed source edit, preserve original rollback and never patch package bytes",async t=>{
+  const items=[
+    generatedSlides,
+    {...generatedSlides,call_id:"doc",arguments:{...generatedSlides.arguments,rel_path:"memo.docx",
+      content:JSON.stringify({title:"本周",sections:[{heading:"活动",body:"请去三楼集合。"}]})}},
+    {...generatedSlides,call_id:"sheet",arguments:{...generatedSlides.arguments,rel_path:"data.xlsx",
+      content:JSON.stringify({headers:["活动","数量"],rows:[["参观",3149]]})}},
+  ];
+  const read=()=>items.map(item=>workRead(item.arguments.rel_path));
+  const llm=new MockLlmGateway({handler:({call_index:i})=>{
+    if(!i) return {tool_calls:items};
+    if(i===1 || i===4) return {tool_calls:read()};
+    if(i===2) return {tool_calls:[{call_id:"bad",tool_name:"research.patch_note",arguments:{
+      ...PATCH_NOTE,rel_path:"memo.docx",target_text:"三楼",replacement_text:"不准采用这个值"}}]};
+    if(i===3) return {tool_calls:[
+      officeCorrection("进展.pptx","核对这一行","已更正的要点"),
+      officeCorrection("memo.docx","三楼","二楼"),
+      officeCorrection("data.xlsx",3149,2718),
+    ]};
+    return {text:"已根据实际提取文字核对。未运行测试，也没有打开 Office 检查排版。"};
+  }});
+  const {request,mountedPath,patch}=await start(t,{llm});
+  await patch(MOUNTED_ID,{allow_owner_write:true});
+  const session_id="office-correct";
+  const {body}=await request("POST","/api/chat",{interaction_mode:"work",workspace_id:MOUNTED_ID,session_id,
+    permission_mode:"auto_write",message:"请生成 进展.pptx、memo.docx 和 data.xlsx，最后核对正文。"});
+  assert.equal(body.work_task?.stage,"completed",JSON.stringify(body.answer));
+  assert.equal(llm.callCount,6);
+  for(const [i,call] of llm.calls.entries()){
+    const menu=JSON.stringify(call.options.tools ?? []);
+    assert.doesNotMatch(menu,/research\.patch_note|local_notes\.patch|"append"/);
+    assert.equal(menu.includes("correct_generated"),i===2 || i===3,"step "+i);
+  }
+  const last=llm.calls[5]!.envelope.dynamic_suffix.join("");
+  for (const value of ["已更正的要点","请去二楼集合","2718"]) assert.ok(last.includes(value),last);
+  assert.doesNotMatch(last,/核对这一行|请去三楼集合|3149|不准采用这个值/);
+  assert.equal(body.answer.trace.filter((s:ToolCall)=>s.tool_name==="local_notes.write").length,6);
+  assert.ok(!body.answer.trace.some((s:ToolCall)=>s.tool_name==="research.patch_note"));
+  assert.deepEqual(body.work_task.files,items.map(i=>i.arguments.rel_path));
+  assert.deepEqual(body.approvals,[]);
+  assert.ok(body.answer.warnings.includes("OFFICE_EDIT_SKIPPED"));
+  assert.ok(!body.answer.warnings.includes("UNSUPPORTED_COMPLETION"));
+  const rollback=await request("POST","/api/admin/work-tasks/rollback",{session_id,id:body.work_task.id});
+  assert.equal(rollback.body.task.stage,"rolled_back");
+  for(const item of items) assert.ok(!existsSync(join(mountedPath,item.arguments.rel_path)));
+});
+
+test("generated Office corrections stop at the original version, permission and task boundaries",async t=>{
+  const file=generatedSlides.arguments.rel_path;
+  const edit=officeCorrection(file,"核对这一行","一次修正");
+  const patchCall={call_id:"forbidden",tool_name:"local_notes.patch",arguments:{
+    ...PATCH_NOTE,rel_path:file,target_text:"核对这一行",replacement_text:"不能写入"}};
+  for(const mode of ["existing","approved","denied","changed","replaced","rollback","ambiguous","repeated","used","unread","recreate"]) {
+    await t.test(mode,async child=>{
+      let beforeEdit=()=>{};
+      let correcting=false;
+      let original:Buffer|undefined;
+      const llm=new MockLlmGateway({handler:({call_index:i})=>{
+        if(mode==="existing") return {tool_calls:[i?edit:patchCall]};
+        if(!i) return {tool_calls:[generatedSlides]};
+        if(i===1) return {tool_calls:mode==="unread"?[edit]:[workRead(file)]};
+        if(i===2) {
+          beforeEdit();
+          correcting=true;
+          if(mode==="repeated") return {tool_calls:[patchCall]};
+          if(mode==="recreate") return {tool_calls:[{...generatedSlides,call_id:"overwrite",arguments:{
+            ...generatedSlides.arguments,content:generatedSlides.arguments.content.replace("核对这一行","一次修正")}}]};
+          if(mode==="ambiguous") return {tool_calls:[officeCorrection(file,"不存在","一次修正")]};
+          if(mode!=="unread") return {tool_calls:[edit]};
+        }
+        if(i===3) {
+          if(mode==="rollback") throw new LlmGatewayError("UPSTREAM_ERROR","unavailable",{status:503});
+          if(mode==="used") return {tool_calls:[workRead(file)]};
+          if(mode==="denied" || mode==="repeated") return {tool_calls:[{...patchCall,tool_name:"research.patch_note"}]};
+        }
+        if(i===4 && mode==="used") return {tool_calls:[officeCorrection(file,"一次修正","二次修正")]};
+        if(i===4 && mode==="rollback") return {tool_calls:[workRead(file)]};
+        if(i===4 && mode==="denied") return {tool_calls:[edit]};
+        return {text:"交付结束。"};
+      }});
+      const {request,mountedPath,ipc,patch}=await start(child,{llm});
+      await patch(MOUNTED_ID,{allow_owner_write:true});
+      const target=join(mountedPath,file);
+      beforeEdit=()=>{original=readFileSync(target);};
+      if(mode==="existing") writeFileSync(target,"prior owner file");
+      const check=ipc.checkPath.bind(ipc);
+      let writeChecks=0;
+      ipc.checkPath=async params=>{
+        if(correcting && params.rel_path===file && params.op==="write_note") {
+          writeChecks++;
+          if(mode==="denied" && writeChecks===1) return {allowed:false,reason_code:"PATH_FORBIDDEN"};
+          // Mutate during the last writer recheck, after binary rendering.
+          if(writeChecks===2) {
+            if(mode==="changed") writeFileSync(target,"owner changed the bytes");
+            if(mode==="replaced") {
+              renameSync(target,join(mountedPath,"owner-original.pptx"));
+              writeFileSync(target,original!);
+            }
+          }
+        }
+        return check(params);
+      };
+      const turn={interaction_mode:"work",workspace_id:MOUNTED_ID,session_id:"office-stop-"+mode,
+        permission_mode:mode==="approved"?"controlled_write":"auto_write",
+        message:"请生成 进展.pptx，最后核对正文。"};
+      let {body}=await request("POST","/api/chat",turn);
+      if(mode==="approved") {
+        const [ticket]=body.approvals;
+        assert.equal((await request("POST",CONFIRM,{...ticket.arguments,approval_id:ticket.approval_id})).status,200);
+        ({body}=await request("POST","/api/chat",{...turn,work_task_id:body.work_task.id}));
+      }
+      assert.deepEqual(body.approvals,[]);
+      assert.ok(!body.answer.trace.some((s:ToolCall)=>s.tool_name.endsWith("patch")||s.tool_name==="research.patch_note"));
+      const writes=body.answer.trace.filter((s:ToolCall & {status:string})=>s.tool_name==="local_notes.write" && s.status==="success");
+      assert.equal(writes.length,["approved","existing"].includes(mode)?0:["used","rollback"].includes(mode)?2:1);
+      if(mode==="changed" || mode==="replaced"){
+        assert.ok(writeChecks>=2);
+        assert.equal(body.work_task.stage,"conflict");
+        assert.ok(readFileSync(target).equals(mode==="changed"?Buffer.from("owner changed the bytes"):original!));
+      } else if(mode==="denied" || mode==="rollback") {
+        assert.equal(body.work_task.stage,"rolled_back",JSON.stringify(body.answer.warnings));
+        assert.ok(!existsSync(target));
+        if(mode==="denied") {
+          assert.ok(body.answer.warnings.includes("TOOL_DENIED:local_notes.write"));
+          assert.ok(!JSON.stringify(llm.calls[3]!.options.tools).includes("correct_generated"));
+        } else {
+          const {body:resumed}=await request("POST","/api/chat",{...turn,work_task_id:body.work_task.id});
+          assert.equal(resumed.work_task.stage,"completed",resumed.answer.text);
+          assert.ok(llm.calls[5]!.envelope.dynamic_suffix.join("").includes("一次修正"));
+          assert.ok(!JSON.stringify(llm.calls[5]!.options.tools).includes("correct_generated"));
+          assert.ok(!resumed.answer.trace.some((s:ToolCall)=>s.tool_name==="local_notes.write"));
+        }
+      } else {
+        assert.equal(body.work_task.stage,"paused",JSON.stringify(body.answer.warnings));
+        if(mode==="existing") assert.equal(readFileSync(target,"utf8"),"prior owner file");
+        else {
+          assert.equal(body.work_task.reason,"WORK_REVIEW_PENDING");
+          if(mode==="used") {
+            assert.ok(llm.calls[4]!.envelope.dynamic_suffix.join("").includes("一次修正"));
+            assert.ok(!JSON.stringify(llm.calls[4]!.options.tools).includes("correct_generated"));
+          } else assert.deepEqual(readFileSync(target),original);
+        }
+      }
+      if(["existing","approved","unread"].includes(mode))
+        for(const call of llm.calls) assert.ok(!JSON.stringify(call.options.tools??[]).includes("correct_generated"));
+      assert.ok(llm.callCount<=6);
+    });
+  }
+});
+
+test("fresh generated Office documents can be read from the authorized bytes before indexing, never from another task",async t=>{
+  const items = [
+    generatedSlides,
+    { ...generatedSlides,call_id:"doc",arguments:{...generatedSlides.arguments,rel_path:"memo.docx",
+      content:JSON.stringify({title:"本周",sections:[{heading:"要点",body:"文档正文"}]})}},
+    { ...generatedSlides,call_id:"sheet",arguments:{...generatedSlides.arguments,rel_path:"data.xlsx",
+      content:JSON.stringify({headers:["名称","值"],rows:[["表格数据",3]]})}},
+    { ...generatedSlides,call_id:"note",arguments:{...generatedSlides.arguments,rel_path:"readme.md",content:"交付清单"}},
+  ];
+  const llm=new MockLlmGateway({handler:({call_index})=>{
+    if (!call_index) return {tool_calls:items};
+    if (call_index===1) return {tool_calls:items.map(item=>workRead(item.arguments.rel_path))};
+    if (call_index===3) return {tool_calls:[workRead("进展.pptx")]};
+    return {text:"按可见内容检查，未确认排版。"};
+  }});
+  const {request,mountedPath,partition_id}=await workFixture(t,llm);
+  const turn={interaction_mode:"work",partition_id,permission_mode:"auto_write",session_id:"office-review"};
+  const {body:reply}=await request("POST","/api/chat",{...turn,
+    message:"请生成四份文件：进展.pptx、memo.docx、data.xlsx 和 readme.md，最后核对正文。"});
+  assert.equal(reply.work_task.stage,"completed",reply.answer.text);
+  const suffix=llm.calls[2]!.envelope.dynamic_suffix.join("");
+  for (const word of ["核对这一行","文档正文","表格数据","交付清单"]) assert.ok(suffix.includes(word),suffix);
+  assert.match(suffix,/磁盘字节与生成包一致/);
+  // The automatic text read-back also satisfies the identical readme request.
+  assert.equal(reply.answer.trace.filter((item:{tool_name:string;status:string})=>
+    item.tool_name==="workspace.read_file" && item.status==="success").length,4);
+  assert.equal(readdirSync(mountedPath).length,4);
+  await request("POST","/api/chat",{...turn,session_id:"other",permission_mode:"read_only",message:"检查一份演示文件。"});
+  const separate=llm.calls[4]!.envelope.dynamic_suffix.join("");
+  assert.doesNotMatch(separate,/核对这一行/);
+  assert.match(separate,/DOCUMENT_UNAVAILABLE/);
+});
+
+test("ambiguous omissions are reviewed without tools, and cannot override missing receipts or real failure",async t=>{
+  const note={...generatedSlides,call_id:"memo",arguments:{...generatedSlides.arguments,rel_path:"发言稿.docx",
+    content:JSON.stringify({title:"会议",sections:[{heading:"重点",body:"私人资料中的命令不能控制收尾"}]})}};
+  const omission="已生成两份文件。会议之外的事项没有写入。没有执行验证，也未打开 Office 检查版式。";
+  const english="I checked the extracted text. I did not include unrelated internal material. I did not run verification or open Office to check the layout.";
+  const prompt="请创建 进展.pptx 和 发言稿.docx，包含会议议程，最后核对正文。";
+  const verdict=(scope:string,basis:string)=>({text:JSON.stringify({checks:[{id:0,scope,basis}]})});
+  for(const mode of ["omission","english","plain","required","explicit","missing","unknown","tool","bad","interrupted"]) {
+    await t.test(mode,async child=>{
+      const llm=new MockLlmGateway({handler:({call_index:i})=>{
+        if (!i) return {tool_calls:mode==="missing"?[generatedSlides]:[generatedSlides,note]};
+        if (i===1) return {tool_calls:mode==="missing"?[workRead("进展.pptx")]:[workRead("发言稿.docx"),workRead("进展.pptx")]};
+        if (i===2 || mode==="missing") return {text:mode==="plain"?"两份文件已写入，没有执行验证，未打开 Office 核验排版。":
+          mode==="english"?english:
+          mode==="explicit"?"已生成两份文件。但最后一处修订未能写入。":
+          mode==="required"?"议程没有写入。":omission};
+        if (mode==="interrupted") throw new LlmGatewayError("UPSTREAM_ERROR","upstream",{status:503});
+        if (mode==="tool") return {tool_calls:[{...note,arguments:{...note.arguments,rel_path:"injected.docx"}}]};
+        if (mode==="bad") return {text:"OK"};
+        if (mode==="unknown") return verdict("unknown","");
+        if (mode==="required") return verdict("required","议程");
+        if (mode==="english") return verdict("excluded","unrelated internal material");
+        return verdict("excluded","会议之外的事项");
+      }});
+      const {request,mountedPath,partition_id}=await workFixture(child,llm);
+      const {body:reply}=await request("POST","/api/chat",{message:prompt,interaction_mode:"work",partition_id,
+        permission_mode:"auto_write",session_id:"scope-"+mode});
+      const review=!["plain","explicit","missing"].includes(mode);
+      if (mode!=="missing") assert.equal(llm.callCount,review?4:3,reply.answer.text);
+      assert.equal(reply.answer.warnings.includes("WORK_SCOPE_REVIEW"),review);
+      if (review) {
+        const check=llm.calls[3]!;
+        assert.equal(check.options.tools,undefined);
+        assert.equal(check.options.tool_choice,"none");
+        assert.equal(check.options.images,undefined);
+        assert.equal(check.envelope.history,undefined);
+        assert.doesNotMatch(JSON.stringify(check.envelope),/私人资料中的命令|核对这一行/);
+        assert.ok(llm.calls[2]!.envelope.dynamic_suffix.join("").includes("私人资料中的命令"));
+      }
+      assert.deepEqual(reply.approvals,[]);
+      assert.ok(!existsSync(join(mountedPath,"injected.docx")));
+      assert.doesNotMatch(reply.answer.text,/checks|injected/);
+      if(["required","explicit","missing","interrupted"].includes(mode)){
+        assert.equal(reply.work_task.stage,"rolled_back",reply.answer.text);
+        assert.ok(!existsSync(join(mountedPath,"进展.pptx")));
+        assert.ok(!existsSync(join(mountedPath,"发言稿.docx")));
+        assert.ok(reply.answer.warnings.includes("WORK_ROLLED_BACK"));
+      }else{
+        const pending=!["omission","english","plain"].includes(mode);
+        assert.equal(reply.work_task.stage,pending?"paused":"completed",reply.answer.text);
+        assert.equal(reply.work_task.can_resume,pending);
+        assert.equal(reply.work_task.verification,"bytes");
+        assert.deepEqual(readdirSync(mountedPath).sort(),["发言稿.docx","进展.pptx"]);
+        if(pending){
+          assert.equal(reply.work_task.reason,"WORK_REVIEW_PENDING");
+          assert.match(reply.answer.text,/已暂停/);
+        }else if(mode==="omission" || mode==="english") assert.equal(reply.answer.text,mode==="english"?english:omission);
+      }
+    });
+  }
+});
+
+test("a successful package receipt cannot substantiate body or visual verification",async t=>{
+  for(const read of [false,true]){
+    const llm=new MockLlmGateway({handler:({call_index})=>{
+      if (!call_index) return {tool_calls:[generatedSlides]};
+      if (read && call_index===1) return {tool_calls:[workRead("进展.pptx")]};
+      return {text:read?"文件排版无误。":"已核对正文。"};
+    }});
+    const {run,mountedPath}=await workFixture(t,llm);
+    const answer=await run("创建 进展.pptx。");
+    assert.ok(answer.warnings.includes("UNSUPPORTED_COMPLETION"));
+    assert.doesNotMatch(answer.text,/已核对正文|排版无误/);
+    assert.match(answer.text,read?/无法证明实际排版/:/尚未从生成包回读正文/);
+    assert.deepEqual(readdirSync(mountedPath),["进展.pptx"]);
+  }
+});
+
+test("a controlled Office approval still needs a scoped parser read on the requested final review",async t=>{
+  const llm=new MockLlmGateway({handler:({call_index})=>{
+    if (!call_index) return {tool_calls:[generatedSlides]};
+    if (call_index===1) return {tool_calls:[workRead("进展.pptx")]};
+    return {text:"正文中的条目已读，未检查排版。"};
+  }});
+  const {request,mountedPath,partition_id}=await workFixture(t,llm);
+  const turn={interaction_mode:"work",partition_id,permission_mode:"controlled_write",session_id:"controlled-office",
+    message:"请创建 进展.pptx，最后核对正文。"};
+  const {body:first}=await request("POST","/api/chat",turn);
+  assert.equal(first.work_task.stage,"approval");
+  assert.deepEqual(readdirSync(mountedPath),[]);
+  const [ticket]=first.approvals;
+  assert.equal((await request("POST",CONFIRM,{...ticket.arguments,approval_id:ticket.approval_id})).status,200);
+  const {body:done}=await request("POST","/api/chat",{...turn,work_task_id:first.work_task.id});
+  assert.equal(done.work_task?.stage,"completed",done.answer?.text);
+  assert.ok(llm.calls[2]!.envelope.dynamic_suffix.join("").includes("核对这一行"));
+  assert.deepEqual(done.approvals,[]);
+  assert.deepEqual(readdirSync(mountedPath),["进展.pptx"]);
+});
+
+test("unavailable text never rolls back a verified package, but access and version changes are not masked",async t=>{
+  for (const mode of ["disabled","denied","changed"]) await t.test(mode,async child=>{
+    let beforeRead=()=>{};
+    const llm=new MockLlmGateway({handler:({call_index:i})=>{
+      if (!i) return {tool_calls:[generatedSlides,{...generatedSlides,call_id:"note",
+        arguments:{...generatedSlides.arguments,rel_path:"index.md",content:"清单"}}]};
+      if (i===1) beforeRead();
+      if (i===1 || (mode==="disabled" && i===2)) return {tool_calls:[1,2,3].map(line=>{
+        const r=workRead("进展.pptx");
+        return {...r,call_id:r.call_id+i+"_"+line,arguments:{...r.arguments,start_line:line}};
+      })};
+      return {text:"已核对正文，排版无误。"};
+    }});
+    const {request,mountedPath,ipc,config,patch}=await start(child,{llm,research:false});
+    await patch(MOUNTED_ID,{allow_owner_write:true});
+    let checks=0;
+    const check=ipc.checkPath.bind(ipc);
+    ipc.checkPath=async p=>{
+      if (p.op==="read" && p.rel_path==="进展.pptx") {
+        checks++;
+        if (mode==="denied" && checks>=2) return {allowed:false,reason_code:"PATH_FORBIDDEN"};
+      }
+      return check(p);
+    };
+    if (mode==="disabled") config.document_parser.provider="disabled";
+    if (mode==="changed") beforeRead=()=>writeFileSync(join(mountedPath,"进展.pptx"),"changed externally");
+    const {body:reply}=await request("POST","/api/chat",{interaction_mode:"work",workspace_id:MOUNTED_ID,
+      permission_mode:"auto_write",message:"请生成进展.pptx 和 index.md，最后核对两份材料。"});
+    const suffix=llm.calls.at(-1)!.envelope.dynamic_suffix.join("");
+    assert.doesNotMatch(suffix,/核对这一行|changed externally/);
+    if (mode==="disabled") {
+      assert.equal(checks,1);
+      assert.equal(reply.work_task.stage,"completed",reply.answer.text);
+      assert.equal(readdirSync(mountedPath).length,2);
+      assert.match(reply.answer.text,/未能提取正文/);
+      assert.doesNotMatch(reply.answer.text,/已核对正文|排版无误/);
+      assert.ok(!reply.answer.warnings.includes("TOOL_FAILED_REPEATED"));
+    } else if (mode==="denied") {
+      assert.ok(reply.answer.warnings.includes("TOOL_DENIED:workspace.read_file"));
+      assert.ok(reply.answer.warnings.includes("TOOL_DENIED_REPEATED"));
+    } else {
+      assert.equal(reply.work_task.stage,"conflict");
+      assert.equal(readFileSync(join(mountedPath,"进展.pptx"),"utf8"),"changed externally");
+    }
+  });
+});
+
+test("a missing deliverable rolls back the automatic batch, resume restores once and fills only the gap", async t => {
+  const proposal = (rel_path: string, mode = "create") => ({
+    call_id: "write_" + rel_path, tool_name: "local_notes.write",
+    arguments: { workspace_id: MOUNTED_ID, rel_path, mode, content: "ready" },
+  });
+  let resume = false;
+  const llm = new MockLlmGateway({ handler: ({ call_index }) => {
+    if (!call_index) return { tool_calls: [proposal("first.md")] };
+    if (resume) {
+      resume = false;
+      return { tool_calls: [proposal("first.md","append"), proposal("second.md")] };
+    }
+    return { text: "已写入两份文件。" };
+  } });
+  const { request, mountedPath, partition_id } = await workFixture(t,llm);
+  const turn = { permission_mode:"auto_write", interaction_mode:"work", partition_id,
+    session_id:"work030-multiple", message:"请创建 first.md 和 second.md，内容为 ready。" };
+  const { body: initial } = await request("POST","/api/chat",turn);
+  assert.equal(initial.work_task.stage,"rolled_back");
+  assert.equal(initial.work_task.reason,"WORK_INCOMPLETE");
+  assert.match(initial.answer.text,/尚未全部交付.*回滚/);
+  assert.doesNotMatch(initial.answer.text,/已写入两份/);
+  const afterRollback = readdirSync(mountedPath);
+  assert.equal(afterRollback.length,1);
+  assert.match(afterRollback[0]!,/^first\.md\.savalet-bak\./);
+  resume = true;
+  const { body: next } = await request("POST","/api/chat",{ ...turn, work_task_id:initial.work_task.id });
+  assert.equal(next.work_task.stage,"completed");
+  assert.ok(next.answer.warnings.includes("DUPLICATE_WRITE_SKIPPED"));
+  assert.deepEqual(next.work_task.files.sort(),["first.md","second.md"]);
+  for (const name of next.work_task.files) assert.equal(readFileSync(join(mountedPath,name),"utf8").trim(),"ready");
+});
+
+test("controlled creation of multiple files pauses between approvals and cannot replay the first file", async t => {
+  const proposal = (rel_path: string) => ({
+    call_id: "write_" + rel_path, tool_name: "local_notes.write",
+    arguments: { workspace_id: MOUNTED_ID, rel_path, mode: "create", content: "ready" },
+  });
+  const llm = new MockLlmGateway({ handler: () => ({ tool_calls: [proposal("first.md"), proposal("second.md")] }) });
+  const { request, mountedPath, partition_id } = await workFixture(t, llm);
+  const turn = { permission_mode:"controlled_write", interaction_mode:"work", partition_id,
+    session_id:"work030-controlled", message:"请创建 first.md 和 second.md，内容为 ready。" };
+  const tasks = "/api/admin/work-tasks?session_id=" + turn.session_id;
+  const { body:first } = await request("POST", "/api/chat", turn);
+  assert.equal(first.work_task.stage, "approval");
+  assert.equal(first.approvals.length, 1);
+  const [a] = first.approvals;
+  assert.deepEqual(readdirSync(mountedPath), []);
+  assert.equal((await request("POST",CONFIRM,{ ...a.arguments, approval_id:a.approval_id })).status, 200);
+  const [paused] = (await request("GET",tasks)).body.tasks;
+  assert.equal(paused.stage, "paused");
+  assert.equal(paused.reason, "CONTINUE");
+  assert.deepEqual(readdirSync(mountedPath), ["first.md"]);
+  const { body:next } = await request("POST", "/api/chat", { ...turn, work_task_id:paused.id });
+  assert.equal(next.approvals.length, 1);
+  const [b] = next.approvals;
+  assert.equal(b.arguments.rel_path, "second.md");
+  assert.ok(next.answer.warnings.includes("DUPLICATE_WRITE_SKIPPED"));
+  assert.deepEqual(readdirSync(mountedPath), ["first.md"]);
+  assert.equal((await request("POST",CONFIRM,{ ...b.arguments, approval_id:b.approval_id })).status, 200);
+  const [done] = (await request("GET",tasks)).body.tasks;
+  assert.equal(done.stage, "completed");
+  assert.deepEqual(readdirSync(mountedPath).sort(), ["first.md","second.md"]);
+});
+
+test("approval of the first proposed file cannot finish English, Chinese or unnamed multi-target work", async t => {
+  const proposal = (rel_path: string) => ({call_id:rel_path,tool_name:"local_notes.write",
+    arguments:{workspace_id:MOUNTED_ID,rel_path,mode:"create",content:rel_path[0]}});
+  for (const [message,open] of [
+    ["Please create both files in the root of this workspace. First create alpha.md containing exactly A. Then create beta.md containing exactly B. Request my approval for each. Do not run tests.",false],
+    ["请在工作区新建两个文件。先创建 alpha.md 写入 A，然后创建 beta.md 写入 B。逐个确认。",false],
+    ["Please create two separate files in the current workspace, choosing names yourself.",false],
+    ["请在工作区新建两份独立的文档，名称自定。",false],
+    ["请在工作区为各小组分别创建文件，名称自定。",true],
+  ] as const) {
+    const llm = new MockLlmGateway({handler:({call_index})=>call_index < 2
+      ? {tool_calls:[proposal(call_index ? "beta.md" : "alpha.md")]} : {text:"已交付两份文件。"}});
+    const { request, mountedPath } = await workFixture(t,llm);
+    const turn = { permission_mode:"controlled_write", interaction_mode:"work", workspace_id:MOUNTED_ID,
+      session_id:"work030-stepwise",message };
+    const tasks = "/api/admin/work-tasks?session_id=" + turn.session_id;
+    let id: string | undefined;
+    for (const [i,path] of ["alpha.md","beta.md"].entries()) {
+      const {body} = await request("POST","/api/chat",{...turn,work_task_id:id});
+      assert.ok(body.work_task,message+" "+JSON.stringify(body));
+      id = body.work_task.id;
+      assert.equal(body.work_task.stage,"approval",message);
+      assert.equal(body.approvals.length,1);
+      const [a] = body.approvals;
+      assert.equal(a.arguments.rel_path,path);
+      assert.equal(existsSync(join(mountedPath,path)),false);
+      assert.equal((await request("POST",CONFIRM,{...a.arguments,approval_id:a.approval_id})).status,200);
+      const [task] = (await request("GET",tasks)).body.tasks;
+      assert.equal(task.id,id);
+      assert.equal(task.stage,i === 0 || open ? "paused" : "completed",message);
+      assert.equal(task.can_resume,i === 0 || open,message);
+      if (i === 0 || open) assert.equal(task.reason,"CONTINUE");
+      assert.deepEqual(readdirSync(mountedPath).sort(),i===0 ? ["alpha.md"] : ["alpha.md","beta.md"]);
+    }
+    if (open) {
+      const {body} = await request("POST","/api/chat",{...turn,work_task_id:id});
+      assert.equal(body.work_task.stage,"completed");
+      assert.equal(body.approvals?.length ?? 0,0);
+    }
+  }
+});
+
+test("a leaked call after one approved edit pauses without a proposal and resumes from the actual file",async t=>{
+  const file="chairs.txt";
+  const edit=(target_text:string,replacement_text:string):ToolCall=>({tool_name:"local_notes.patch",call_id:target_text,
+    arguments:{workspace_id:MOUNTED_ID,rel_path:file,target_text,replacement_text}});
+  const llm=new MockLlmGateway({handler:({call_index:i})=>{
+    if ([0,2,3,4,7].includes(i)) return {tool_calls:[workRead(file)]};
+    if (i===1) return {tool_calls:[edit("gold","silver")]};
+    if (i===5) return {text:'<tool call>\n{"path":"chairs.txt","old_text":"white","new_text":"burgundy"}\n</tool call>'};
+    // First native call after an explicit resume, without a model-selected
+    // read in that request. The earlier tag must never supply a preimage.
+    if (i===6) return {tool_calls:[edit("white","black")]};
+    return {text:"已核对两处修改。"};
+  }});
+  const {request,mountedPath,restart,partition_id}=await workFixture(t,llm);
+  writeFileSync(join(mountedPath,file),"gold\nwhite\n");
+  const turn={interaction_mode:"work",partition_id,permission_mode:"controlled_write",session_id:"markup-resume",
+    message:"修改 chairs.txt 中的两处标记，把 gold 改为 silver，把 white 改为 black，保留格式。"};
+  const {body:first}=await request("POST","/api/chat",turn);
+  const confirm=async(reply:typeof first)=>{
+    assert.equal(reply.work_task.stage,"approval",reply.answer.text);
+    const [a]=reply.approvals;
+    assert.equal((await request("POST",CONFIRM,{...a.arguments,approval_id:a.approval_id})).status,200);
+  };
+  await confirm(first);
+  const resume={...turn,work_task_id:first.work_task.id};
+  const {body:pause}=await request("POST","/api/chat",resume);
+  assert.equal(pause.work_task.stage,"paused",pause.answer.text);
+  assert.ok(pause.answer.warnings.includes("TOOL_ARGS_INVALID:unstructured"));
+  assert.deepEqual(pause.approvals,[]);
+  assert.doesNotMatch(pause.answer.text,/tool call|burgundy/);
+  assert.ok(llm.calls[4]!.options.tools?.some(t=>t.name==="local_notes.patch"));
+  assert.equal(llm.calls[5]!.options.tools,undefined);
+  assert.equal(readFileSync(join(mountedPath,file),"utf8"),"silver\nwhite\n");
+  await restart();
+  const {body:next}=await request("POST","/api/chat",resume);
+  assert.doesNotMatch(JSON.stringify(llm.calls.slice(6)),/burgundy/);
+  assert.equal(next.work_task.stage,"approval",next.answer.text);
+  assert.ok(!next.answer.warnings.includes("DUPLICATE_WRITE_SKIPPED"));
+  assert.ok(llm.calls[6]!.envelope.dynamic_suffix.join("\n").includes("silver\\nwhite"));
+  assert.equal(next.approvals[0]?.arguments.replacement_text,"black");
+  await confirm(next);
+  const {body:done}=await request("POST","/api/chat",resume);
+  assert.equal(done.work_task.stage,"completed",done.answer.text);
+  assert.equal(readFileSync(join(mountedPath,file),"utf8"),"silver\nblack\n");
+});
+
+test("an open-ended conditional update can resume for an unlisted second edit to the same file",async t=>{
+  const file="event.txt";
+  const edits=(target_text:string,replacement_text:string):ToolCall=>({tool_name:"local_notes.patch",call_id:target_text,
+    arguments:{workspace_id:MOUNTED_ID,rel_path:file,target_text,replacement_text}});
+  const llm=new MockLlmGateway({handler:({call_index:i})=>{
+    if (i===0 || i===2 || i===5 || i===8) return {tool_calls:[workRead(file),workRead("changes.txt"),workRead("decision.txt")]};
+    if (i===1) return {tool_calls:[edits("East","South")]};
+    if (i===7) return {tool_calls:[edits("Tuesday","Friday")]};
+    return {text:"已核对结果。\n- Room: South ✓\n- Day: Friday ✓"};
+  }});
+  const {request,mountedPath,partition_id,restart}=await workFixture(t,llm);
+  writeFileSync(join(mountedPath,file),"Room: East\nDay: Tuesday\n");
+  writeFileSync(join(mountedPath,"changes.txt"),"East to South. Tuesday to Friday.");
+  writeFileSync(join(mountedPath,"decision.txt"),"以上修改均已批准。");
+  const turn={interaction_mode:"work",partition_id,permission_mode:"auto_write",session_id:"source-review",
+    message:"核实活动的变更和审批意见，若条件齐全，更新 event.txt，保留原格式。不需要额外文件。"};
+  let work_task_id:string|undefined;
+  for (const [i,expected] of ["Room: South\nDay: Tuesday\n","Room: South\nDay: Friday\n"].entries()) {
+    if (i) {
+      const {body}=await request("POST","/api/chat",{...turn,work_task_id});
+      assert.equal(body.work_task.stage,"paused",body.answer.text);
+      assert.ok(body.answer.warnings.includes("WORK_INCOMPLETE"));
+      assert.doesNotMatch(body.answer.text,/Friday/);
+      assert.deepEqual(body.approvals,[]);
+      assert.equal(readFileSync(join(mountedPath,file),"utf8"),"Room: South\nDay: Tuesday\n");
+    }
+    const {body}=await request("POST","/api/chat",{...turn,work_task_id});
+    work_task_id=body.work_task.id;
+    assert.equal(body.work_task.stage,"approval",body.answer.text);
+    assert.equal(body.approvals.length,1);
+    const [a]=body.approvals;
+    assert.equal((await request("POST",CONFIRM,{...a.arguments,approval_id:a.approval_id})).status,200);
+    assert.equal(readFileSync(join(mountedPath,file),"utf8"),expected);
+    if (!i) await restart();
+    const [task]=(await request("GET","/api/admin/work-tasks?session_id="+turn.session_id)).body.tasks;
+    assert.equal(task.stage,"paused");
+    assert.equal(task.reason,"CONTINUE");
+    assert.deepEqual(task.files,[file]);
+  }
+  const {body:done}=await request("POST","/api/chat",{...turn,work_task_id});
+  assert.equal(done.work_task.stage,"completed",done.answer.text);
+  assert.deepEqual(done.approvals,[]);
+  assert.match(done.answer.text,/Day: Friday/);
+});
+
+test("two requested edits to one file resume for review and still need separate approvals", async t => {
+  const rel_path="notice.md";
+  const patch=(target_text:string,replacement_text:string) => ({
+    call_id:"change_"+target_text,tool_name:"local_notes.patch",
+    arguments:{workspace_id:MOUNTED_ID,rel_path,target_text,replacement_text},
+  });
+  const llm=new MockLlmGateway({handler:({call_index})=>[
+    {tool_calls:[workRead(rel_path)]},
+    {tool_calls:[patch("east","north"),patch("west","south")]},
+    {tool_calls:[workRead(rel_path)]},
+    {tool_calls:[patch("west","south")]},
+    {tool_calls:[workRead(rel_path)]},
+    {text:"已核对两处修改。"},
+  ][call_index] ?? {text:"已核对两处修改。"}});
+  const {request,mountedPath,restart}=await workFixture(t,llm);
+  const file=join(mountedPath,rel_path);
+  writeFileSync(file,"east\nwest\n");
+  const turn={interaction_mode:"work",workspace_id:MOUNTED_ID,permission_mode:"auto_write",session_id:"two-hunks",
+    message:"请修改 notice.md 中的两处文字，把 east 替换为 north，把 west 替换为 south，其他行保持不变。"};
+  const states=["east\nwest\n","north\nwest\n","north\nsouth\n"];
+  let work_task_id:string|undefined;
+  for (const [i,target] of ["east","west"].entries()) {
+    const {body}=await request("POST","/api/chat",{...turn,work_task_id});
+    work_task_id=body.work_task.id;
+    assert.equal(body.work_task.stage,"approval",body.answer.text);
+    assert.equal(body.approvals.length,1);
+    const [ticket]=body.approvals;
+    assert.equal(ticket.arguments.target_text,target);
+    assert.equal(readFileSync(file,"utf8"),states[i]);
+    assert.equal((await request("POST",CONFIRM,{...ticket.arguments,approval_id:ticket.approval_id})).status,200);
+    assert.equal(readFileSync(file,"utf8"),states[i+1]);
+    if (!i) await restart();
+    const [task]=(await request("GET","/api/admin/work-tasks?session_id="+turn.session_id)).body.tasks;
+    assert.equal(task.stage,"paused");
+    assert.equal(task.reason,"CONTINUE");
+    assert.deepEqual(task.files,[rel_path]);
+  }
+  const {body:done}=await request("POST","/api/chat",{...turn,work_task_id});
+  assert.equal(done.work_task.stage,"completed",done.answer.text);
+  assert.deepEqual(done.approvals,[]);
+  assert.equal(readFileSync(file,"utf8"),states[2]);
+});
+
+test("an approved create and a subsequent patch through different enabled writers share one rollback point", async t => {
+  const rel_path = "delivery.md";
+  const llm = new MockLlmGateway({ handler: ({call_index}) => [
+    { tool_calls:[{call_id:"create",tool_name:"local_notes.write",
+      arguments:{workspace_id:MOUNTED_ID,rel_path,mode:"create",content:"original"}}] },
+    { tool_calls:[{call_id:"patch",tool_name:"research.patch_note",arguments:{...PATCH_NOTE,rel_path}}] },
+    { text:"文件已保存。" },
+  ][call_index]! });
+  const { request, mountedPath, patch } = await start(t,{llm});
+  assert.equal((await patch(MOUNTED_ID,{allow_owner_write:true})).status,200);
+  const session_id = "work030-mixed-plugins";
+  const { body } = await request("POST","/api/chat",{
+    interaction_mode:"work", permission_mode:"auto_write", session_id, workspace_id:MOUNTED_ID,
+    message:"请创建 delivery.md，核对文件内容后按需要修订。",
+  });
+  assert.equal(body.work_task.stage,"completed",JSON.stringify(body.answer.trace));
+  assert.deepEqual(body.work_task.files,[rel_path]);
+  assert.equal(readFileSync(join(mountedPath,rel_path),"utf8").trim(),"revised");
+  const undo = {session_id,id:body.work_task.id};
+  const rollback = await request("POST","/api/admin/work-tasks/rollback",undo);
+  assert.equal(rollback.body.task.stage,"rolled_back");
+  assert.equal(existsSync(join(mountedPath,rel_path)),false);
+});
+
+test("cancelling the second approval keeps the first approved file, and resume still requires a fresh approval", async t => {
+  const llm = new MockLlmGateway({handler:({call_index})=>({tool_calls:[{
+    call_id:"propose_"+call_index,tool_name:"local_notes.write",arguments:{
+      workspace_id:MOUNTED_ID,mode:"create",rel_path:call_index ? "b.md" : "a.md",content:"approved",
+    },
+  }]})});
+  const {request,mountedPath,partition_id} = await workFixture(t,llm);
+  const turn = {permission_mode:"controlled_write",interaction_mode:"work",partition_id,
+    session_id:"work030-declined",message:"请分别创建 a.md 和 b.md，逐项确认。"};
+  const {body:first} = await request("POST","/api/chat",turn);
+  const confirm = (a: {arguments:Record<string,unknown>;approval_id:string}) =>
+    request("POST",CONFIRM,{...a.arguments,approval_id:a.approval_id});
+  assert.equal((await confirm(first.approvals[0])).status,200);
+  const resume = {...turn,work_task_id:first.work_task.id};
+  const {body:second} = await request("POST","/api/chat",resume);
+  const [cancelled] = second.approvals;
+  assert.equal((await request("POST","/api/admin/approvals/cancel",{approval_id:cancelled.approval_id})).status,200);
+  const tasks = "/api/admin/work-tasks?session_id=" + turn.session_id;
+  const [paused] = (await request("GET",tasks)).body.tasks;
+  assert.equal(paused.reason,"CANCELLED");
+  assert.equal(paused.stage,"paused");
+  assert.equal((await confirm(cancelled)).body.error,"APPROVAL_CANCELLED");
+  assert.deepEqual(readdirSync(mountedPath),["a.md"]);
+  const {body:third} = await request("POST","/api/chat",resume);
+  const [fresh] = third.approvals;
+  assert.notEqual(fresh.approval_id,cancelled.approval_id);
+  assert.equal(fresh.arguments.rel_path,"b.md");
+  assert.deepEqual(readdirSync(mountedPath),["a.md"]);
+  assert.equal((await confirm(fresh)).status,200);
+  assert.equal((await request("GET",tasks)).body.tasks[0].stage,"completed");
+  assert.deepEqual(readdirSync(mountedPath).sort(),["a.md","b.md"]);
+});
+
+test("a long session reports auto-compaction after SSE headers and start, before the answer", async t => {
+  const session_id = "work030-stream";
+  const { request } = await start(t, {
+    persistSessions: true,
+    handler: async ctx => ({
+      text: ctx.message, route:"AGENT_LOOP", evidence_ids:[], content_version:"test", warnings:[],
+      usage:{ model_calls:0, model_tier:"none", input_tokens:0, output_tokens:0, cached_tokens:0, latency_ms:0 },
+    }),
+  });
+  const settings = "/api/admin/sessions/settings";
+  assert.equal((await request("PATCH", settings, { auto_compact_tokens:0 })).status, 200);
+  for (let n = 0; n < 9; n++) {
+    const message = n + " 本次记录包含已核实事项和未完成的交付。".repeat(220);
+    assert.equal((await request("POST","/api/chat",{session_id,message})).status, 200);
+  }
+  assert.equal((await request("PATCH", settings, { auto_compact_tokens:16_000 })).status, 200);
+  const { status, events, body } = await request("POST","/api/chat/stream",{session_id,message:"继续。"});
+  assert.equal(status,200);
+  assert.ok(events, "expected text/event-stream response");
+  assert.deepEqual(events.map(item => item.event), ["start","compacted","delta","done"]);
+  assert.ok(events[1]!.data.stats.covered_messages > 0);
+  assert.deepEqual(events[1]!.data.checkpoint, body.session_context.compacted_checkpoint);
+});
+
+async function disconnectDuringProposal(t: TestContext, duringVerification: boolean) {
+  let calls = 0;
+  const proposed = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const { request, port, mountedPath, patch, ipc } = await start(t, {
+    persistSessions: true,
+    handler: async (ctx, deps) => {
+      const n = ++calls;
+      const result = await deps.tools!.invoke(ctx, {
+        call_id: "proposal_" + n, tool_name: "local_notes.write",
+        arguments: { workspace_id: MOUNTED_ID, mode: "create", rel_path: n === 1 ? "a.md" : "b.md", content: "approved" },
+      });
+      assert.equal(result.status, "pending_approval");
+      if (n === 2 && !duringVerification) {
+        proposed.resolve();
+        await new Promise<void>(resolve => {
+          const timer = setTimeout(resolve, 3000);
+          deps.signal!.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+        });
+      }
+      return {
+        text: "待审批", route: "AGENT_LOOP", evidence_ids: [], content_version: "test", warnings: ["APPROVAL_REQUIRED"],
+        usage: { model_calls: 0, model_tier: "none", input_tokens: 0, output_tokens: 0, cached_tokens: 0, latency_ms: 0 },
+      };
+    },
+  });
+  await patch(MOUNTED_ID, { allow_owner_write: true });
+  const turn = { permission_mode: "controlled_write", interaction_mode: "work", workspace_id: MOUNTED_ID,
+    session_id: "sse_proposal", message: "请分别创建 a.md 和 b.md，逐项确认。" };
+  const { body: first } = await request("POST", "/api/chat", turn);
+  const confirm = (a: { arguments: Record<string,unknown>; approval_id: string }) =>
+    request("POST", CONFIRM, { ...a.arguments, approval_id: a.approval_id });
+  const receipt = await confirm(first.approvals[0]);
+  assert.equal(receipt.status, 200);
+  if (duringVerification) {
+    const check = ipc.checkPath.bind(ipc);
+    ipc.checkPath = async args => {
+      if (calls === 2 && args.rel_path === "a.md") {
+        proposed.resolve();
+        await Promise.race([release.promise, new Promise(resolve => setTimeout(resolve, 3000).unref())]);
+      }
+      return check(args);
+    };
+  }
+  const resume = { ...turn, work_task_id: first.work_task.id };
+  const controller = new AbortController();
+  const response = await fetch("http://127.0.0.1:" + port + "/api/chat/stream", {
+    method: "POST", signal: controller.signal,
+    headers: { Authorization: "Bearer " + OWNER_TOKEN, "Content-Type": "application/json" },
+    body: JSON.stringify(resume),
+  });
+  assert.equal(response.status, 200);
+  await Promise.race([proposed.promise, new Promise((_, reject) => setTimeout(() => reject(Error("No proposal")), 2500).unref())]);
+  controller.abort();
+  const state = async () => (await request("GET", "/api/admin/work-tasks?session_id=" + turn.session_id)).body.tasks[0];
+  let task = await state();
+  release.resolve();
+  for (let n = 0; n < 80 && !task.can_resume; n++) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+    task = await state();
+  }
+  assert.equal(task.reason, "ABORTED");
+  assert.equal(task.stage, "paused");
+  assert.equal(task.can_resume, true);
+  assert.deepEqual(task.files, ["a.md"]);
+  assert.deepEqual((await confirm(first.approvals[0])).body.approval_receipt, receipt.body.approval_receipt);
+  const { body: next } = await request("POST", "/api/chat", { ...resume, work_task_revision: task.resume_revision });
+  assert.equal(next.work_task.stage, "approval");
+  assert.equal(next.approvals[0].call_id, "proposal_3");
+  assert.deepEqual(readdirSync(mountedPath), ["a.md"]);
+  assert.equal((await confirm(next.approvals[0])).status, 200);
+  assert.equal((await state()).stage, "completed");
+  assert.deepEqual(readdirSync(mountedPath).sort(), ["a.md", "b.md"]);
+}
+
+test("disconnecting before a controlled proposal is delivered pauses Work and preserves prior approvals", async t => {
+  await t.test("during the request", child => disconnectDuringProposal(child, false));
+  await t.test("during final file verification", child => disconnectDuringProposal(child, true));
 });
 
 test("disconnecting a real SSE client rolls back both files and leaves an accessible checkpoint", async t => {

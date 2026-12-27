@@ -23,6 +23,7 @@ export type PolicyAction =
   | "annotation.write"
   | "note.write"
   | "verifier.run"
+  | "agent.delegate"
   | "skill.read"
   | "mcp.read"
   | "mcp.discover"
@@ -57,6 +58,7 @@ const KNOWN_ACTIONS: ReadonlySet<PolicyAction> = new Set<PolicyAction>([
   "annotation.write",
   "note.write",
   "verifier.run",
+  "agent.delegate",
   "skill.read",
   "mcp.read",
   "mcp.discover",
@@ -453,6 +455,16 @@ export function evaluatePolicy(
 
     if (action === "verifier.run") {
       return deny("APPROVAL_REQUIRED", "确认执行本次受控脚本验证吗？");
+    }
+    // The server constructs this target only on an explicit terminal turn.
+    // Neither read-only access nor auto-write can authorize the transfer.
+    if (action === "agent.delegate") {
+      if (role !== "owner" || ctx.location?.kind !== "local" || ctx.interaction_mode !== "work" ||
+          ctx.strict_grounding || !target.owner_only || target.untrusted_outbound ||
+          (target.entry_id !== "pi" && target.entry_id !== "opencode")) {
+        return deny("ACTION_FORBIDDEN");
+      }
+      return deny("APPROVAL_REQUIRED", "请核对本次外发文本、外部 Agent 和模型。调用可能产生费用。");
     }
 
     return allow();

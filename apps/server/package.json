@@ -1,11 +1,12 @@
 {
   "name": "@savalet/app-server",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./mcp-doctor": "./src/mcp-doctor.ts"
   },
   "bin": {
     "savalet-server": "./src/main.ts"
@@ -42,7 +43,7 @@
     "typescript": "^7.0.2"
   },
   "scripts": {
-    "test": "node ../../scripts/run-check.mjs node --test \"src/**/*.test.ts\"",
+    "test": "node ../../scripts/run-check.mjs node --test --test-concurrency=4 \"src/**/*.test.ts\"",
     "typecheck": "tsc --noEmit"
   }
 }

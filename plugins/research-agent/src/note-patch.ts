@@ -37,7 +37,7 @@ type PatchReason = PolicyReasonCode | "CONFIRMATION_REQUIRED" | "INVALID_ARGUMEN
 
 type PatchFailure = { status: "denied" | "failed"; reason_code: PatchReason; error_detail?: FilesystemErrorDetail };
 type PatchStage = "workspace_lstat" | "workspace_realpath" | "path_components" | "target_realpath" |
-  "target_lstat" | "target_open" | "target_read" | "target_close" | "backup_write" | "scratch_write" | "rename";
+  "target_lstat" | "target_open" | "target_read" | "target_close" | "backup_write" | "scratch_write" | "checkpoint" | "rename";
 type PathCheck = "allowed" | "denied" | "not_called";
 
 type PatchDeps = {
@@ -92,7 +92,7 @@ function patchFailure(error: unknown, fallback: PatchReason, stage?: PatchStage)
   if (error instanceof PatchError) return { status: error.status, reason_code: error.reason_code };
   const detail = stage ? describeFilesystemError(stage, error) : undefined;
   const reason = stage === "workspace_lstat" || stage === "workspace_realpath" ? "WORKSPACE_UNAVAILABLE" :
-    detail?.code === "ENOENT" && stage !== "backup_write" && stage !== "scratch_write" && stage !== "rename"
+    detail?.code === "ENOENT" && stage !== "backup_write" && stage !== "scratch_write" && stage !== "checkpoint" && stage !== "rename"
       ? "TARGET_NOT_FOUND" : fallback;
   return { status: "failed", reason_code: reason, ...(detail ? { error_detail: detail } : {}) };
 }
@@ -348,6 +348,7 @@ export async function executeApprovedNotePatch(
           current.info.ino !== note.info.ino || !current.bytes.equals(note.bytes)) {
         throw new PatchError("TARGET_CHANGED");
       }
+      setStage("checkpoint");
       deps.before_write?.(relPath, note.bytes, Buffer.from(updated));
       setStage("rename");
       renameSync(temp, note.target);

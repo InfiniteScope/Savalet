@@ -1,10 +1,18 @@
 #!/usr/bin/env node
+import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { isPreferenceClient, isPromptHook } from "@savalet/contracts/agent-clients";
 import { main } from "./stdio.ts";
 
-const entry = process.argv[1];
-const isMain = typeof entry === "string" && import.meta.url === pathToFileURL(entry).href;
+// Node resolves symlinks and Windows junctions when loading the module, but
+// argv[1] may still name the launcher's link. Older Node lacks import.meta.main.
+function isEntry(entry: string | undefined) {
+  if (!entry) return false;
+  if (import.meta.url === pathToFileURL(entry).href) return true;
+  try { return import.meta.url === pathToFileURL(realpathSync(entry)).href; }
+  catch { return false; }
+}
+const isMain = import.meta.main ?? isEntry(process.argv[1]);
 
 if (isMain && process.argv[2]?.startsWith("--prompt-hook=")) {
   const client = process.argv[2].slice("--prompt-hook=".length);

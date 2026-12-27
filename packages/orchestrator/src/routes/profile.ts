@@ -1,6 +1,6 @@
 import type { CorpusProfile, Evidence, RequestContext, RouteDecision } from "@savalet/contracts";
 import { effectiveVisibleScopes, evaluatePolicy, redactText } from "@savalet/policy-core";
-import { isDomainScope, buildAgentProfileMarkdown, formatOwnerPortrait, isCurrentInterest, isLesson, matchesLesson, parseLesson } from "@savalet/profile-user";
+import { isDomainScope, buildAgentProfileMarkdown, declinesTaskProfile, formatOwnerPortrait, isCurrentInterest, isLesson, matchesLesson, parseLesson } from "@savalet/profile-user";
 import { profileQueryKind } from "@savalet/router";
 import type { PromptEnvelope, UsageMeter } from "@savalet/llm-gateway";
 import {
@@ -342,6 +342,19 @@ export function detectUserProfileIntent(message: unknown): boolean {
   return profileQueryKind(message) !== null;
 }
 
+function declinesProfileExport(ctx: RequestContext): boolean {
+  if (!declinesTaskProfile(ctx.message)) return false;
+  // An explicit request limited to the current workspace may reiterate that
+  // another repository must not be included. Other refusals still bind.
+  const parts = ctx.message.split(/[，,。.!！?？;；\n]/u).map(s => s.trim()).filter(Boolean);
+  const requested = resolveWorkspaceScope(ctx) && parts.some(part =>
+    !declinesTaskProfile(part) && /(?:导出|列出|查看|显示).{0,20}(?:工作区|仓库|项目).{0,12}(?:画像|偏好)/u.test(part));
+  const refusals = parts.filter(declinesTaskProfile);
+  if (!requested || !refusals.length) return true;
+  return refusals.some(part =>
+    !/^(?:请)?(?:不要|别|不必|不用)(?:带上|带出|包含|包括|附上|混入)[^。！？]{1,28}(?:工作区|仓库|项目)的?(?:画像|偏好)$/u.test(part));
+}
+
 /** 主人显式查询/导出 user_profile：零模型结构化直出。 */
 export async function handleUserProfileDirectQuery(
   ctx: RequestContext,
@@ -355,6 +368,12 @@ export async function handleUserProfileDirectQuery(
       evidence_ids: [],
       content_version: "none",
       warnings: ["POLICY_DENIED:ACTION_FORBIDDEN"],
+    };
+  }
+  if (declinesProfileExport(ctx)) {
+    return {
+      text: "本轮未读取或导出你的画像。",
+      evidence_ids: [], content_version: "none", warnings: [],
     };
   }
   if (!deps.userProfile) {

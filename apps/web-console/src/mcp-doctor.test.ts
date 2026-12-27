@@ -1,0 +1,64 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { checkLocalMcp } from "./client/lib/api.ts";
+import { mcpCheckText, readMcpCheck } from "./client/lib/mcp-doctor.ts";
+import { settingsDestinations } from "./client/lib/settings-search.ts";
+
+test("MCP checks send no client settings and distinguish denied, failed, and successful runs", async t => {
+  const signal = new AbortController().signal;
+  const responses = [
+    Response.json({ error: "private", detail: "private" }, { status: 403 }),
+    Response.json({ ok: false, stage: "brief", code: "SQLITE_UNAVAILABLE", duration_ms: 42, path: "private" }),
+    Response.json({ ok: true, stage: "ready", code: "OK", duration_ms: 231, result: "private" }),
+  ];
+  const mock = t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    assert.equal(url, "/api/admin/agents/doctor");
+    assert.equal(init.credentials, "same-origin");
+    assert.equal(init.method, "POST");
+    assert.equal(init.signal, signal);
+    assert.equal(init.body, "{}");
+    const reply = responses.shift();
+    if (!reply) throw new Error("private");
+    return reply;
+  });
+  const denied = await checkLocalMcp(signal);
+  const missing = await checkLocalMcp(signal);
+  const ready = await checkLocalMcp(signal);
+  const offline = await checkLocalMcp(signal);
+  assert.match(mcpCheckText(denied, false), /本机主人/);
+  assert.match(mcpCheckText(missing, false), /简报检索失败.*SQLITE_UNAVAILABLE.*索引/);
+  assert.match(mcpCheckText(missing, true), /Brief retrieval failed.*SQLITE_UNAVAILABLE.*indexed/);
+  assert.match(mcpCheckText(ready, true), /passed.*231 ms/);
+  assert.match(mcpCheckText(offline, true), /NETWORK_ERROR/);
+  assert.doesNotMatch(JSON.stringify([denied, missing, ready, offline]), /private/);
+  assert.equal(mock.mock.callCount(), 4);
+});
+
+test("unknown MCP replies cannot inject diagnostics or claim success", () => {
+  const valid = { ok: true, stage: "ready", code: "OK", duration_ms: 100 };
+  for (const reply of [
+    null, {}, { ...valid, stage: "startup" }, { ...valid, duration_ms: -1 }, { ...valid, code: "TIMEOUT" },
+    { ok: false, stage: "brief", code: "private" }, { ok: false, stage: "private", code: "TIMEOUT" },
+    { ok: false, stage: "__proto__", code: "constructor" },
+  ]) {
+    const result = readMcpCheck(reply);
+    assert.equal(result.ok, false);
+    assert.match(mcpCheckText(result, true), /INVALID_RESPONSE/);
+    assert.doesNotMatch(mcpCheckText(result, false), /private|__proto__|constructor/);
+  }
+  for (const stage of ["startup","initialize","ping","tools","brief","shutdown"]) {
+    const failure = readMcpCheck({ ok: false, stage, code: "TIMEOUT", duration_ms: 42 });
+    assert.match(mcpCheckText(failure, true), /failed.*TIMEOUT/);
+    assert.match(mcpCheckText(failure, false), /失败.*TIMEOUT/);
+  }
+});
+
+test("settings search offers MCP diagnosis only to the local manager", () => {
+  for (const query of ["MCP 自检", "MCP doctor"]) {
+    const hasCheck = (manager: boolean, local: boolean) =>
+      settingsDestinations(query, "en", manager, false, local).some(item => item.tab === "interop" && item.id === "local");
+    assert.ok(hasCheck(true, true));
+    assert.ok(!hasCheck(false, true));
+    assert.ok(!hasCheck(true, false));
+  }
+});

@@ -36,6 +36,7 @@ export const LOCAL_NOTES_PLUGIN_ID = "local-notes";
 export const LOCAL_PATCH_TOOL = "local_notes.patch";
 export const LOCAL_NOTES_TOOL_NAME = "local_notes.write";
 export const LOCAL_NOTES_CONTROLLED_ACTION = "note.write";
+export { correctedOfficeSource } from "./office-spec.ts";
 
 export const localNotesManifest: PluginManifest = {
   id: LOCAL_NOTES_PLUGIN_ID,
@@ -95,6 +96,8 @@ export interface LocalNoteAuditEntry {
 export interface LocalNotesWriteDeps {
   /** Only the trusted host supplies the checkpoint barrier. */
   before_write?: (relPath: string, original: Buffer | null, updated: Buffer) => void;
+  /** Only a live host journal can replace its own verified, just-created package. */
+  correct_generated?: (relPath:string, bytes:Buffer)=>void;
   still_enabled?: () => boolean;
   /** 由服务端配置解析得到的受控工作区根目录，绝不接受客户端传入。 */
   workspace_root: string;
@@ -224,7 +227,7 @@ function assertNoSymlinkComponents(root: string, target: string): boolean {
 
 type NoteWriteStage = "workspace_realpath" | "path_components" | "parent_lstat" | "parent_mkdir" |
   "parent_realpath" | "target_lstat" | "append_open" | "append_read" | "append_recheck" |
-  "append_close" | "create_open" | "write_or_close";
+  "append_close" | "checkpoint" | "create_open" | "write_or_close";
 
 function appendExistingText(
   root: string, target: string, existing: Stats, content: string, setStage: (stage: NoteWriteStage) => void,
@@ -265,8 +268,9 @@ function appendExistingText(
     const current = lstatSync(target);
     if (!current.isFile() || current.dev !== info.dev || current.ino !== info.ino ||
         current.nlink > 1 || current.size !== info.size) return false;
-    setStage("write_or_close");
+    setStage("checkpoint");
     if (original) checkpoint?.(original, Buffer.concat([original, Buffer.from(content)]));
+    setStage("write_or_close");
     writeStarted = true;
     writeFileSync(fd, content, "utf8");
     return true;
@@ -445,6 +449,9 @@ export async function executeApprovedNoteWrite(
       if (deps.still_enabled && !deps.still_enabled()) {
         return result("denied", "ACTION_FORBIDDEN", finalRelPath, 0, baseDraft, deps);
       }
+      // Rendering is asynchronous. Recheck the authorized destination
+      // before handing bytes to the request-scoped commit barrier.
+      if (deps.correct_generated) return attempt(index);
     }
     // 6. 文件系统纵深防御：工作区根必须真实存在，目标不得借助软链接逃逸。
     const fail = (status: "denied" | "failed", reason: LocalNoteWriteReason, detail?: FilesystemErrorDetail) =>
@@ -462,6 +469,7 @@ export async function executeApprovedNoteWrite(
       const parentInfo = lstatSync(parent, { throwIfNoEntry: false });
       if (parentInfo && !parentInfo.isDirectory()) return fail("denied", "PATH_FORBIDDEN");
       if (!parentInfo) {
+        if (deps.correct_generated) return fail("denied","PATH_FORBIDDEN");
         setStage("parent_mkdir");
         mkdirSync(parent, { recursive: true, mode: 0o700 });
       }
@@ -477,16 +485,20 @@ export async function executeApprovedNoteWrite(
       setStage("target_lstat");
       const existing = lstatSync(target, { throwIfNoEntry: false });
       if (existing && !existing.isFile()) return fail("denied", "PATH_FORBIDDEN");
-      if (existing && mode === "create") return fail("failed", "TARGET_EXISTS");
-
-      if (existing) {
+      if (deps.correct_generated) {
+        if (!binary || !existing || existing.nlink!==1 || relPath!==rawRelPath) return fail("denied","PATH_FORBIDDEN");
+        setStage("checkpoint");
+        deps.correct_generated(finalRelPath,binary);
+      } else if (existing) {
+        if (mode === "create") return fail("failed", "TARGET_EXISTS");
         if (!appendExistingText(rootReal, target, existing, content, setStage, deps.before_write
           ? (before, after) => deps.before_write!(finalRelPath, before, after) : undefined)) {
           return fail("denied", "PATH_FORBIDDEN");
         }
       } else {
-        setStage("create_open");
+        setStage("checkpoint");
         deps.before_write?.(finalRelPath, null, binary ?? Buffer.from(content));
+        setStage("create_open");
         const fd = openSync(target, binary ? "wx+" : "wx", 0o600);
         setStage("write_or_close");
         try {
@@ -613,7 +625,7 @@ export function createLocalNotesPlugin(
     name: LOCAL_NOTES_TOOL_NAME,
     action: "note.write",
     description:
-      "在本地授权可写工作区新建（mode=create）或末尾追加（mode=append）笔记、纯文本源码或数据文件。新建 xlsx/docx/pptx 时 content 为规定结构的 JSON 字符串，由系统生成原生文件。mode=create 不会覆盖已有文件；修改现有内容用精确替换工具，禁止用追加同名函数代替修改。受控写入模式下需主人确认后才会落盘。",
+      "在本地授权可写工作区新建（mode=create）或末尾追加（mode=append）笔记、纯文本源码或数据文件。新建 xlsx/docx/pptx 时 content 为规定结构的 JSON 字符串，由系统生成原生文件。mode=create 不覆盖已有文件。只有纯文本可用精确替换工具，Office 文件禁止使用文本补丁和追加。受控写入模式下需主人确认后才会落盘。",
     parameters: {
       type: "object",
       properties: {

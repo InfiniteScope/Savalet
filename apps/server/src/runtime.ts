@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { hash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
@@ -30,6 +30,7 @@ import { configuredLlm, isPublicWorkspace, noteScopeForWorkspace, supportsPublic
 import { COMPANION_PLUGIN_ID, HARNESS_DOCK_PLUGIN_ID } from "./desktop-bridge.ts";
 import { OFFICIAL_PLUGINS, canEnablePlugin, type PluginSettingsStore } from "./plugin-settings.ts";
 import { createWorkspaceTools } from "./workspace-tools.ts";
+import type { OfficeCorrections } from "./work-journal.ts";
 
 /**
  * 组装控制面运行时：核心只读工具 + 内置插件 + 策略审计。
@@ -394,6 +395,7 @@ export interface PendingApproval {
   prompt?: string;
   command_preview?: string;
   script_preview?: string;
+  script_preview_complete?: boolean;
 }
 
 /**
@@ -468,7 +470,12 @@ export class ApprovalCapturingRuntime extends ToolRuntime {
           ...(expectedSha ? { expected_sha256: expectedSha } : {}),
           ...(call.tool_name === VERIFIER_RUN_TOOL &&
             typeof prompt === "string" && typeof command_preview === "string" && typeof script_preview === "string"
-            ? { approval_kind: "verifier_run", prompt, command_preview, script_preview }
+            ? {
+              approval_kind: "verifier_run", prompt, command_preview, script_preview,
+              // ToolRuntime also redacts results. Check the actual HTTP preview against the bound snapshot.
+              script_preview_complete: result.content.script_preview_complete === true &&
+                !result.truncated && hash("sha256", script_preview) === expectedSha,
+            }
             : {}),
           arguments: {
             ...args,
@@ -496,15 +503,18 @@ export class ApprovalCapturingRuntime extends ToolRuntime {
 /** Applies request-scoped auto-approval only after the shared runtime requests approval. */
 export class AutoWriteToolRuntime extends ToolRuntime {
   private readonly delegate: ToolRuntime;
-  private readonly approveNote: (ctx: RequestContext, call: ToolCall) => Promise<ToolResult>;
+  private readonly approveNote: (ctx: RequestContext, call: ToolCall, commit?:(path:string,bytes:Buffer)=>void) => Promise<ToolResult>;
+  private readonly office?:()=>OfficeCorrections;
 
   constructor(
     delegate: ToolRuntime,
-    approveNote: (ctx: RequestContext, call: ToolCall) => Promise<ToolResult>,
+    approveNote: AutoWriteToolRuntime["approveNote"],
+    office?:()=>OfficeCorrections,
   ) {
     super();
     this.delegate = delegate;
     this.approveNote = approveNote;
+    this.office = office;
   }
 
   override has(toolName: string): boolean {
@@ -516,11 +526,15 @@ export class AutoWriteToolRuntime extends ToolRuntime {
   }
 
   override async invoke(ctx: RequestContext, call: ToolCall): Promise<ToolResult> {
-    const result = await this.delegate.invoke(ctx, call);
+    const office=this.office?.();
+    const correction=office?.prepare(ctx,call);
+    const checked=correction?.call ?? call;
+    let result = await this.delegate.invoke(ctx,checked);
     if (result.status === "pending_approval" &&
         (call.tool_name === LOCAL_NOTES_TOOL_NAME || isFilePatch(call.tool_name))) {
-      return this.approveNote(ctx, call);
+      result=await this.approveNote(ctx,checked,correction?.commit);
     }
+    office?.observe(ctx,call,result);
     return result;
   }
 }

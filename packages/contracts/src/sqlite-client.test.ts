@@ -6,6 +6,9 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { embeddingSpaceId } from "./embedding.ts";
 import { IpcClientError } from "./http-client.ts";
+import { createLocalKnowledgeClient } from "./knowledge-client.ts";
+import { resolveDocumentOutline } from "./outline.ts";
+import { searchWithReference } from "./evidence-order.ts";
 import {
   buildSqliteFtsQuery,
   buildSqliteRelaxedFtsQuery,
@@ -719,8 +722,59 @@ test("createResilientSavaletdClient falls back on network failure but never bypa
       (err: unknown) => err instanceof IpcClientError && err.code === "SCOPE_FORBIDDEN",
     );
     assert.equal(httpCalls, 3);
+    await assert.rejects(
+      resilient.getOutline!({ visible_scopes: ["blog-public"], doc_id: "doc_tarjan" }),
+      { code: "SCOPE_FORBIDDEN" },
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an explicit IPC binding never switches to a readable index, even for outline or a lexical probe", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "savalet-pinned-ipc-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const sqlite_path = createFixtureDb(dir);
+  const params = { visible_scopes: ["blog-public"], query: "tarjan.md", mode: "hybrid" as const, top_k: 1 };
+  for (const status of [401, 403, 0]) {
+    const calls: string[] = [];
+    const client = createLocalKnowledgeClient({
+      deployment: "local", ipc_endpoint: "http://localhost:9999", sqlite_path,
+      env: { SAVALET_IPC_ENDPOINT: "http://127.0.0.1:12345", SAVALET_IPC_TOKEN: "ipc-fixture",
+        SAVALET_OWNER_TOKEN: "unused-fixture" },
+      fetch_impl: async (url, init) => {
+        assert.equal(url, "http://127.0.0.1:12345/ipc/v1");
+        assert.equal(init?.redirect, "error");
+        assert.equal(new Headers(init?.headers).get("authorization"), "Bearer ipc-fixture");
+        const request = JSON.parse(String(init?.body));
+        calls.push(request.method);
+        if (!status) throw new Error("offline");
+        return Response.json({ protocol_version: "v1", request_id: request.request_id,
+          ok: true, result: { hits: [] } }, { status });
+      },
+    });
+    const expected = status ? { http_status: status } : { code: "IPC_NETWORK_ERROR" };
+    await assert.rejects(searchWithReference(client, params), expected);
+    await assert.rejects(resolveDocumentOutline(client, { ...params, doc_id: "doc_tarjan" }), expected);
+    if (status) assert.deepEqual(calls, ["index.search", "catalog.list"]);
+    await assert.rejects(client.scanWorkspace({ workspace_id: "ws_blog", mode: "full" }), { code: "ACTION_FORBIDDEN" });
+    assert.equal(client.registerWorkspace, undefined);
+  }
+});
+
+test("knowledge IPC rejects ambiguous credentials, remote targets and separate service grants", () => {
+  const options = { deployment: "local" as const, ipc_endpoint: "http://localhost:12345",
+    sqlite_path: ":memory:", env: {} };
+  for (const address of ["http://127.example.invalid", "https://user@localhost", "http://[::1]/custom",
+    "https://localhost?key=fixture", "file:///unused", "http://localhost/#frag"]) {
+    assert.throws(() => createLocalKnowledgeClient({ ...options, ipc_endpoint: address }));
+    assert.throws(() => createLocalKnowledgeClient({ ...options, env: { SAVALET_IPC_ENDPOINT: address } }));
+  }
+  assert.throws(() => createLocalKnowledgeClient({ ...options, deployment: "server" }));
+  for (const env of [{ SAVALET_IPC_TOKEN: "orphan" }, { SAVALET_IPC_ENDPOINT: "" },
+    { SAVALET_CORE_TOKEN: "restricted" }, { SAVALET_CORE_SCOPES: "blog-public" },
+    { SAVALET_SERVER_URL: "http://localhost:12345" }]) {
+    assert.throws(() => createLocalKnowledgeClient({ ...options, env }));
   }
 });
 

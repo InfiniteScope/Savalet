@@ -110,7 +110,8 @@ test("English evidence keeps its language and a task cannot borrow a durable cue
   const user = "I usually put extra blankets in the front closet.";
   const result = await reviewHistory([session("s",user)],{mode:"hybrid",model:{
     async generate(envelope,...rest) {
-      assert.match(envelope.stable_prefix[0]!,/English/);
+      assert.match(envelope.stable_prefix[0]!, /^Distill durable preferences/);
+      assert.match(envelope.stable_prefix.join(" "), /Retain the original language/);
       return gateway([{...entry,topic:"linen storage",axis:"location",choice:"put extra blankets in the front closet",
         quote:"extra blankets"}]).generate(envelope,...rest);
     },

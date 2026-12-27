@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { Answer, ExecutionBudget, SavaletdClient } from "@savalet/contracts";
+import { createMockSavaletdClient } from "@savalet/contracts";
 import { listenHttp } from "@savalet/contracts/listen";
 import type { LlmGateway } from "@savalet/llm-gateway";
 import { normalizeAppConfig } from "./config.ts";
@@ -13,55 +14,20 @@ import { createSavaletServer } from "./server.ts";
 import { createAgentTelemetryStore } from "./telemetry.ts";
 
 function createFakeIpc(): SavaletdClient {
-  return {
-    async health() {
-      return { ok: true, version: "0.1.0", workspaces_ready: 1, index_queue_depth: 0 };
-    },
-    async listCatalog() {
-      return { items: [], total: 0, truncated: false, next_cursor: null };
-    },
-    async searchIndex() {
-      return {
-        evidences: [
-          {
-            evidence_id: "ev_test_01",
-            doc_id: "doc_1",
-            source_type: "article",
-            source_id: "ws_blog_public",
-            title: "Tarjan 算法笔记",
-            locator: { workspace_id: "ws_blog_public", path: "tarjan.md", start_line: 1, end_line: 12 },
-            text: "Tarjan 强连通分量算法通过 dfn 与 low 数组在线性时间内完成划分。",
-            visibility: "blog-public",
-            content_version: "v1",
-            score: 0.92,
-          },
-        ],
-        total_hits: 1,
-        truncated: false,
-      };
-    },
-    async readSlice() {
-      return {
-        doc_id: "doc_1",
-        path: "tarjan.md",
-        start_line: 1,
-        end_line: 10,
-        total_lines: 10,
-        text: "Tarjan 示例内容",
-        truncated: false,
-        content_version: "v1",
-      };
-    },
-    async listChanges() {
-      return { changes: [], truncated: false };
-    },
-    async triggerScan() {
-      return { scanned_files: 1, indexed_files: 1, skipped_files: 0, failed_files: 0 };
-    },
-    async checkPath() {
-      return { allowed: true, normalized_path: "tarjan.md", reason_code: "ALLOWED" };
-    },
-  };
+  return createMockSavaletdClient({
+    evidences: [{
+      evidence_id: "ev_test_01",
+      doc_id: "doc_1",
+      source_type: "article",
+      source_id: "ws_blog_public",
+      title: "Tarjan 算法笔记",
+      locator: { workspace_id: "ws_blog_public", path: "tarjan.md", start_line: 1, end_line: 12 },
+      text: "Tarjan 强连通分量算法通过 dfn 与 low 数组在线性时间内完成划分。",
+      visibility: "blog-public",
+      content_version: "v1",
+      score: 0.92,
+    }],
+  });
 }
 
 function makeConfig() {
@@ -131,11 +97,13 @@ test("G1: external MCP and Context Brief calls record persistent telemetry and i
           method: "tools/call",
           params: {
             name: "savalet_brief",
-            arguments: { query: "Tarjan", scope: "blog-public" },
+            arguments: { query: "Tarjan", workspace_id: "ws_blog_public", include_profile: false },
           },
         }),
       });
       assert.equal(mcpRes.status, 200);
+      const rpc = await mcpRes.json();
+      assert.equal(rpc.result?.structuredContent?.evidences?.[0]?.doc_id, "doc_1");
 
       // 2. Context Brief call from Codex CLI
       const briefRes = await fetch(`${server.url}/api/context/brief`, {
@@ -145,9 +113,10 @@ test("G1: external MCP and Context Brief calls record persistent telemetry and i
           authorization: "Bearer test-owner-secret",
           "x-savalet-client": "Codex-CLI/0.8",
         },
-        body: JSON.stringify({ query: "Tarjan", scope: "blog-public" }),
+        body: JSON.stringify({ query: "Tarjan", workspace_id: "ws_blog_public", include_profile: false }),
       });
       assert.equal(briefRes.status, 200);
+      assert.equal((await briefRes.json()).evidences[0]?.doc_id, "doc_1");
 
       // 3. Unauthorized call should be logged as denied
       const badRes = await fetch(`${server.url}/mcp`, {

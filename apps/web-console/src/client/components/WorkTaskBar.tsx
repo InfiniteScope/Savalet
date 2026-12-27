@@ -1,9 +1,13 @@
 import { useEffect, useState } from "react";
-import { listWorkTasks, rollbackWorkTask, type WorkTask } from "../lib/api.ts";
+import { listWorkTasks, rollbackWorkTask } from "../lib/api.ts";
+import type { WorkTask } from "../lib/types.ts";
+import { workCompleted } from "../lib/work-status.ts";
 
 interface Props {
   session: string;
   partition: string | null;
+  workspace?: string;
+  latest?: string;
   busy: boolean;
   streamingWork: boolean;
   permission: string;
@@ -12,18 +16,27 @@ interface Props {
   resume: (task: WorkTask) => void;
 }
 
-export function WorkTaskBar({ session, partition, busy, streamingWork, permission, strict, english, resume }: Props) {
+export function WorkTaskBar({ session, partition, workspace, latest, busy, streamingWork, permission, strict, english, resume }: Props) {
   const [tasks, setTasks] = useState<WorkTask[]>([]);
   const [selected, setSelected] = useState("");
   const [confirm, setConfirm] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(false);
   const [offline, setOffline] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    if (latest) {
+      setSelected(latest);
+      setConfirm("");
+      setError(false);
+    }
+  }, [latest]);
   useEffect(() => {
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const update = async () => {
+      setRefreshing(true);
       try {
         const { tasks } = await listWorkTasks(session);
         if (disposed) return;
@@ -38,17 +51,19 @@ export function WorkTaskBar({ session, partition, busy, streamingWork, permissio
           setOffline(true);
           setConfirm("");
         }
+      } finally {
+        if (!disposed) setRefreshing(false);
       }
     };
     if (!saving) void update();
     return () => { disposed = true; clearTimeout(timer); };
-  }, [session, busy, streamingWork, saving, retry]);
+  }, [session, latest, busy, streamingWork, saving, retry]);
 
   const task = tasks.find(item => item.id === selected) ?? tasks[0];
   const tr = (zh: string, en: string) => english ? en : zh;
   const failure = offline && <div className="work-task-actions" role="alert">
     {tr("任务进度未能刷新。", "Could not refresh tasks.")}
-    <button type="button" className="v2-ghost-pill" onClick={() => setRetry(n => n + 1)}>{tr("重试", "Retry")}</button>
+    <button type="button" className="v2-ghost-pill" disabled={refreshing} onClick={() => setRetry(n => n + 1)}>{tr("重试", "Retry")}</button>
   </div>;
   if (!task) return failure ? <div className="work-tasks">{failure}</div> : null;
   const status = {
@@ -67,16 +82,24 @@ export function WorkTaskBar({ session, partition, busy, streamingWork, permissio
     tests: tr("补测试", "Add tests"), execute: tr("运行", "Run"),
     verify: tr("回读", "Verify"), deliver: tr("交付", "Deliver"),
   };
-  const phase = task.stage === "completed" ? task.plan.length - 1 :
+  const phase = workCompleted(task) ? task.plan.length - 1 :
     task.reason === "TESTS_PENDING" || task.verification === "failed" ? task.plan.indexOf("execute") :
     task.stage === "verifying" ? task.plan.indexOf("verify") :
     task.files.length && task.plan.includes("tests") ? task.plan.indexOf("tests") :
     task.read_count || task.files.length ? 1 : 0;
+  const folderHint = task.requires_auto || task.attachment_ids.length
+    ? tr("请核对原目录和分区设置。终端无法恢复附件或自动写入。", "Check the original folder and partition. The terminal cannot restore attachments or automatic writes.")
+    : tr("原任务仅限单个目录。请在 Savalet TUI 用 /workspace 选回原目录，再用 /session 和 /resume 续做。",
+      "This task is limited to one folder. In Savalet TUI, select it with /workspace, then use /session and /resume.");
   const blocked = task.partition_id !== partition ? tr("请先切回原知识库范围", "Select the original workspace")
+    : task.workspace_id && task.workspace_id !== workspace ? folderHint
     : strict !== task.strict_grounding ? tr("请恢复原任务的知识库限制", "Restore the original grounding setting")
     : permission === "read_only" ? tr("当前为只读模式", "Read-only mode")
     : task.requires_auto && permission !== "auto_write"
       ? tr("恢复已回滚的文件需要重新选择自动写入", "Select automatic writing to restore the checkpoint") : "";
+  const stageLabel = (item: WorkTask) => item.stage === "completed" && !workCompleted(item)
+    ? tr("待核对", "Review needed") : status[item.stage];
+  const disabled = offline || busy || saving || refreshing;
   const undo = async () => {
     setSaving(true);
     setError(false);
@@ -90,10 +113,17 @@ export function WorkTaskBar({ session, partition, busy, streamingWork, permissio
   return (
     <div className="work-tasks">
       {failure}
-      <details onToggle={event => { if (!event.currentTarget.open) setConfirm(""); }}>
+      <details onToggle={event => { if (!event.currentTarget.open) setConfirm(""); }}
+        onKeyDown={event => {
+          if (event.key === "Escape" && confirm && !saving) {
+            event.stopPropagation();
+            setConfirm("");
+            event.currentTarget.querySelector("summary")?.focus();
+          }
+        }}>
         <summary>
-          <strong>{tr("任务", "Task")} · {status[task.stage]}</strong>
-          <span>{task.files.length} {tr("个文件", "files")} · {checks[task.verification]}</span>
+          <strong>{tr("任务", "Task")} · {offline ? tr("进度未更新", "Last known progress") : stageLabel(task)}</strong>
+          <span>{task.files.length} {tr("个文件", task.files.length === 1 ? "file" : "files")} · {checks[task.verification]}</span>
         </summary>
         <div className="work-task-detail">
           {tasks.length > 1 ? (
@@ -101,7 +131,7 @@ export function WorkTaskBar({ session, partition, busy, streamingWork, permissio
               {tasks.map(item => (
                 <button type="button" key={item.id} aria-pressed={task.id === item.id}
                   disabled={saving} onClick={() => { setSelected(item.id); setConfirm(""); setError(false); }}>
-                  {status[item.stage]} · {item.goal}
+                  {stageLabel(item)} · {item.goal}
                 </button>
               ))}
             </div>
@@ -116,20 +146,29 @@ export function WorkTaskBar({ session, partition, busy, streamingWork, permissio
           {!!task.inspected.length && <p className="work-task-files">{tr("已读", "Read")} · {task.inspected.join(" · ")}</p>}
           {!!task.files.length && <p className="work-task-files">{tr("改动", "Changes")} · {task.files.join(" · ")}</p>}
           {task.conflict && <p>{tr("请先核对", "Check")} {task.conflict}</p>}
+          {task.can_resume && task.reason === "CONTINUE" && <p>
+            {tr("已保留确认过的修改。请断点续做，核对剩余要求。", "Approved changes are saved. Resume to check the remaining requirements.")}
+          </p>}
+          {task.can_resume && task.reason === "CANCELLED" && <p>
+            {tr("已取消本次提案。续做时需要重新确认。", "Proposal cancelled. Resuming requires a new approval.")}
+          </p>}
+          {task.can_resume && task.stage === "approval" && !disabled && <p>
+            {tr("尚无执行回执，请先核对原提案。续做会使原提案失效。", "No receipt yet. Check the original proposal before resuming. Resuming invalidates it.")}
+          </p>}
           {task.can_resume && blocked && <p>{blocked}</p>}
           {task.requires_auto && !blocked && <p>{tr("续做会恢复这批文件，再继续原任务。", "Resuming will first restore the saved edits.")}</p>}
           {error && <p role="alert">{tr("未能完成回滚，请核对文件和权限。", "Rollback incomplete. Check files and permissions.")}</p>}
           {confirm === task.id && <p>{tr("恢复到任务开始前的内容，新建文件将改名保留。", "Restore original contents and keep new files as backups.")}</p>}
           <div className="work-task-actions">
             {task.can_resume && !confirm && (
-              <button type="button" disabled={offline || busy || saving || !!blocked} onClick={() => { setError(false); resume(task); }}>
+              <button type="button" disabled={disabled || !!blocked} onClick={() => { setError(false); resume(task); }}>
                 {task.requires_auto ? tr("恢复并续做", "Restore and resume") : tr("断点续做", "Resume")}
               </button>
             )}
             {task.can_rollback && (confirm === task.id ? <>
-              <button type="button" disabled={offline || busy || saving} onClick={() => void undo()}>{tr("确认回滚", "Confirm rollback")}</button>
+              <button type="button" disabled={disabled} onClick={() => void undo()}>{tr("确认回滚", "Confirm rollback")}</button>
               <button type="button" disabled={saving} onClick={() => setConfirm("")}>{tr("取消", "Cancel")}</button>
-            </> : <button type="button" disabled={offline || busy || saving} onClick={() => setConfirm(task.id)}>{tr("回滚", "Roll back")}</button>)}
+            </> : <button type="button" disabled={disabled} onClick={() => setConfirm(task.id)}>{tr("回滚", "Roll back")}</button>)}
           </div>
         </div>
       </details>

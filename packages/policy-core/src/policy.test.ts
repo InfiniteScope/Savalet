@@ -65,6 +65,19 @@ test("guest effective scopes are always narrowed to blog-public", () => {
   assert.equal(denied.reason_code, "SCOPE_FORBIDDEN");
 });
 
+test("external advice requires an isolated Work proposal and never inherits write permission", () => {
+  const ctx: RequestContext = { ...ownerCtx(), interaction_mode: "work" };
+  const target = { owner_only: true, entry_id: "pi" };
+  assert.equal(evaluatePolicy(ctx, "agent.delegate", target).reason_code, "APPROVAL_REQUIRED");
+  assert.equal(evaluatePolicy(ctx, "agent.delegate", { ...target, entry_id: "opencode" }).allowed, false);
+  for (const invalid of [{}, { ...target, entry_id: "shell" }, { ...target, untrusted_outbound: true }]) {
+    assert.equal(evaluatePolicy(ctx, "agent.delegate", invalid).reason_code, "ACTION_FORBIDDEN");
+  }
+  for (const invalid of [ownerCtx(), guestCtx(), { ...ctx, strict_grounding: true }, { ...ctx, location: guestCtx().location }]) {
+    assert.equal(evaluatePolicy(invalid, "agent.delegate", target).reason_code, "ACTION_FORBIDDEN");
+  }
+});
+
 test("verification always requires owner approval", () => {
   const guest = evaluatePolicy(guestCtx(), "verifier.run");
   assert.equal(guest.allowed, false);

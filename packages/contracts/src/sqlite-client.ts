@@ -8,6 +8,7 @@ import { createHttpSavaletdClient, IpcClientError } from "./http-client.ts";
 import {
   applyCachedOutlineSummaries,
   buildDocumentOutline,
+  resolveDocumentOutline,
   type CachedOutlineSummary,
 } from "./outline.ts";
 import type {
@@ -1671,7 +1672,7 @@ export function createSqliteReadonlySavaletdClient(
 }
 
 function isDaemonUnreachableError(error: unknown): boolean {
-  if (error instanceof IpcClientError) {
+  if (error instanceof IpcClientError && error.http_status === undefined && !error.reason_code) {
     return error.code === "IPC_NETWORK_ERROR" || error.code === "IPC_TIMEOUT";
   }
   return false;
@@ -1776,14 +1777,10 @@ export function createResilientSavaletdClient(
     },
 
     getOutline(params) {
-      if (typeof httpClient.getOutline === "function") {
-        return readWithFallback(
-          () => httpClient.getOutline!(params),
-          () => sqliteClient.getOutline!(params),
-        );
-      }
-      mode = "sqlite_readonly";
-      return sqliteClient.getOutline!(params);
+      return readWithFallback(
+        () => resolveDocumentOutline(httpClient, params),
+        () => sqliteClient.getOutline!(params),
+      );
     },
 
     scanWorkspace(params) {

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isIPv4 } from "node:net";
 import { IPC_PROTOCOL_VERSION } from "./types.ts";
 import type {
   CatalogListParams,
@@ -60,6 +61,17 @@ export class IpcClientError extends Error {
   }
 }
 
+/** 仅转交稳定的授权错误码，调用方无需匹配或回显服务端的错误正文。 */
+export function ipcDenialCode(error: unknown) {
+  if (!(error instanceof IpcClientError)) return;
+  if (error.http_status === 401) return "AUTH_REQUIRED";
+  for (const code of [error.reason_code, error.code]) {
+    if (code === "AUTH_REQUIRED" || code === "SCOPE_FORBIDDEN" ||
+        code === "ACTION_FORBIDDEN" || code === "PATH_FORBIDDEN") return code;
+  }
+  if (error.http_status === 403) return "ACTION_FORBIDDEN";
+}
+
 export interface HttpSavaletdClientOptions {
   auth_token?: string;
   /** 单次常规 IPC 请求超时，默认 10 秒。 */
@@ -101,15 +113,9 @@ function reasonCodeForHttpStatus(status: number): PolicyReasonCode | undefined {
   return undefined;
 }
 
-function isLoopbackHost(hostname: string): boolean {
-  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  return (
-    host === "localhost" ||
-    host.endsWith(".localhost") ||
-    host === "::1" ||
-    host === "0:0:0:0:0:0:0:1" ||
-    /^127\./.test(host)
-  );
+export function isLoopbackHost(hostname: string): boolean {
+  return hostname === "localhost" || hostname === "[::1]" ||
+    (isIPv4(hostname) && hostname.startsWith("127."));
 }
 
 function normalizeBaseUrl(baseUrl: string): URL {
@@ -117,13 +123,16 @@ function normalizeBaseUrl(baseUrl: string): URL {
   try {
     url = new URL(baseUrl);
   } catch {
-    throw new IpcClientError("INVALID_BASE_URL", `savaletd IPC 地址不是合法 URL：${baseUrl}`);
+    throw new IpcClientError("INVALID_BASE_URL", "savaletd IPC 地址不是合法 URL");
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     throw new IpcClientError(
       "INVALID_BASE_URL",
       `savaletd IPC 仅支持 http/https，收到：${url.protocol}`,
     );
+  }
+  if (url.username || url.password) {
+    throw new IpcClientError("INVALID_BASE_URL", "savaletd IPC 地址不允许包含凭据");
   }
   url.hash = "";
   return url;
@@ -264,6 +273,7 @@ export function createHttpSavaletdClient(
       const response = await Promise.race([
         fetchImpl(href, {
           method: "POST",
+          redirect: "error",
           headers: {
             "content-type": "application/json",
             accept: "application/json",
@@ -344,7 +354,7 @@ export function createHttpSavaletdClient(
         });
       }
 
-      if (!envelope.ok || envelope.error != null) {
+      if (!response.ok || !envelope.ok || envelope.error != null) {
         const errorBody = isRecord(envelope.error) ? envelope.error : {};
         const errorCode =
           typeof errorBody.code === "string" && errorBody.code.length > 0

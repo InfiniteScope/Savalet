@@ -617,15 +617,23 @@ rendered_markdown: "可直接注入宿主 Agent 上下文的精炼 Markdown（�
 | `POST /api/admin/verifier/confirm` | 仅桌面端，逐次确认。编号只用于 HTTP 提案核对，不传入验证器的脚本参数 |
 | `POST /api/admin/approvals/cancel` | 仅传 `{ approval_id }`。已确认则返回实际回执，不撤销操作。已取消的提案再次确认返回 409 |
 
+`verifier.run_script` 的 HTTP 和 SSE 提案在 `arguments` 外附带 `command_preview`、`script_preview`、`script_preview_complete` 和 `expected_sha256`。后者绑定申请时的完整脚本或 `Cargo.toml`。预览最多 40 行、2400 个 UTF-16 代码单元，保留 CRLF。只有最终预览的 UTF-8 字节与文件完全一致时，完整标志才为 `true`。该标志不涵盖项目的其他文件。客户端核对完整标志和摘要，缺失、截短、改写或脱敏时终端只允许拒绝，桌面端提示核对本地原件并要求勾选后才能确认本次运行。确认请求只携带原有参数和审批编号，服务端执行前重新检查绑定文件。
+
 编号绑定主人、会话消息、工具、工作区根和参数。参数改变、执行中重试返回 409。过期或原会话已删除返回 410。已完成的同一请求返回缓存结果。带编号的操作完成后在响应中附加 `approval_receipt`，包含 `message_id?`、`call_id`、`tool_name`、`status`（`success`、`failed`、`cancelled`）、`summary` 与 `text`。执行失败时也检查回执。验证器返回 HTTP 200 时仍须核对退出状态。
 
 主人在同一目录依次创建多个明确命名的文件时，确认成功的回执可附 `next_file?: { workspace_id, rel_path }`。会话消息可附 `file_receipt`，其中 `remaining?` 只保存尚未创建的候选相对路径，供恢复提示。二者均不授权。仅上轮同一主人、同一根目录的成功回执可触发“继续创建”，下一份仍需新的操作编号和确认。取消、失败、切换工作区或进入只读模式会阻止续写。要求核对内容时，按当前可见范围重新读取文件。
 
 回执更新当前会话中原来的助手消息及对应步骤。后续对话可读到实际结果。回执不把提案内容、命令输出或编号追加到模型历史。此状态只涉及 TypeScript 对话、HTTP 和 WebUI，Rust IPC 无新增字段。
 
+### 本机 TUI 外部 Agent
+
+本机直连的主人在 `POST /api/chat/stream` 选择 `interaction_mode: "work"`、`permission_mode: "read_only"` 并明确传 `agent_bridge: true` 时，这一轮仅提供 `agent.delegate`。须携带同一 TUI 进程随机生成的 `X-Savalet-Tui`（32 字节，小写十六进制）。该值仅绑定终端，不参与授予主人身份。不得带附件、续做编号、模型覆盖或严格检索模式。未配置可用入口返回 503 `AGENT_NOT_CONFIGURED`。
+
+SSE 中的提案带 `approval_id`、`call_id`、`tool_name`、`arguments: { agent, task }`、`provider_model` 和 `timeout_sec`。原终端逐次核对后携同样的请求头和身份凭据向 `POST /api/admin/agents/confirm` 提交 `{approval_id,session_id,agent,task}`，或向 `POST /api/admin/agents/cancel` 提交 `{approval_id,session_id}`。服务端单独维护 64 项以内的短时审批，3 分钟有效。重试返回已执行回执或 409，过期或终端不匹配返回 410。HTTP 200 时须检查顶层 `status` 和同状态的 `approval_receipt`。外部回复只供一次无工具的续答，回执正文仅向原终端返回。详见[审批与隔离边界](../agent-bridge.md)。无新增 Rust IPC 字段。
+
 ### 本机 Work 断点
 
-直连主人使用本机 Work 时，`POST /api/chat` 和 `/api/chat/stream` 的完成事件可附带 `work_task`。字段见 [WorkTask](../../apps/web-console/src/client/lib/api.ts)。只通过本机 HTTP 公开任务元数据，模型工具、访客和 MCP 均不能恢复或回滚。Rust 沿用逐文件的 `checkPath` 校验。
+直连主人使用本机 Work 时，`POST /api/chat` 和 `/api/chat/stream` 的完成事件可附带 `work_task`。工作台使用的字段见 [WorkTask](../../apps/web-console/src/client/lib/types.ts)。只通过本机 HTTP 公开任务元数据，模型工具、访客和 MCP 均不能恢复或回滚。Rust 沿用逐文件的 `checkPath` 校验。
 
 | 操作 | 契约 |
 |---|---|
@@ -633,6 +641,10 @@ rendered_markdown: "可直接注入宿主 Agent 上下文的精炼 Markdown（�
 | 续做 | 使用原始聊天请求并附加 `work_task_id`。重新核对主人、会话、目标、附件、严格检索设置、工作区和权限。恢复已回滚的修改必须再次传入有效的 `auto_write` |
 | 回滚 | `POST /api/admin/work-tasks/rollback` 传入 `{session_id,id}`，返回 `{task}`。需要同源主人或 Bearer。全量预检后逆序操作，每个目标在替换前再次核对 |
 | 拒绝 | 会话和版本不匹配、任务运行中、路径冲突等返回 409 `WORK_TASK_CONFLICT`，无续做权限返回 403 `WORK_TASK_FORBIDDEN`。任务运行中删除会话返回 409 `WORK_TASK_BUSY` |
+
+任务元数据还含 `resume_revision`（64 位小写十六进制字符串）。终端续做时将最近读取的值作为 `work_task_revision` 和 `work_task_id` 一起发送。该字段仅用于并发检查，不授予权限。格式错误或缺少任务编号返回 400 `INVALID_ARGUMENTS`。服务端在同一次任务加锁操作中核对版本，已变更或已取消的任务返回 409 `WORK_TASK_CONFLICT`。终端对「待确认」任务要求此版本且须明确指定任务编号。工作台不传该字段时，主人仍可在取消后手动发起新的逐项确认。
+
+显式选用整个多目录分区时，断点在本机保存分区及其各个目录登记、写入作用域和根身份的摘要。续做与审批均需核对原范围。不同目录的历史回执按各自工作区重新核验，写入仍限本次审批的目标。旧版多目录断点缺少摘要时，返回 `can_resume: false` 和 `reason: "WORK_SCOPE_UNAVAILABLE"`，需重新核对后新建任务。单目录任务和手动回滚仍执行原有的逐文件权限、真实路径和版本检查。
 
 `verification` 区分 `none`、`bytes`、`passed` 和 `failed`。文件每次变化使此前验证失效。提案绑定任务尝试编号，续做后旧提案不能触发新的写入。审批中断后需重新申请。状态与文件快照放在本机数据目录的 `.savalet/work` 下，按主人、会话和任务隔离，原始快照不进入对话、不作为授权依据。多文件操作按文件提交，无法保证整个目录同时切换。
 

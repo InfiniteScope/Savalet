@@ -7,7 +7,7 @@ import type { LlmGateway } from "@savalet/llm-gateway";
 import { learningClients as clients, historySources, type HistorySource, isHistorySource, isLearningClient as isClient, type LearningClient as Client } from "@savalet/contracts/agent-clients";
 import { evaluatePolicy, type AuditTrail } from "@savalet/policy-core";
 import {
-  externalHistorySuggestions, historyWindow, reviewHistory, type ReviewMemory,
+  externalHistorySuggestions, historyWindow, prepareHistoryDrafts, reviewHistory, type ReviewMemory,
   type ConversationProfileSource, type UpsertProfileInput, type UserProfileService,
 } from "@savalet/profile-user";
 import { historyLocation } from "./agent-history-locations.mjs";
@@ -20,7 +20,7 @@ type Timer = ReturnType<typeof setTimeout>;
 type Changes = Map<Client, string[][] | undefined>;
 const week = 7 * 86400000;
 type Review = { mode: "hybrid" | "deep"; model_id: string; epoch: string };
-type Consent = { location_id?: string; since: number; handled: string[]; review?: Review };
+type Consent = { location_id?: string; source_epoch?: string; since: number; handled: string[]; review?: Review };
 type Model = { route?: "simple" | "default" | "config"; id: string; host: string; label: string; gateway: LlmGateway };
 type ReadStats = { sessions: number; messages: number; limited: boolean; invalid?: true; deferred?: number; distinct_messages?: number };
 type Check = {
@@ -31,6 +31,7 @@ type Check = {
 };
 type Result = {
   client: Client; sessions?: ConversationProfileSource[]; fingerprint?: string;
+  invalidated?: string[]; refusedTurns?: string[]; pendingTurns?: string[];
   stats?: ReadStats;
   error?: "missing" | "unavailable"; unchanged?: boolean;
 };
@@ -107,6 +108,9 @@ export function createAgentLearning(options: Options) {
         if (Number.isSafeInteger(item?.since) && item.since > 0 && item.since <= options.now() &&
             Array.isArray(item.handled) && item.handled.every((s: unknown) => typeof s === "string" && /^[a-f0-9]{64}$/.test(s))) {
           const grant: Consent = { since: item.since, handled: item.handled.slice(-128) };
+          if (isHistorySource(client) && typeof item.source_epoch === "string" && /^[0-9a-f-]{36}$/.test(item.source_epoch)) {
+            grant.source_epoch = item.source_epoch;
+          }
           if (item.location_id !== undefined) {
             if (typeof item.location_id !== "string" || !/^[a-f0-9]{64}$/.test(item.location_id)) continue;
             grant.location_id = item.location_id;
@@ -158,6 +162,7 @@ export function createAgentLearning(options: Options) {
     const disk = loadGrants();
     const changed = clients.filter(client => consent.get(client)?.since !== disk?.get(client)?.since ||
       consent.get(client)?.location_id !== disk?.get(client)?.location_id ||
+      consent.get(client)?.source_epoch !== disk?.get(client)?.source_epoch ||
       JSON.stringify(consent.get(client)?.review) !== JSON.stringify(disk?.get(client)?.review));
     if (!changed.length) {
       // Another process may have proposed drafts since the last read.
@@ -295,17 +300,28 @@ export function createAgentLearning(options: Options) {
       try {
         const review = state.review;
         let memory: ReviewMemory | undefined;
-        const fallback = () => localSuggestions(data.sessions!).slice(-12);
+        const fallback = () => localSuggestions(data.sessions!, review ? "review-fallback" : "local").slice(-12);
         let candidates: ReturnType<typeof localSuggestions> = [];
         const canSend = () => valid() && authorized() && !!review && review.model_id === target()?.id;
         if (review) {
+          // Removal does not require a working model. Apply it before
+          // coalescing the next batch, including a scan with no new text.
+          const window = historyWindow(data.sessions, review.mode);
+          const blocked = new Set(data.invalidated);
+          if ((blocked.size || window.invalidated.length) && valid() && authorized()) {
+            const cached = store.load(client, review.epoch);
+            const observations = cached.observations.filter(row => !blocked.has(row.chat) && window.retains(row));
+            if (observations.length < cached.observations.length) {
+              store.save(client, review.epoch, { ...cached, observations });
+            }
+          }
           if (manual || ready.has(client)) {
             ready.delete(client);
             clearTimeout(flush.get(client));
             flush.delete(client);
           } else {
             const seen = new Set(store.load(client, review.epoch).seen);
-            const fresh = historyWindow(data.sessions, review.mode).rows.filter(r => !seen.has(r.fingerprint));
+            const fresh = window.rows.filter(r => !seen.has(r.fingerprint));
             const count = fresh.length;
             if (count > 0 && count < 15 && canSend()) {
               check.pending_messages = count;
@@ -352,13 +368,29 @@ export function createAgentLearning(options: Options) {
         };
         check.candidates = candidates.length;
         const known = new Set(state.handled);
+        const issued = () => state.source_epoch ? store.loadDrafts(client, state.source_epoch) : [];
+        const blocked = new Set(data.invalidated);
+        const generations = new Map(data.sessions.map(s => [createHash("sha256").update(s.session_id).digest("hex"), s.history_identity]));
+        const sameGeneration = (r: { chat: string; generation?: string }) =>
+          !r.generation || !generations.has(r.chat) || generations.get(r.chat) === r.generation;
+        const previousReceipts = issued();
+        const receipts = previousReceipts.filter(sameGeneration);
+        const proofs = new Set(data.refusedTurns);
+        const pending = new Set(data.pendingTurns);
+        const refusedTurns = new Set(receipts.filter(r => r.generation && blocked.has(r.chat) && proofs.has(r.turn)).map(r => r.turn));
+        const updates = prepareHistoryDrafts(client, data.sessions, receipts, scope => {
+          const decision = evaluatePolicy(ctx, "profile.user.write", { scope });
+          options.audit.record(ctx, "profile.user.write", { action: "withdraw_local_suggestion", mode: client, scope }, decision);
+          return decision.allowed;
+        }, refusedTurns);
         // Bound the window before deduplication. Even a huge backlog must
         // settle after one pass, not cycle through old or blocked entries.
         const changes = candidates.map(item => ({
           item, id: createHash("sha256").update(JSON.stringify([item.scope, item.key, item.value])).digest("hex"),
-        })).filter(entry => !known.has(entry.id));
-        if (changes.length) {
+        })).filter(entry => !known.has(entry.id) || updates.reconsider.has(entry.id));
+        if (changes.length || updates.reconsider.size) {
           const inputs: UpsertProfileInput[] = [];
+          const attempted: string[] = [];
           for (const { item, id } of changes) {
             if (!valid()) return;
             const decision = evaluatePolicy(ctx, "profile.user.write", { scope: item.scope });
@@ -372,14 +404,24 @@ export function createAgentLearning(options: Options) {
               source_session_id: "agent:" + client,
               excerpt: "本机对话 · " + item.excerpt,
             });
-            known.add(id);
+            updates.track(inputs.at(-1)!, item, id);
+            attempted.push(id);
           }
           if (!options.service.proposeFromLocalHistory) throw Error();
-          check.created = (await options.service.proposeFromLocalHistory(ctx, inputs, canCommit)).length;
+          check.created = (await options.service.proposeFromLocalHistory(ctx, inputs, canCommit, updates)).length;
           if (!canCommit()) return;
           if (check.created) check.last_added = { at: now, count: check.created };
-          state.handled = [...new Set([...state.handled, ...known])].slice(-128);
+          state.handled = [...new Set([...state.handled.filter(id => !updates.withdrawn.has(id)), ...attempted])].slice(-128);
+          state.source_epoch ??= randomUUID();
           save();
+        }
+        if (state.source_epoch && (check.created || updates.withdrawn.size || blocked.size || receipts.length !== previousReceipts.length)) {
+          // Re-read after the profile lock to retain other workbenches'
+          // receipts. Never adopt an older draft on a failed or partial scan.
+          // A split refusal has already stopped learning. Keep only the
+          // matching opaque receipts while its object is still unspecified.
+          store.saveDrafts(client, state.source_epoch, updates.receipts(issued().filter(r =>
+            sameGeneration(r) && (!blocked.has(r.chat) || r.generation && pending.has(r.turn)))));
         }
         if (memory && review && canCommit()) {
           store.save(client, review.epoch, memory);
@@ -479,7 +521,8 @@ export function createAgentLearning(options: Options) {
       const current = consent.get(client);
       if (!current) return false;
       if (!readable(client)) return false;
-      const next: Consent = { since: current.since, handled: current.handled, location_id: current.location_id };
+      const next: Consent = { since: current.since, handled: current.handled, location_id: current.location_id,
+        source_epoch: current.source_epoch };
       if (mode !== "local") {
         if (since !== current.since || (mode !== "hybrid" && mode !== "deep") ||
             typeof modelId !== "string" || target()?.id !== modelId) return false;
@@ -526,7 +569,8 @@ export function createAgentLearning(options: Options) {
       const old = consent.get(client);
       if (!!old === enabled) return !recent;
       cancel();
-      if (enabled) consent.set(client, { location_id: location?.id, since: options.now() - (recent ? week : 0), handled: [] });
+      if (enabled) consent.set(client, { location_id: location?.id, since: options.now() - (recent ? week : 0), handled: [],
+        ...(isHistorySource(client) && { source_epoch: randomUUID() }) });
       else consent.delete(client);
       try { save(); }
       catch (error) {
@@ -537,7 +581,7 @@ export function createAgentLearning(options: Options) {
       }
       fingerprints.delete(client);
       results.delete(client);
-      if (!enabled) store.clear(client);
+      if (!enabled) store.clear(client, true);
       start();
       return true;
     },
@@ -549,7 +593,7 @@ export function createAgentLearning(options: Options) {
       results.clear();
       if (existsSync(file)) save();
       if (existsSync(defaultsFile)) saveDefault(false);
-      for (const client of clients) store.clear(client);
+      for (const client of clients) store.clear(client, true);
     },
     close() { stopped = true; cancel(); },
   };

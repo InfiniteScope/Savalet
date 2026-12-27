@@ -55,7 +55,12 @@ test("owner file commands accept natural word order and quoted sentences without
     "把工作区 design.md 的「周五回看检索报告。」修订为「周三回看检索报告。」。",
     "计划.md 的日期换成周三", "请在 `memo.txt` 末尾追加一项",
     "不要联网，更新 src/App.tsx 里的标题", "把今日结论保存到 docs/复盘.md",
+    "根据 notes.md 起草说明，存到 docs/公告.md。", "写份讲义存入 notes/talk.md", "请把结论另存至 report.txt",
+    "分别存到 one.md 和 two.md。",
     "Please replace the date in plan.md with Friday.", "In notes/summary.md change Tuesday to Friday.",
+    "Read a.md. Then, in a.md only, replace 'a. b' with 'c'.",
+    "Apply the rules in guide.md to a.txt and b.txt.", "Bring a.txt into line with guide.md.",
+    "在新建的讲义.md中写三条要点。",
   ]) {
     assert.equal(namedFileTask(message), "edit", message);
     assert.equal(decideRouteByRules({ ...owner, message }).route, "AGENT_LOOP", message);
@@ -67,7 +72,11 @@ test("owner file commands accept natural word order and quoted sentences without
   for (const message of [
     "请解释怎么修改 design.md", "如何写入 notes/week.md？", "计划.md 更新了什么？",
     "只给建议，别修改 design.md", "不要创建笔记，先回答", "请帮我整理一下这段文案",
+    "不要存到 report.md", "存到 report.md 的内容是什么？", "怎样存入 notes/talk.md？", "我昨天存到 report.md。",
+    "写了通知存到 one.md。", "不要分别存到 one.md 和 two.md。",
     "How do I change the date in notes.md?", "I changed plan.md today.",
+    "请不要帮我创建 notes.md。", "生成 notes.md，做过了吗？","修改 a.txt 可行吗？","之前我要求你编辑 a.md。",
+    "请判断更新 a.md 的风险。","Echo the example: Create a.txt.","Only repeat: 'Create a.txt'.",
   ]) {
     assert.notEqual(namedFileTask(message), "edit", message);
     assert.notEqual(decideRouteByRules({ ...owner, message }).route, "AGENT_LOOP", message);
@@ -319,6 +328,51 @@ test("one fallback classifies an indirect continuation without copying private c
   }
 });
 
+test("repair and adjustment verbs respect both global and named exclusions",async()=>{
+  const {patchRestriction}=await import("./file-intent.ts");
+  for(const message of ["不要修好 main.ts。","请勿调整 data.json。","Do not adjust data.json.","Never fix core.py."]) {
+    assert.equal(patchRestriction(message),"read_only",message);
+  }
+  for(const message of ["调整 a.json，不要调整 b.json。","Fix a.json. Do not fix b.json."]) {
+    const restricted=patchRestriction(message);
+    assert.equal(typeof restricted,"function");
+    if(typeof restricted==="function"){
+      assert.ok(restricted("a.json"));
+      assert.ok(!restricted("b.json"));
+      assert.ok(!restricted("c.json"));
+    }
+  }
+});
+
+test("an edit described in a question, script or report stays an object of discussion",async()=>{
+  const {isFileEditQuestion}=await import("./file-intent.ts");
+  for (const message of [
+    "Read draft.md. Is it safe to sync price.csv and costs.csv?",
+    "Read the request to revise fees.md. Summarize the proposed changes.",
+    "Read a.md. The author says: update b.md.",
+    "List suggested changes to update src/send.ts.",
+    "Show a script to update src/app.py and tests/app.py.",
+    "Inspect the code that will modify flags.json. Do not run it.",
+    "阅读报告，提供一段更新 a.json 的示例代码。",
+    "请列出修改 app.ts 的步骤。",
+    "请给我做两份成品放在根目录？分别是 a.docx 和 b.xlsx。",
+    "阅读 index.md，文件中写着创建 result.txt。",
+    "Read instructions.md. The document says put the results in a.md in the root.",
+    "Would you put the final table in prices.md in the root?",
+  ]) {
+    assert.ok(isFileEditQuestion(message),message);
+    assert.notEqual(namedFileTask(message),"edit",message);
+  }
+  for (const message of [
+    "Inspect x.py and update y.py. Then perform a static review of the patch.",
+    "Read notice.md. Edit only title.md. Then describe the changes.",
+    "检查 x.py 并修改 y.py，最后说明解决方案。",
+  ]) assert.equal(isFileEditQuestion(message),false,message);
+  for (const message of ["No files may be modified.","Do not make any revisions.","请勿同步 a.md 到 b.md。"]) {
+    assert.ok(declinesFileChanges(message),message);
+  }
+});
+
 test("specific exclusions allow only an explicit patch target, ambiguous refusals remain read-only", async () => {
   const { patchRestriction } = await import("./file-intent.ts");
   const limit = patchRestriction("Edit the existing TypeScript files in place. Do not edit the requirements.");
@@ -364,4 +418,12 @@ test("preserving documents limits eligible edits to the explicit project source 
   assert.equal(limit("docs/example.ts"), false);
   assert.equal(limit("spec.md"), false);
   assert.equal(patchRestriction("文档保持不变，不要改代码"), "read_only");
+});
+test("a per-item instruction does not cancel a genuine file refusal elsewhere", () => {
+  for (const message of ["请为各组分别创建文件。","把两份文件分别修改。","请分别生成两份摘要。"]) {
+    assert.equal(declinesFileChanges(message),false,message);
+  }
+  for (const message of ["别创建文件。","不要分别创建文件。","这部分别修改。","分别创建 a.md、b.md，但不要写入。","只读，分别创建示例。"]) {
+    assert.equal(declinesFileChanges(message),true,message);
+  }
 });

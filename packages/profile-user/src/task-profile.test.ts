@@ -54,6 +54,18 @@ const history = entry("dialogue_focus", "最近聊过「数学建模与数据分
 const explanation = "给我讲讲牛顿冷却定律的公式";
 const source = [language, example, analogy, library, history];
 
+test("example follow-ups activate a teaching preference without matching editing, refusals or quotes", () => {
+  const picks = (query: string) => selectTaskPreferences([example], {
+    query, user_id: "owner", domain: null, scopes: ["global"],
+  }).length;
+  for (const q of ["再举个生活中的例子吧", "能不能给我一个具体的实例？", "Another example?", "Show me a real-world example."]) {
+    assert.equal(picks(q), 1, q);
+  }
+  for (const q of ["别再举个例子了", "给我一个实例的原文", "把这几个例子改成表格", "翻译“再举个例子”", "Don't give me another example."]) {
+    assert.equal(picks(q), 0, q);
+  }
+});
+
 function brief(query: string, entries = source, options: Partial<TaskProfileOptions> = {}) {
   const task = {
     user_id: "owner", query, domain, scopes: ["global", domain, ...taskSupplementScopes(query, domain)],

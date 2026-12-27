@@ -205,11 +205,11 @@ export function buildAgentProfileBrief(
 
 const DEFAULT_PROMPT_BUDGET_CHARS = 1600;
 
-function formatCompactLine(entry: UserProfileEntry, maxLineChars = 220): string {
+function formatCompactLine(entry: UserProfileEntry): string {
   if (entry.category === "terminology") {
     const pair = extractAliasPair(entry);
     if (pair) {
-      return `   - ${pair.from} = ${pair.to}`.slice(0, maxLineChars);
+      return `   - ${pair.from} = ${pair.to}`;
     }
   }
   const cleanVal = preferenceText(entry);
@@ -217,7 +217,7 @@ function formatCompactLine(entry: UserProfileEntry, maxLineChars = 220): string 
     ? entry.label.trim()
     : "";
   const body = label.length > 0 && !cleanVal.includes(label) ? `${label}：${cleanVal}` : cleanVal;
-  return `   - ${body.length > maxLineChars - 5 ? `${body.slice(0, maxLineChars - 6)}…` : body}`;
+  return `   - ${body}`;
 }
 
 /**
@@ -336,15 +336,9 @@ export function formatPromptProfileSnapshot(
     let tentativeChars = coreChars + 1 + sectionHeader.length;
     for (const item of items) {
       const line = formatCompactLine(item);
-      if (tentativeChars + 1 + line.length > coreBudget) {
-        if (acceptedLines.length === 0 && coreBudget - tentativeChars > 36) {
-          const room = coreBudget - tentativeChars - 1;
-          acceptedLines.push(`${line.slice(0, Math.max(12, room - 1))}…`);
-          tentativeChars += 1 + acceptedLines[acceptedLines.length - 1]!.length;
-          injectedCount += 1;
-        }
-        break;
-      }
+      // A trailing exception can reverse the instruction. Keep only complete
+      // statements and let shorter, independent choices use the remaining space.
+      if (tentativeChars + 1 + line.length > coreBudget) continue;
       acceptedLines.push(line);
       tentativeChars += 1 + line.length;
       injectedCount += 1;
@@ -367,7 +361,7 @@ export function formatPromptProfileSnapshot(
     let domainAdded = 0;
     for (const item of domainPool) {
       const line = formatCompactLine(item);
-      if (dChars + 1 + line.length > remainingBudget) break;
+      if (dChars + 1 + line.length > remainingBudget) continue;
       dLines.push(line);
       dChars += 1 + line.length;
       domainAdded += 1;

@@ -100,6 +100,8 @@ pnpm start
 
 运行[桌面端](docs/desktop-platforms.md)时，将最后一条命令换成 `pnpm --filter @savalet/app-desktop dev`。常用外部 Agent 的用户可参考[独立核心与按需启动](docs/core.md)。
 
+在源码版工作台运行时，通过[终端 Work](docs/cli.md) 用 `savalet tui` 逐项确认并续做，或用 `savalet run` 让可信程序发起只读任务。[外部咨询](docs/agent-bridge.md)需本人在原终端逐次审批。
+
 [本地配置与独立部署](docs/usage-and-deploy.md) · [检索评测](eval/README.md) · [参与开发](CONTRIBUTING.md)
 
 ---

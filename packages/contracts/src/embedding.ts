@@ -1,21 +1,36 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { isIPv4 } from "node:net";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { SqliteEmbeddingEndpoint } from "./sqlite-client.ts";
 import type { EmbeddingPurpose, RetrievalPreferences } from "./types.ts";
 
+type Environment = Record<string, string | undefined>;
+
+export function embeddingSettingsPaths(cwd: string, dataDir: string, env: Environment) {
+  return {
+    models_path: resolve(cwd, env.SAVALET_MODELS_PATH?.trim() || join(dataDir, "models.json")),
+    rag_settings_path: resolve(cwd, env.SAVALET_RAG_SETTINGS_PATH?.trim() || join(dataDir, "rag-settings.json")),
+  };
+}
+
+/** Older retrieval settings predate this switch. A damaged value is not an opt-in. */
+export function storedPreferenceEmbeddingEnabled(retrieval: unknown): boolean {
+  if (!retrieval || typeof retrieval !== "object" || Array.isArray(retrieval)) return false;
+  return !("preference_embedding_enabled" in retrieval) || retrieval.preference_embedding_enabled === true;
+}
+
 /** Offline readers only expose the allowlisted flags, never parser credentials. */
-export function readRetrievalPreferences(dataDir: string): RetrievalPreferences {
+export function readRetrievalPreferences(dataDir: string, path = join(dataDir, "rag-settings.json")): RetrievalPreferences {
   try {
-    const raw = JSON.parse(readFileSync(join(dataDir, "rag-settings.json"), "utf8"))?.retrieval;
+    const raw = JSON.parse(readFileSync(path, "utf8"))?.retrieval;
     return {
       parent_child_enabled: raw?.parent_child_enabled === true,
-      preference_embedding_enabled: raw?.preference_embedding_enabled !== false,
+      preference_embedding_enabled: storedPreferenceEmbeddingEnabled(raw),
       adjacent_chunks: Number.isInteger(raw?.adjacent_chunks) ? Math.max(0, Math.min(3, raw.adjacent_chunks)) : 1,
     };
-  } catch {
-    return { parent_child_enabled: false, preference_embedding_enabled: true, adjacent_chunks: 1 };
+  } catch (error) {
+    return { parent_child_enabled: false, preference_embedding_enabled: (error as NodeJS.ErrnoException).code === "ENOENT", adjacent_chunks: 1 };
   }
 }
 
@@ -32,22 +47,86 @@ export function openAiEmbeddingUrl(base: string): string {
   return url.href;
 }
 
-/** CLI and MCP may use a saved local endpoint while the daemon is down. Never copy a stored key. */
-export function discoverLoopbackEmbeddingEndpoint(dataDir: string): SqliteEmbeddingEndpoint | null {
+interface ModelCoordinates {
+  protocol: unknown;
+  model_id: unknown;
+  base_url: unknown;
+  dimensions?: unknown;
+}
+
+/** Project only the coordinates of a loopback model. Never copy a stored key. */
+function loopbackEndpoint(emb: ModelCoordinates, profile: boolean): SqliteEmbeddingEndpoint | null {
   try {
-    const emb = JSON.parse(readFileSync(join(dataDir, "models.json"), "utf8"))?.embedding;
     if (emb?.protocol !== "openai" || typeof emb.model_id !== "string" || !emb.model_id.trim() ||
         typeof emb.base_url !== "string" || (emb.dimensions !== undefined && !validDimensions(emb.dimensions))) return null;
     const parsed = new URL(emb.base_url);
     const host = parsed.hostname;
     const loopback = host === "localhost" || host === "[::1]" || (isIPv4(host) && host.startsWith("127."));
     if (!loopback || !["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password ||
+        (profile && (parsed.search || parsed.hash)) ||
         [...parsed.searchParams.keys()].some(key => /^(?:api[_-]?key|key|token|access_token)$/i.test(key))) return null;
     const url = /\/api\/embed\/?$/i.test(parsed.pathname) ? parsed.href : openAiEmbeddingUrl(parsed.href);
     return { url, model: emb.model_id.trim(), ...(emb.dimensions ? { dimensions: emb.dimensions } : {}), timeout_ms: 1500 };
   } catch {
     return null;
   }
+}
+
+/** Knowledge retrieval retains its existing URL compatibility and index checks. */
+export function discoverLoopbackEmbeddingEndpoint(dataDir: string): SqliteEmbeddingEndpoint | null {
+  try {
+    return loopbackEndpoint(JSON.parse(readFileSync(join(dataDir, "models.json"), "utf8"))?.embedding, false);
+  } catch {
+    return null;
+  }
+}
+
+export function profileEmbeddingEndpoint(target: ModelCoordinates): SqliteEmbeddingEndpoint | null {
+  return loopbackEndpoint(target, true);
+}
+
+/** Only non-secret YAML/environment fields are needed by standalone readers. */
+export function embeddingDefaults(raw: Record<string, unknown>, env: Environment) {
+  const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
+  const provider = text(env.SAVALET_EMBED_PROVIDER ?? raw.provider).toLowerCase();
+  const dimensions = typeof raw.dimensions === "number" ? Math.floor(raw.dimensions)
+    : /^-?\d+$/.test(text(raw.dimensions)) ? Number(raw.dimensions) : NaN;
+  return {
+    provider: provider === "hashing" || provider === "remote_openai_compat" ||
+      provider === "loopback_http" || provider === "bridge" ? provider : "disabled",
+    model: text(env.SAVALET_EMBED_MODEL ?? raw.model),
+    base_url: text(env.SAVALET_EMBED_BASE_URL ?? raw.base_url),
+    dimensions: Number.isFinite(dimensions) ? Math.max(1, Math.min(MAX_EMBEDDING_DIMENSIONS, dimensions)) : 1024,
+  } as const;
+}
+
+/** An explicit change to hashing/disabled invalidates an older network model.
+ * A user can still select a new model under that configuration in settings. */
+export function useSavedEmbedding(provider: string, saved: { protocol: unknown; configured_provider?: unknown }): boolean {
+  return provider !== "disabled" && provider !== "hashing" || saved.protocol === "local_hash" ||
+    saved.protocol === "disabled" || saved.configured_provider === provider;
+}
+
+/** Mirror the live registry without forwarding credentials or using stale env snapshots. */
+export function readProfileEmbeddingEndpoint(
+  modelsPath: string, configured: ReturnType<typeof embeddingDefaults>,
+): SqliteEmbeddingEndpoint | null {
+  try {
+    const registry = JSON.parse(readFileSync(modelsPath, "utf8"));
+    if (registry?.version !== 1 || !Array.isArray(registry.providers) || !Array.isArray(registry.llm_models)) return null;
+    const saved = registry.embedding;
+    if (saved?.source === "user") {
+      return useSavedEmbedding(configured.provider, saved) && validDimensions(saved.dimensions)
+        ? profileEmbeddingEndpoint(saved) : null;
+    }
+    if (saved !== undefined && saved?.source !== "env_default") return null;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return null;
+  }
+  if (configured.provider === "disabled" || configured.provider === "hashing") return null;
+  return profileEmbeddingEndpoint({
+    protocol: "openai", base_url: configured.base_url, model_id: configured.model, dimensions: configured.dimensions,
+  });
 }
 
 /** Public model coordinates only. Dimensions are compared independently in the index. */

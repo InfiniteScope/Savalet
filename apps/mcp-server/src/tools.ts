@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { dirname, resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
 import {
   ANNOTATION_KINDS,
   createAnnotationStore,
@@ -9,7 +10,8 @@ import {
 } from "@savalet/annotations";
 import {
   USER_PROFILE_CATEGORIES,
-  createResilientSavaletdClient,
+  createLocalKnowledgeClient,
+  ipcDenialCode,
   formatOutlineMarkdown,
   textPage,
   resolveDocumentOutline,
@@ -28,6 +30,7 @@ import { createUserProfileService, externalPreference, projectStatement, type Us
 import {
   buildContextBrief,
   evidenceRetrievalParams,
+  knowledgeFailureCode,
   searchContextEvidence,
   loadProfileMarkdown,
   ContextBriefError,
@@ -47,6 +50,11 @@ const WORKSPACE_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
 const DOC_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
 const MAX_EVIDENCE_CHARS = 4000;
 const MAX_SLICE_LINES = 400;
+const BRIEF_FIELDS = new Set([
+  "query", "workspace_id", "domain", "include_profile", "mode", "max_chars", "max_evidence",
+  // Some older callers supply this. It is ignored, never used as authorization.
+  "visible_scopes",
+]);
 
 const PROFILE_CATEGORIES: ReadonlySet<UserProfileCategory> = new Set<UserProfileCategory>(
   USER_PROFILE_CATEGORIES,
@@ -113,6 +121,8 @@ function isUsableEvidence(value: unknown, scopes: readonly string[]): value is E
 }
 
 function documentError(error: unknown): McpToolCallResult {
+  const denial = ipcDenialCode(error);
+  if (denial) return toolError(denial);
   const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
   const message = error instanceof Error ? error.message : String(error);
   if (code === "SCOPE_FORBIDDEN" || /SCOPE_FORBIDDEN|无权访问/i.test(message)) return toolError("SCOPE_FORBIDDEN");
@@ -120,7 +130,7 @@ function documentError(error: unknown): McpToolCallResult {
   if (code === "PATH_NOT_FOUND") return toolError("PATH_NOT_FOUND");
   if (code === "UNSUPPORTED_CONTENT" || code === "DOCUMENT_UNAVAILABLE" ||
       code === "INDEX_STALE" || code === "INVALID_RANGE") return toolError(code);
-  return toolError("TOOL_EXECUTION_FAILED");
+  return toolError(knowledgeFailureCode(error));
 }
 
 const PROFILE_WRITE_ERROR_CODES: ReadonlySet<string> = new Set([
@@ -190,6 +200,7 @@ export async function runStdioServer(options: McpServerOptions, io?: McpStdioIo)
 
 function createExecutor(
   options: McpServerOptions, catalog: McpToolCatalog, transport: "stdio" | "http",
+  openForProposal?: () => AnnotationStore | undefined,
 ): ToolExecutor {
   const { allowedScopes, role, feedback } = catalog;
   const clock = options.now ?? Date.now;
@@ -261,8 +272,8 @@ function createExecutor(
         hit.context_before || hit.context_after ? { ...hit, text: evidenceWindow(hit, query, MAX_EVIDENCE_CHARS).text } : hit,
       ));
       return textResult({ hits: sanitized, count: hits.length, visible_scopes: allowedScopes });
-    } catch {
-      return toolError("TOOL_EXECUTION_FAILED");
+    } catch (error) {
+      return toolError(knowledgeFailureCode(error));
     }
   }
 
@@ -496,6 +507,15 @@ function createExecutor(
   }
 
   async function brief(args: Record<string, unknown>): Promise<McpToolCallResult> {
+    if (Object.keys(args).some(key => !BRIEF_FIELDS.has(key))) {
+      return toolError("INVALID_ARGUMENTS", "简报仅支持 query、workspace_id、domain、include_profile、mode、max_evidence 和 max_chars。");
+    }
+    if (args.domain !== undefined && (typeof args.domain !== "string" || !args.domain.trim() || args.domain.length > 64)) {
+      return toolError("INVALID_ARGUMENTS", "domain 应为场景 ID 或 global。无需指定时请省略。");
+    }
+    if (args.include_profile !== undefined && typeof args.include_profile !== "boolean") {
+      return toolError("INVALID_ARGUMENTS", "include_profile 请使用布尔值 true 或 false，不加引号。");
+    }
     try {
       const response = await buildContextBrief(
         {
@@ -505,8 +525,9 @@ function createExecutor(
           allowed_scopes: allowedScopes,
           role,
           user_id: userId,
-          ...(options.profile_user ? { profile_user: options.profile_user } : {}),
-          ...(options.annotations ? { annotations: options.annotations } : {}),
+          ...(role === "owner" && args.include_profile !== false && options.profile_user
+            ? { profile_user: options.profile_user } : {}),
+          get annotations() { return options.annotations; },
           ...(options.sqlite_path ? { sqlite_path: options.sqlite_path } : {}),
           ...(audit ? { audit } : {}),
           ...(options.now ? { now: options.now } : {}),
@@ -521,11 +542,12 @@ function createExecutor(
       };
     } catch (error) {
       if (error instanceof ContextBriefError) {
-        if (error.code === "INVALID_ARGUMENTS") return toolError("INVALID_ARGUMENTS");
+        if (error.code === "INVALID_ARGUMENTS") return toolError("INVALID_ARGUMENTS", error.message);
+        if (error.retrievalCode) return toolError(error.retrievalCode);
         if (error.code === "POLICY_DENIED") return toolError("SCOPE_FORBIDDEN");
         return toolError("TOOL_EXECUTION_FAILED");
       }
-      return toolError("TOOL_EXECUTION_FAILED");
+      return toolError(knowledgeFailureCode(error));
     }
   }
 
@@ -650,7 +672,6 @@ function createExecutor(
     signal?: AbortSignal,
   ): Promise<McpToolCallResult> {
     if (role === "guest") return toolError("ACTION_FORBIDDEN");
-    if (!options.annotations) return toolError("ANNOTATION_SERVICE_UNAVAILABLE");
 
     const docId = stringArg(args, "doc_id", {
       required: true,
@@ -728,6 +749,8 @@ function createExecutor(
     const ctx = contextFor(MCP_ANNOTATION_TOOL_NAME);
     const decision = policy(ctx, "annotation.write", { scope: docScope });
     if (!decision.allowed) return toolError(decision.reason_code);
+    const annotations = openForProposal ? openForProposal() : options.annotations;
+    if (!annotations) return toolError("ANNOTATION_SERVICE_UNAVAILABLE");
 
     const autoApprove =
       role === "owner" &&
@@ -736,7 +759,7 @@ function createExecutor(
         : options.auto_approve_annotations === true);
 
     try {
-      const entry = options.annotations.propose(
+      const entry = annotations.propose(
         {
           doc_id: docId,
           workspace_id: workspaceId,
@@ -798,22 +821,42 @@ function createExecutor(
   };
 }
 
+export { knowledgeFailureCode };
+
 // 生产 stdio 进程仅在首个已获准的工具调用到达时才会走到这里。
-export function openStdioTools(config: McpEnvOptions, catalog: McpToolCatalog, preferencesOnly: boolean) {
-  const dataDir = dirname(config.sqlite_path);
-  const ipc = createResilientSavaletdClient({
+export function openStdioTools(
+  config: McpEnvOptions, catalog: McpToolCatalog, preferencesOnly: boolean,
+  env: Record<string, string | undefined>,
+) {
+  const dataDir = config.data_dir;
+  const ipc = createLocalKnowledgeClient({
+    env,
+    deployment: config.deployment,
     ipc_endpoint: config.ipc_endpoint,
     sqlite_path: config.sqlite_path,
-    embedding: preferencesOnly ? null : config.embedding,
+    get embedding() { return preferencesOnly ? null : config.embedding; },
   });
   let profile: UserProfileService | null | undefined;
   let store: AnnotationStore | null | undefined;
+  const annotationPath = resolve(dataDir, "annotations.sqlite");
+  function openAnnotations() {
+    if (preferencesOnly) return undefined;
+    if (store === undefined) {
+      try {
+        store = createAnnotationStore({ db_path: annotationPath });
+      } catch {
+        store = null;
+      }
+    }
+    return store ?? undefined;
+  }
   const execute = createExecutor({
     get retrieval() { return config.retrieval; },
-    get profile_embedding() { return config.embedding; },
+    get profile_embedding() { return config.profile_embedding; },
     ipc, allowed_scopes: catalog.allowedScopes, user_id: config.user_id,
     preferences_only: preferencesOnly, sqlite_path: config.sqlite_path,
     get profile_user() {
+      if (catalog.role === "guest") return undefined;
       if (profile === undefined && config.profile_storage_path) {
         try {
           profile = createUserProfileService({ storage_path: config.profile_storage_path });
@@ -824,18 +867,11 @@ export function openStdioTools(config: McpEnvOptions, catalog: McpToolCatalog, p
       return profile ?? undefined;
     },
     get annotations() {
-      if (preferencesOnly) return undefined;
-      if (store === undefined) {
-        try {
-          store = createAnnotationStore({ db_path: resolve(dataDir, "annotations.sqlite") });
-        } catch {
-          store = null;
-        }
-      }
-      return store ?? undefined;
+      // 只读调用不新建批注库。首次提交须先通过文档校验和写入策略。
+      return store ?? (existsSync(annotationPath) ? openAnnotations() : undefined);
     },
     auto_approve_annotations: () => readAutoApproveAnnotationsSetting(dataDir),
     audit: new AuditTrail({ max_entries: 1000 }),
-  }, catalog, "stdio");
+  }, catalog, "stdio", openAnnotations);
   return { execute, close: () => store?.close() };
 }

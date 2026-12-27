@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { writeLocalState } from "./local-state.ts";
 
 export const CHAT_FEEDBACK_REASONS = [
   "wrong_understanding", "outdated_source", "missed_retrieval", "style_or_term",
@@ -61,13 +62,7 @@ export function createChatFeedbackStore(options: {
   function save(next: ChatFeedbackItem[]): void {
     if (storagePath) {
       mkdirSync(dirname(storagePath), { recursive: true });
-      const tempPath = storagePath + "." + randomUUID() + ".tmp";
-      try {
-        writeFileSync(tempPath, JSON.stringify(next, null, 2) + "\n", { encoding: "utf8", mode: 0o600, flag: "wx" });
-        renameSync(tempPath, storagePath);
-      } finally {
-        rmSync(tempPath, { force: true });
-      }
+      writeLocalState(storagePath, JSON.stringify(next, null, 2) + "\n");
     }
     items = next;
   }

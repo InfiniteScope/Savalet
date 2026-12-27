@@ -1,4 +1,5 @@
 import type { Evidence, IndexSearchParams, IndexSearchResult, SavaletdClient } from "./types.ts";
+import { ipcDenialCode } from "./http-client.ts";
 
 /** A literal filename or reference, never a natural-language question containing an ID. */
 export function exactReference(query: string): string | undefined {
@@ -60,7 +61,10 @@ export async function searchWithReference(
   lexicalTopK = params.top_k,
 ): Promise<IndexSearchResult> {
   if (literal && params.mode === "hybrid") {
-    const exact = await ipc.searchIndex({ ...params, mode: "lexical", top_k: lexicalTopK }).catch(() => undefined);
+    const exact = await ipc.searchIndex({ ...params, mode: "lexical", top_k: lexicalTopK }).catch(error => {
+      if (ipcDenialCode(error)) throw error;
+      return undefined;
+    });
     if (Array.isArray(exact?.hits) && exact.hits.some(hit =>
         hit?.source_type !== "web" && params.visible_scopes.includes(hit?.visibility) &&
         (!params.workspace_id || params.workspace_id === hit?.locator?.workspace_id) &&

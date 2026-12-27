@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useSta
 import type { DesktopShellEvent, DesktopShellRequest, DesktopShellState, DesktopTarget } from "@savalet/contracts/desktop-shell";
 import { ApiError, bootstrapAuth, desktopShell, fetchHealth, streamChat } from "../lib/api.ts";
 import { completionAlert } from "../lib/completion-alert.ts";
+import { replyCompleted } from "../lib/work-status.ts";
 import type { CaptureItem } from "../lib/companion.ts";
 import { CAPTURE_LIMIT, companionRestoreHint, replyNote, signalWorkbench } from "../lib/companion.ts";
 import { applyFontScale, applyTheme, resolveInitialFontScale } from "../lib/theme.ts";
@@ -80,6 +81,7 @@ function QuickChat({ active, notifyOnComplete, en, open, pick, queueFull, review
     setMessages(old => [...old.slice(-15), { question, answer: "" }]);
     let frame = 0;
     let answer = "";
+    let complete = false;
     let error = "";
     const render = () => {
       const current = { question, answer, error };
@@ -97,7 +99,7 @@ function QuickChat({ active, notifyOnComplete, en, open, pick, queueFull, review
             if (viewing.current) render();
           });
         },
-        onDone: done => { answer = done.answer?.text ?? answer; },
+        onDone: done => { answer = done.answer?.text ?? answer; complete = replyCompleted(done); },
         onError: reason => { error = reason; },
         onApproval: () => { error = "APPROVAL_REQUIRED"; },
       }, controller.signal);
@@ -113,7 +115,7 @@ function QuickChat({ active, notifyOnComplete, en, open, pick, queueFull, review
       setBusy(false);
       if (answer && !error) {
         if (!viewing.current) setUnread(true);
-        if (alertPreference.current ?? readUiPreferences().notify_on_complete) void completionAlert(true, en, "companion");
+        if (complete && (alertPreference.current ?? readUiPreferences().notify_on_complete)) void completionAlert(true, en, "companion");
       }
       signalWorkbench("sessions");
     }

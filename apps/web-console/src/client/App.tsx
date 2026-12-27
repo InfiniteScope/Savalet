@@ -132,6 +132,7 @@ import type {
   TraceStep,
   UploadedAttachment,
   ViewerRole,
+  WorkTask,
   WorkspaceInfo,
   WorkspaceInspectPayload,
 } from "./lib/types.ts";
@@ -162,10 +163,10 @@ import {
   type GettingStartedOpenSource,
 } from "./lib/getting-started-host.ts";
 import { WorkTaskBar } from "./components/WorkTaskBar.tsx";
-import type { WorkTask } from "./lib/api.ts";
 import { ComposerBar } from "./components/ComposerBar.tsx";
 import { TerminalDock } from "./components/TerminalDock.tsx";
 import { chatWarnings } from "./lib/chatWarnings.ts";
+import { canReviewInWorkbench, replyCompleted } from "./lib/work-status.ts";
 import { ChatFeedback } from "./components/ChatFeedback.tsx";
 import {
   ApprovalDialog,
@@ -314,10 +315,11 @@ function newMessageId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 }
 
-function describeError(error: unknown, fallback: string): string {
+function describeError(error: unknown, fallback: string, en = false): string {
   if (error instanceof ApiError) {
-    if (error.code === "WORK_TASK_CONFLICT") return "进度或工作区已变更，请重新核对任务和文件。";
-    if (error.code === "WORK_TASK_FORBIDDEN") return "当前权限无法继续此任务。";
+    if (error.code === "WORK_TASK_CONFLICT") return en ? "Progress or workspace changed. Check the task and files." : "进度或工作区已变更，请重新核对任务和文件。";
+    if (error.code === "WORK_TASK_FORBIDDEN") return en ? "Current permissions prevent resuming this task." : "当前权限无法继续此任务。";
+    if (error.code === "ATTACHMENT_UNAVAILABLE") return en ? "Attachment unavailable. Upload it again in a new task." : "附件不可用，请重新上传并发起新任务。";
     if (error.detail) return error.detail;
     if (error.code === "AUTH_REQUIRED") return "需要主人权限才能执行此操作，请先完成鉴权。";
     if (error.code === "RATE_LIMITED") return "请求过于频繁或已达用量上限，请稍后再试。";
@@ -1892,6 +1894,12 @@ export function App() {
       const text = (task?.goal ?? raw ?? input).trim();
       if (text.length === 0 || busy || abortRef.current || pendingRemoval.current.has(sessionId)) return;
       const current = currentComposer.current;
+      if (ownerView && !task && /^\/delegate(?:\s|$)/i.test(text)) {
+        showToast(current.en ? "Use /delegate in Savalet TUI. Only the original terminal can approve it."
+          : "请在 Savalet TUI 使用 /delegate，外发前需本人在原终端审批。");
+        composerInputRef.current?.focus();
+        return;
+      }
       if (current.blocked || savingModel) {
         if (!busy) showToast(current.en ? "Wait for the current operation to finish." : "请等当前操作完成后再发送。");
         return;
@@ -2066,12 +2074,10 @@ export function App() {
                   : undefined;
                 return {
                   id: done.session_context?.assistant_message_id ?? message.id,
+                  workTaskId: done.work_task?.id,
                   streaming: false,
                   calibration: answer.calibration,
-                  text:
-                    typeof answer.text === "string" && answer.text.length > 0
-                      ? answer.text
-                      : message.text,
+                  text: typeof answer.text === "string" ? answer.text : message.text,
                   route: answer.route ?? message.route,
                   interactionMode:
                     done.interaction_mode ??
@@ -2104,7 +2110,13 @@ export function App() {
               });
               const proposals = Array.isArray(done.approvals) ? done.approvals : pendingApprovals;
               if (ownerView && proposals.length) {
-                setApprovals(proposals);
+                const supported = proposals.filter(canReviewInWorkbench);
+                if (supported.length < proposals.length) {
+                  showToast(proposals.some(item => item?.tool_name === "agent.delegate")
+                    ? (current.en ? "Return to the original terminal to review /delegate." : "请本人回原终端核对并审批 /delegate。")
+                    : (current.en ? "This request cannot be approved here." : "此申请无法在工作台确认。"));
+                }
+                setApprovals(supported);
                 setApprovalStatus("");
               }
               if (done.session_context) {
@@ -2122,7 +2134,7 @@ export function App() {
                 refreshSidebar(true);
               }
               // Respect changes made while this request was streaming.
-              if (nativeAlertPreference.current ?? readUiPreferences().notify_on_complete) {
+              if (!pendingApprovals.length && replyCompleted(done) && (nativeAlertPreference.current ?? readUiPreferences().notify_on_complete)) {
                 const { en, nativeAlerts } = currentComposer.current;
                 void completionAlert(nativeAlerts, en).then(status => {
                   const message = alertFeedback(status, nativeAlerts, en);
@@ -2181,7 +2193,7 @@ export function App() {
           }
           patchMessage(assistantId, {
             streaming: false,
-            error: describeError(error, current.en ? "Could not send the message." : "未能发送消息"),
+            error: describeError(error, current.en ? "Could not send the message." : "未能发送消息", current.en),
           });
         }
       } finally {
@@ -2848,7 +2860,13 @@ export function App() {
     [language, exportScope, includeDrafts, showToast],
   );
 
-  const settleApproval = useCallback((receipt: ApprovalReceipt, verification?: string) => {
+  const settleApproval = useCallback((receipt?: ApprovalReceipt, details?: string) => {
+    if (!approval || !receipt || receipt.tool_name !== approval.tool_name || receipt.call_id !== approval.call_id ||
+        !["success", "failed", "cancelled"].includes(receipt.status) || !receipt.text) {
+      setApprovalStatus(language === "en" ? "No matching receipt. Check the result before retrying." : "未收到匹配的回执，请核对执行结果后再重试。");
+      return;
+    }
+    const text = details ? receipt.text + "\n\n" + details : receipt.text;
     if (receipt.message_id) {
       patchMessage(receipt.message_id, message => {
         const trace = message.trace?.map(step =>
@@ -2857,39 +2875,36 @@ export function App() {
             : step,
         );
         return {
-          text: verification ? receipt.text + "\n\n" + verification : receipt.text,
-          nextFile: receipt.next_file,
+          text,
+          nextFile: receipt.status === "success" ? receipt.next_file : undefined,
           trace,
           warnings: trace?.some(step => step.status === "pending_approval")
             ? message.warnings : message.warnings.filter(code => code !== "APPROVAL_REQUIRED"),
         };
       });
+    } else {
+      setMessages(previous => [...previous, {
+        id: newMessageId("a"), role: "assistant", createdAt: new Date().toISOString(),
+        text, evidenceIds: [], evidences: [], warnings: [],
+      }]);
     }
     setApprovals(queue => queue.slice(1));
     setApprovalStatus("");
     window.requestAnimationFrame(() => composerInputRef.current?.focus({ preventScroll: true }));
-  }, [patchMessage]);
+  }, [approval, language, patchMessage]);
 
   const handleConfirmNote = useCallback(async (): Promise<void> => {
-    if (!approval || approvalBusy) return;
+    if (!approval || approvalBusy || !canReviewInWorkbench(approval)) return;
     if (!isOwner) {
       setApprovalStatus("需要主人身份才能确认此操作；请先完成登录。");
       return;
     }
     setApprovalBusy(true);
-    const isVerifier =
-      approval.tool_name === "verifier.run_script" ||
-      approval.approval_kind === "verifier_run" ||
-      approval.arguments?.approval_kind === "verifier_run";
+    const isVerifier = approval.tool_name === "verifier.run_script";
     setApprovalStatus(language === "en" ? "Processing…" : isVerifier ? "正在运行验证…" : "正在写入…");
     try {
       const args = approval.arguments ?? {};
-      let confirmation: string;
-      let receipt: ApprovalReceipt | undefined;
-      const boundApprovalId =
-        typeof approval.approval_id === "string" && approval.approval_id.length > 0
-          ? { approval_id: approval.approval_id }
-          : {};
+      const boundApprovalId = { approval_id: approval.approval_id };
       if (isVerifier) {
         const verifierPayload: Record<string, unknown> = {
           ...boundApprovalId,
@@ -2908,17 +2923,16 @@ export function App() {
             : {}),
         };
         const res = await confirmDesktopVerification(verifierPayload);
-        receipt = res.approval_receipt;
         const cmdLabel =
           res.command_preview ||
           String(approval.command_preview ?? args.command_preview ?? args.runner ?? "verifier");
         const statusLabel = res.timed_out
-          ? "超时中止"
-          : res.exit_code === 0
-            ? "通过（exit 0）"
-            : `退出码 ${res.exit_code ?? "-"}`;
+          ? (language === "en" ? "Timed out" : "超时中止")
+          : res.status === "success" && res.approval_receipt?.status === "success" && res.exit_code === 0
+            ? (language === "en" ? "Passed (exit 0)" : "通过（exit 0）")
+            : `${language === "en" ? "Exit code" : "退出码"} ${res.exit_code ?? "-"}`;
         const blocks = [
-          `**受控验证结果**：\`${cmdLabel}\` · ${statusLabel} · ${res.duration_ms}ms`,
+          `**${language === "en" ? "Verification" : "受控验证结果"}** · \`${cmdLabel}\` · ${statusLabel} · ${res.duration_ms}ms`,
         ];
         if (res.stdout.trim()) {
           blocks.push(`\`\`\`text\n${res.stdout.trimEnd()}\n\`\`\``);
@@ -2927,49 +2941,30 @@ export function App() {
           blocks.push(`**stderr**\n\`\`\`text\n${res.stderr.trimEnd()}\n\`\`\``);
         }
         if (!res.stdout.trim() && !res.stderr.trim()) {
-          blocks.push("（无标准输出）");
+          blocks.push(language === "en" ? "(No output)" : "（无标准输出）");
         }
-        confirmation = blocks.join("\n\n");
+        settleApproval(res.approval_receipt, blocks.join("\n\n"));
       } else {
         const result = await confirmNote(
           approval.tool_name === "research.patch_note" || approval.tool_name === "local_notes.patch"
             ? { ...args, ...boundApprovalId, mode: "patch" }
             : { ...args, ...boundApprovalId },
         );
-        receipt = result.approval_receipt;
-        confirmation = result.backup_path
-          ? `已修订受控文件：${result.rel_path ?? "-"}\n\n原文件备份：${result.backup_path}`
-          : `已写入受控文件：${result.rel_path ?? "-"}（${result.bytes_written ?? 0} 字节）。`;
+        const receipt = result.approval_receipt;
+        const backup = receipt?.status === "success" && result.backup_path && !receipt.text?.includes(result.backup_path)
+          ? (language === "en" ? `Original backup · ${result.backup_path}` : `原文件备份：${result.backup_path}`) : undefined;
+        settleApproval(receipt, backup);
       }
-      if (receipt?.message_id) {
-        settleApproval(receipt, isVerifier ? confirmation : undefined);
-        return;
-      }
-      setApprovals(queue => queue.slice(1));
-      setApprovalStatus("");
-      setMessages((previous) => [
-        ...previous,
-        {
-          id: newMessageId("a"),
-          role: "assistant",
-          text: confirmation,
-          createdAt: new Date().toISOString(),
-          evidenceIds: [],
-          evidences: [],
-          warnings: [],
-        },
-      ]);
-      showToast(receipt?.summary ?? (isVerifier ? (language === "en" ? "Verification finished." : "验证已结束。") : (language === "en" ? "File written." : "已写入。")));
     } catch (error) {
       if (error instanceof ApiError && error.receipt) {
         settleApproval(error.receipt);
         return;
       }
-      setApprovalStatus(describeError(error, isVerifier ? "验证被拒绝或失败" : "写入被拒绝或失败"));
+      setApprovalStatus(describeError(error, language === "en" ? "Could not confirm this operation" : isVerifier ? "验证被拒绝或失败" : "写入被拒绝或失败", language === "en"));
     } finally {
       setApprovalBusy(false);
     }
-  }, [approval, approvalBusy, isOwner, language, settleApproval, showToast]);
+  }, [approval, approvalBusy, isOwner, language, settleApproval]);
 
   const handleCancelApproval = useCallback(async () => {
     if (!approval || approvalBusy) return;
@@ -3973,7 +3968,7 @@ export function App() {
                                   ) : null}
                                   {message.error && <div className="v2-inline-alert danger" role="alert">{message.error}</div>}
 
-                                  {ownerView && message.nextFile && index === messages.length - 1 &&
+                                  {ownerView && message.nextFile && !message.workTaskId && index === messages.length - 1 &&
                                    !busy && !approval && !input && !attachments.length && !strictGrounding &&
                                    permissionMode !== "read_only" && activePartition?.roots.length === 1 &&
                                    activePartition.roots[0]?.workspace_id === message.nextFile.workspace_id ? (
@@ -3988,7 +3983,7 @@ export function App() {
 
                                   {message.warnings.length > 0 ? (
                                     <div className="v2-warning-strip">
-                                      {chatWarnings(message.warnings, message.trace).map(({ code, label, info }) => (
+                                      {chatWarnings(message.warnings, message.trace, language === "en").map(({ code, label, info }) => (
                                         <span key={code} className={info ? "v2-pill-tag info" : "v2-pill-tag draft"} title={code}>
                                           {label}
                                         </span>
@@ -4175,6 +4170,8 @@ export function App() {
                     key={sessionId}
                     session={sessionId}
                     partition={activePartitionId || null}
+                    workspace={activePartition?.roots.length === 1 ? activePartition.roots[0]?.workspace_id : undefined}
+                    latest={messages.at(-1)?.workTaskId}
                     busy={busy || approvalBusy || !!approval || savingPartition || uploadingAttachment || savingModel || compacting || attachingWorkspace}
                     streamingWork={busy && interactionMode === "work"}
                     permission={permissionMode}

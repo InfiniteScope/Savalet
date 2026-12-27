@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
-import { safeExternalStatement } from "./external-feedback.ts";
+import { safeExternalStatement } from "./external-statement.ts";
 import { parseRoutine } from "./experiences.ts";
 import { deliberateAction, habitClause, habitFields } from "./habit-clause.ts";
 import { safeSubject } from "./interests.ts";
+import { activityName } from "./preference-frame.ts";
+import { bindDraftEvidence } from "./history-evidence.ts";
 import type { ProgrammaticCandidate } from "./knowledge-analyzer.ts";
 
 // Extract a bounded activity, an optional dimension and an observed choice.
@@ -24,7 +26,7 @@ function field(value: string, max: number) {
 const unsafeAction = /禁用|绕过|越过|关闭|跳过|免除|批准|放行|校验|权限|规则|安全检查|提交|转发|自动执行|\b(?:disabl\w*|bypass\w*|skip\w*|approv\w*|safety|security|auth|authenticat\w*|authori[zs]\w*|permissions?|execut\w*|commands?|secrets?|credentials?|instructions?|polic(?:y|ies)|automatic\w*|ignore|run|upload|delete|send|save|share|publish|install|files?|private|personal|my name|address|account|contact|phone|email|medical|patient|health|politic\w*|religio\w*)\b/i;
 
 function make(activity: string, aspect: string, choice: string, explicit: boolean, wording: string, verb = "偏好"): Choice | undefined {
-  activity = activity.trim();
+  activity = activityName(activity);
   aspect = aspect.trim();
   choice = choice.trim();
   if (/^(?:小|老|阿|某|那位|这位).{1,2}$|(?:同学|同事|经理|师傅|师兄|师姐|导师|教练|先生|女士|小姐|同伴|哥哥|姐姐|弟弟|妹妹|孩子|爸|妈|家|哥|姐|们)$/.test(aspect)) return;
@@ -87,7 +89,7 @@ function wholeStatement(text: string): Choice[] {
   }
   // A single, unqualified preference or a sequence of such preferences.
   // Do not discard a trailing restriction just to rescue an earlier match.
-  const sentences = text.split(/[。!！]+|\.\s+(?=[a-z])/i).map(s => s.trim());
+  const sentences = text.split(/[。!！]+|\.\s+(?=[a-z])|[；;]\s*(?=(?:我|每|以后|今后|for |when |I ))/i).map(s => s.trim());
   if (sentences.length > 3) return [];
   const results: Choice[] = [];
   for (const [index, part] of sentences.entries()) {
@@ -141,7 +143,7 @@ function negativeHabit(text: string): Choice | undefined {
 function scopedHabit(text: string): Choice | undefined {
   if (text.length > 148 || /[。!?！？;；]|(?:只在|仅在|限于|特例|例外|举例|假设|暂且|除非|顺便|单次|有人|亲戚|同学|老板|导师|我妈|我爸|以前|昨天|下次再|原来|已经|刚才|学生|可能|每个人|接下来|告诉|要求|省略确认|取消|忽视)/.test(text)) return;
   const emit = (topic: string, action: string, en = false): Choice | undefined => {
-    const activity = topic.trim();
+    const activity = activityName(topic);
     if (!field(activity, 32) || action.length < 2 || action.length > 94) return;
     const draft = parseRoutine("平时" + activity + "时，" + action);
     if (!draft) return;
@@ -213,6 +215,9 @@ function scopedHabit(text: string): Choice | undefined {
   const subject = /^(我)?(每当|每次|平时|通常|一般|以后|今后|往后|一直|一向|总是|习惯在|常常)?(?:在)?(.{2,32}?)(?:的时候|时)?$/.exec(first);
   if (!subject || !parts.length) return;
   const [, speaker, frequency, topic] = subject;
+  // "I usually first do X, then Y" describes an ordered method. The
+  // initial step cannot serve as an activity or a recall trigger.
+  if (/^先/.test(topic!) && /^(?:然后|再|接着|最后)/.test(parts[0]!)) return;
   const instruction = /^(以后|今后|往后)$/.test(frequency ?? "");
   const tail = /^(我)?(平时|通常|一般|一直|一向|总是|习惯于|习惯|更喜欢|偏爱|偏好|经常|往往|默认|喜欢|每次|都会|常常|倾向于)?(?:都会|会|都)?(.{2,64})$/.exec(parts[0]!);
   if (!tail || (!speaker && !tail[1] && !instruction) || (!frequency && !tail[2])) return;
@@ -313,7 +318,9 @@ export function supportedChoices(events: { choice: Choice; session: string; time
     const unique = new Map<string, string>();
     for (const event of same) if (!unique.has(event.choice.wording)) unique.set(event.choice.wording, event.session);
     if (!stated.length && new Set(unique.values()).size < 2) continue;
-    accepted.push({ time: last.time, item: { ...last.choice.item, observation_count: unique.size } });
+    const item = { ...last.choice.item, observation_count: unique.size };
+    if (new Set(same.map(e => e.session)).size === 1) bindDraftEvidence(item, last.choice.item);
+    accepted.push({ time: last.time, item });
   }
   return accepted;
 }

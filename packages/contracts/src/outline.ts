@@ -1,4 +1,4 @@
-import { IpcClientError } from "./http-client.ts";
+import { IpcClientError, ipcDenialCode } from "./http-client.ts";
 import { createHash } from "node:crypto";
 import type {
   DocumentOutline,
@@ -755,7 +755,8 @@ export async function resolveDocumentOutline(
       offset += files.length;
       if (files.length < limit || offset >= listed.total) break;
     }
-  } catch {
+  } catch (error) {
+    if (ipcDenialCode(error)) throw error;
     // 忽略目录元数据获取异常，后续仍由 sliceDocument 执行严格作用域校验。
   }
 

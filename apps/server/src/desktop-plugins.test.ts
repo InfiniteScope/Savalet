@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { hash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { listenHttp } from "@savalet/contracts/listen";
@@ -155,6 +156,8 @@ test("desktop verifier proposal survives auto_write and runs only on local owner
   assert.equal(approval.approval_kind, "verifier_run");
   assert.equal(approval.command_preview, "node --no-warnings verify.mjs");
   assert.match(approval.script_preview, /console\.log/);
+  assert.equal(approval.script_preview_complete, true);
+  assert.equal(hash("sha256", approval.script_preview), approval.expected_sha256);
   assert.equal((await request("POST", CONFIRM, args, false)).status, 403);
   assert.equal((await request("POST", CONFIRM, args, true, { "x-forwarded-proto": "http" })).status, 403);
   assert.equal((await request("POST", CONFIRM, { ...args, runner: "shell" })).status, 400);
@@ -176,6 +179,18 @@ test("desktop verifier proposal survives auto_write and runs only on local owner
   assert.equal(existsSync(marker), true);
   assert.equal(checks, 2);
   assert.equal(server.runtime.audit.snapshot().filter(({ action }) => action === "verifier.run").at(-1)?.allowed, true);
+  const source = "// sk-abcdefghijklmnopqrstuv\n" + "// comment\r\n".repeat(39) + "console.log('end');\n";
+  writeFileSync(join(root, args.rel_path), source);
+  const again = await request("POST", "/api/chat", { message: "Verify again", interaction_mode: "work" });
+  const [partial] = again.body.approvals;
+  assert.equal(partial.script_preview_complete, false);
+  assert.equal(partial.expected_sha256, hash("sha256", source));
+  assert.doesNotMatch(partial.script_preview, /sk-abc|console\.log/);
+  assert.deepEqual(partial.arguments, args);
+  writeFileSync(join(root, args.rel_path), source + "// changed\n");
+  const changed = await request("POST", CONFIRM, { ...args, approval_id: partial.approval_id });
+  assert.equal(changed.body.error, "TARGET_CHANGED");
+  assert.equal(changed.body.approval_receipt.status, "failed");
   assert.equal((await toggle("desktop-verifier", false)).body.plugin.enabled, false);
   assert.equal((await request("POST", CONFIRM, args)).body.error, "PLUGIN_DISABLED");
 });

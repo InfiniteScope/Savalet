@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -223,12 +224,62 @@ test("read-only preferences use existing OpenCode and DSH profiles and preserve 
   for (const result of configurePreferenceClients(opts, [...clients], "apply")) {
     assert.match(readFileSync(result.target_path, "utf8"), /--preferences-only/);
   }
-  configurePreferenceClients(opts, [...clients], "remove");
+  const removed = configurePreferenceClients(opts, [...clients], "remove");
+  assert.deepEqual(removed.map(r => [r.agent_name, r.action, r.error]), clients.map(client => [client, "remove", undefined]));
   assert.deepEqual(JSON.parse(readFileSync(oc, "utf8")), initial);
   assert.equal(readFileSync(results[1]!.target_path, "utf8"), "# header\n[]\n");
   assert.equal(readFileSync(results[2]!.target_path, "utf8"), "- id: existing\n  disabled: true\n");
   writeFileSync(oc, '{"mcp":{"prefs":{"enabled":false}}}');
   assert.throws(() => configurePreferenceClients(opts, ["opencode"], "apply"), /保留/);
+});
+
+test("Windows preference removal retries only a busy replacement and keeps the original backup", {
+  skip: process.platform !== "win32",
+}, t => {
+  const home = mkdtempSync(join(tmpdir(), "savalet-prefs-lock-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  for (const scenario of ["transient", "persistent", "conflict", "staged", "backup", "unrelated"]) {
+    const opts = { home_dir: join(home, scenario), repo_root: home, now: () => new Date("2026-12-04T12:00:00Z") };
+    const dir = join(opts.home_dir, ".dsh/profiles/headless");
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, "cordis.patch.yml");
+    const original = "# header\n[]\n";
+    writeFileSync(path, original);
+    const [installed] = configurePreferenceClients(opts, ["dsh-headless"], "apply");
+    const before = readFileSync(path, "utf8");
+    assert.match(before, /--preferences-only/);
+    const newBackups = () => fs.readdirSync(dir).map(name => join(dir, name))
+      .filter(file => file.startsWith(path + ".savalet-bak.") && file !== installed!.backup_path);
+    let attempts = 0;
+    const rename = fs.renameSync;
+    const blocked = t.mock.method(fs, "renameSync", (from, to) => {
+      if (to === path && (++attempts === 1 || scenario === "persistent")) {
+        if (scenario === "conflict") writeFileSync(path, "# concurrent edit\n[]\n");
+        if (scenario === "staged") writeFileSync(from, "# changed staging file\n");
+        if (scenario === "backup") writeFileSync(newBackups()[0]!, "# changed backup\n");
+        const code = scenario === "unrelated" ? "ENOSPC" : scenario === "persistent" ? "EBUSY" : "EPERM";
+        throw Object.assign(new Error("replace failed"), { code });
+      }
+      rename(from, to);
+    });
+    syncBuiltinESMExports();
+    try {
+      const [result] = configurePreferenceClients(opts, ["dsh-headless"], "remove");
+      assert.equal(result!.action, scenario === "transient" ? "remove" : "error", scenario);
+      if (scenario === "transient") assert.ok(attempts >= 2 && attempts <= 3);
+      else assert.equal(attempts, scenario === "persistent" ? 3 : 1, scenario);
+      if (["conflict", "staged", "backup"].includes(scenario)) assert.match(result!.error!, /重新预览/);
+    } finally {
+      blocked.mock.restore();
+      syncBuiltinESMExports();
+    }
+    const expected = scenario === "transient" ? original : scenario === "conflict" ? "# concurrent edit\n[]\n" : before;
+    assert.equal(readFileSync(path, "utf8"), expected);
+    assert.equal(readFileSync(installed!.backup_path!, "utf8"), original);
+    const backups = newBackups();
+    assert.equal(backups.length, 1);
+    assert.equal(readFileSync(backups[0]!, "utf8"), scenario === "backup" ? "# changed backup\n" : before);
+  }
 });
 
 test("client previews only include managed entries and do not accept a changed selection or file", t => {

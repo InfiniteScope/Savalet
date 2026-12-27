@@ -3301,6 +3301,18 @@ test("server exposes layered document outline, cross-agent annotations with drif
   assert.match(readFileSync(join(fakeHome, ".codex/config.toml"), "utf8"), /--feedback-client=codex/);
   const proxiedDetect = await fetch(`${base}/api/admin/agents/detect`, { headers: { ...headers, "X-Forwarded-Host": "example" } });
   assert.equal(proxiedDetect.status, 403);
+  const doctor = "/api/admin/agents/doctor";
+  assert.equal((await postJson(base, doctor, {}, { ...headers, "X-Forwarded-Host": "example" })).status, 403);
+  assert.equal((await postJson(base, doctor, { command: "node" }, headers)).status, 400);
+  assert.equal((await fetch(base + doctor, { headers })).status, 405);
+  assert.ok([401, 403].includes((await postJson(base, doctor, {})).status));
+  const health = await postJson(base, doctor, {}, headers);
+  assert.equal(health.status, 200);
+  const report = await health.json();
+  assert.deepEqual(Object.keys(report).sort(), ["code", "duration_ms", "ok", "stage"]);
+  assert.equal(report.stage, "brief");
+  assert.equal(report.code, "SQLITE_UNAVAILABLE");
+  assert.equal(report.ok, false);
 
   const applyRes = await postJson(
     base,
@@ -3327,6 +3339,7 @@ test("server exposes layered document outline, cross-agent annotations with drif
   });
   const serverModeDetect = await fetch(`${serverModeBase}/api/admin/agents/detect`, { headers });
   assert.equal(serverModeDetect.status, 403);
+  assert.equal((await postJson(serverModeBase, doctor, {}, headers)).status, 403);
 });
 
 test("profile reads return during synthesis and automatic triggers respect the setting", { timeout: 10_000 }, async (t) => {

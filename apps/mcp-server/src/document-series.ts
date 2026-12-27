@@ -1,4 +1,5 @@
 import type { Evidence, FileRecord, IndexSearchParams, SavaletdClient } from "@savalet/contracts";
+import { ipcDenialCode } from "@savalet/contracts";
 import { redactText } from "@savalet/policy-core";
 
 // Limit the extra catalogue read to open-ended requests for past examples.
@@ -204,7 +205,8 @@ export async function findDocumentSeries(
             if (!end || !total_lines || end >= total_lines || end < start || snippets.length >= limit ||
                 (snippets.length === 1 && limit === 2)) break;
             start = end + 1;
-          } catch {
+          } catch (error) {
+            if (ipcDenialCode(error)) throw error;
             break;
           }
         }

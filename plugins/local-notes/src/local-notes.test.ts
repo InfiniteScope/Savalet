@@ -14,6 +14,7 @@ import { PluginHost } from "@savalet/plugin-host";
 import { ToolRuntime } from "@savalet/tool-runtime";
 import {
   LOCAL_NOTES_TOOL_NAME,
+  correctedOfficeSource,
   createLocalNotesPlugin,
   executeApprovedNoteWrite,
   localNotesManifest,
@@ -78,7 +79,7 @@ test("local note mode accepts only create, append, and an omitted value", () => 
   assert.equal(parseLocalNoteWriteMode(undefined), "create");
   assert.equal(parseLocalNoteWriteMode("create"), "create");
   assert.equal(parseLocalNoteWriteMode("append"), "append");
-  for (const mode of [null, "", "Append", 1, [], {}]) {
+  for (const mode of [null, "", "Append", "correct_generated", 1, [], {}]) {
     assert.equal(parseLocalNoteWriteMode(mode), null);
   }
 });
@@ -160,6 +161,27 @@ test("create retries transient mkdir/open only after fresh path checks and audit
     m.mock.restore();
     o.mock.restore();
     syncBuiltinESMExports();
+  }
+});
+
+test("checkpoint failures are separate from opening or appending a file and are never retried", async t => {
+  const root = realpathSync.native(makeTempRoot());
+  t.after(() => rmSync(root,{recursive:true,force:true}));
+  const {ipc} = makeIpc();
+  const target = join(root,"note.md");
+  for (const mode of ["create","append"] as const) {
+    if (mode === "append") writeFileSync(target,"existing");
+    let count = 0;
+    const result = await executeApprovedNoteWrite(ownerCtx(),ipc,baseParams({rel_path:"note.md",mode}),{
+      workspace_root:root,
+      before_write() { count++; throw Object.assign(new Error(target),{code:"EBUSY"}); },
+    });
+    assert.equal(count,1);
+    assert.equal(result.status,"failed");
+    assert.equal(result.error_detail?.stage,"checkpoint");
+    assert.ok(!JSON.stringify(result.error_detail).includes(root));
+    if (mode === "append") assert.equal(readFileSync(target,"utf8"),"existing");
+    else assert.equal(fs.existsSync(target),false);
   }
 });
 
@@ -686,6 +708,33 @@ test("audit sink failure never changes the write result", async () => {
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("an Office source correction can only replace one observed template value",()=>{
+  const deck={title:"Title",slides:[{title:"Overview",bullets:["Remove", "Keep", "aaa"]}]};
+  const correction=(from:unknown,to:unknown,page:string,source:unknown=deck,ext=".pptx")=>
+    correctedOfficeSource(ext,JSON.stringify(source),page,JSON.stringify({from,to}));
+  assert.deepEqual(JSON.parse(correction("Remove","","Remove")!).slides[0].bullets,["Keep","aaa"]);
+  assert.equal(correction("aa","B","aaa"),undefined);
+  assert.equal(correction("e","B","Keep"),undefined);
+  assert.equal(correction("Keep","B","Remove"),undefined);
+  assert.equal(correction("Keep","Keep","Keep"),undefined);
+  assert.equal(correction("Title","","Title"),undefined);
+  assert.equal(correction("Keep","z".repeat(106),"Keep"),undefined);
+  assert.equal(correction("Keep","","Keep",{...deck,slides:[{title:"First",bullets:["Keep"]}]}),undefined);
+  assert.equal(correctedOfficeSource(".pptx",JSON.stringify(deck),"Keep",'{"from":"Keep","to":"xyz","path":"../a"}'),undefined);
+  const memo={title:"A",sections:[{heading:"B",body:"See room C."}]};
+  const to='D"}, {"heading": "literal';
+  assert.deepEqual(JSON.parse(correction("C",to,"See room C.",memo,".docx")!),
+    {title:"A",sections:[{heading:"B",body:"See room "+to+"."}]});
+  const sheet={headers:["a","b"],rows:[[9,3]],formulas:[{label:"delta",op:"difference",left:"a",right:"b"}]};
+  const cell=(from:unknown,to:unknown,page:string)=>correction(from,to,page,sheet,".xlsx");
+  assert.deepEqual(JSON.parse(cell(9,10,"9\t3")!),{...sheet,rows:[[10,3]]});
+  assert.equal(cell(9,"10","9"),undefined);
+  assert.equal(cell(9,10,"49"),undefined);
+  assert.equal(cell("a","x","a"),undefined);
+  assert.equal(cell("delta","x","delta"),undefined);
+  assert.equal(correction(9,10,"9",{...sheet,rows:[[9,9]]},".xlsx"),undefined);
 });
 
 test("Office files are rendered only on approved create, including formula-safe literals and readback", async t=>{

@@ -9,6 +9,7 @@ import type { DesktopCapture, DesktopShellRequest, DesktopShellState } from "@sa
  */
 
 import type { TranslationGlossary, TranslationPackAction, TranslationPackStatus } from "@savalet/contracts/discovery";
+import { mcpCheckUnavailable, readMcpCheck, type McpCheck } from "./mcp-doctor.ts";
 import type { DiscoveryAction, DiscoveryState, DiscoveryTranslation, ProfileScenario, ScenarioChange } from "@savalet/contracts";
 import { readLegacyToken } from "./storage.ts";
 import type {
@@ -105,6 +106,7 @@ import type {
   TraceStepStatus,
   UploadedAttachment,
   VerifierConfirmResult,
+  WorkTask,
   WorkspaceInfo,
   WorkspaceInspectPayload,
 } from "./types.ts";
@@ -1437,28 +1439,6 @@ export async function deleteAttachment(attachmentId: string): Promise<void> {
   );
 }
 
-export interface WorkTask {
-  id: string;
-  session_id: string;
-  goal: string;
-  partition_id: string | null;
-  workspace_id?: string;
-  strict_grounding: boolean;
-  attachment_ids: string[];
-  stage: "running" | "approval" | "paused" | "verifying" | "completed" | "rolling_back" | "rolled_back" | "conflict";
-  plan: ("inspect" | "implement" | "write" | "tests" | "execute" | "verify" | "deliver")[];
-  inspected: string[];
-  files: string[];
-  read_count: number;
-  verification: "none" | "bytes" | "passed" | "failed";
-  needs_verification: boolean;
-  conflict?: string;
-  reason?: string;
-  requires_auto: boolean;
-  can_resume: boolean;
-  can_rollback: boolean;
-}
-
 export function listWorkTasks(session: string) {
   return requestJson<{ tasks: WorkTask[] }>("/api/admin/work-tasks?session_id=" + encodeURIComponent(session));
 }
@@ -2361,6 +2341,17 @@ export async function detectLocalAgentsApi(command = ""): Promise<{
   stdio: { command: string; args: string[] };
 }> {
   return requestJson("/api/admin/agents/detect" + (command ? "?command=" + encodeURIComponent(command) : ""));
+}
+
+export async function checkLocalMcp(signal: AbortSignal): Promise<McpCheck> {
+  try {
+    return readMcpCheck(await requestJson<unknown>("/api/admin/agents/doctor", {
+      method: "POST", body: "{}", signal,
+    }));
+  } catch (error) {
+    if (error instanceof SyntaxError) return readMcpCheck(null);
+    return mcpCheckUnavailable(signal.aborted ? 408 : error instanceof ApiError ? error.status : 0);
+  }
 }
 
 export async function exportLocalAgentSkill(): Promise<Blob> {

@@ -1,6 +1,7 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { ReasoningEffort } from "@savalet/contracts";
+import { writeLocalState } from "./local-state.ts";
 
 export type { ReasoningEffort } from "@savalet/contracts";
 
@@ -462,9 +463,7 @@ export function createHarnessSettingsStore(
     if (!filePath) return;
     const dir = dirname(filePath);
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-    const tmp = `${filePath}.tmp`;
-    writeFileSync(tmp, `${JSON.stringify(candidate, null, 2)}\n`, "utf8");
-    renameSync(tmp, filePath);
+    writeLocalState(filePath, `${JSON.stringify(candidate, null, 2)}\n`);
   }
 
   function cloneState(): HarnessSettingsSnapshot {

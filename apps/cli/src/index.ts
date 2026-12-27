@@ -1,9 +1,8 @@
 import { existsSync } from "node:fs";
-import { readRetrievalPreferences } from "@savalet/contracts/embedding";
+import { embeddingSettingsPaths, readProfileEmbeddingEndpoint, readRetrievalPreferences } from "@savalet/contracts/embedding";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
-import { parseArgs } from "node:util";
 import {
   ANNOTATION_KINDS,
   ANNOTATION_KIND_LABELS,
@@ -24,7 +23,9 @@ import type {
   UserProfileStatus,
 } from "@savalet/contracts";
 import {
-  createResilientSavaletdClient,
+  createLocalKnowledgeClient,
+  IpcClientError,
+  ipcDenialCode,
   formatOutlineMarkdown,
   resolveDocumentOutline,
 } from "@savalet/contracts";
@@ -62,12 +63,10 @@ import {
   type PluginRuntime,
   type SavaletAppConfig,
 } from "@savalet/app-server";
-import {
-  INTEGRATE_CLI_COMMAND,
-  INTEGRATE_SKILL_PATH,
-  INTEGRATE_TARGETS,
-  runIntegrate,
-} from "./integrate.ts";
+import { CliError, dispatch, type ParsedCliCommand } from "./dispatch.ts";
+import { terminal } from "./output.ts";
+
+export { APP_CLI_NAME, CLI_VERSION, CliError, parseCliArgs, type ParsedCliCommand } from "./dispatch.ts";
 
 /**
  * Savalet 本地 CLI。
@@ -75,9 +74,6 @@ import {
  * 只负责参数解析、交互确认与终端展示；检索走 Local IPC，问答走 orchestrator，
  * 受控写入必须先经终端人工确认，再由 `executeApprovedNoteWrite` 复核路径与作用域。
  */
-
-export const APP_CLI_NAME = "@savalet/app-cli";
-export const CLI_VERSION = "0.2.4";
 
 export interface CliIo {
   out(line: string): void;
@@ -108,29 +104,13 @@ export interface CliRuntime {
   cwd: string;
 }
 
-export class CliError extends Error {
-  readonly code: string;
-  readonly exit_code: number;
-
-  constructor(code: string, message: string, exitCode = 1) {
-    super(message);
-    this.name = "CliError";
-    this.code = code;
-    this.exit_code = exitCode;
-  }
-}
-
 // ---------- 默认 IO ----------
 
 export function createNodeCliIo(): CliIo {
   return {
-    out(line: string) {
-      process.stdout.write(`${line}\n`);
-    },
-    err(line: string) {
-      process.stderr.write(`${line}\n`);
-    },
+    ...terminal,
     async confirm(question: string): Promise<boolean> {
+      if (!process.stdin.isTTY || !process.stdout.isTTY) return false;
       const reader = createInterface({ input: process.stdin, output: process.stdout });
       try {
         const answer = await reader.question(`${question} [y/N] `);
@@ -198,7 +178,7 @@ export function createHttpAdminProfileClient(
     };
     let response: Response;
     try {
-      response = await fetchImpl(new URL(path, base).toString(), { ...init, headers });
+      response = await fetchImpl(new URL(path, base).toString(), { ...init, headers, redirect: "error" });
     } catch {
       throw new CliError("SERVER_UNAVAILABLE", "无法连接本地 Savalet 服务（先运行 savalet serve）", 1);
     }
@@ -329,14 +309,19 @@ export async function createDefaultCliRuntime(
   const ipc = createIpcClient(config);
   const llm = createLlmGateway(config, env);
   const dataDir = resolve(cwd, config.storage.data_dir);
-  const ragConfig = createRagSettingsStore({ config, env, file_path: join(dataDir, "rag-settings.json") }).resolveRetrieval();
+  const settingsPaths = embeddingSettingsPaths(cwd, dataDir, env);
+  const ragSettings = createRagSettingsStore({ config, env, file_path: settingsPaths.rag_settings_path });
+  const ragConfig = ragSettings.resolveRetrieval();
   const pluginRuntime = await createPluginRuntime(config, ipc, {
     cwd, retrieval: () => ragConfig,
   });
   const services = await createDefaultAppServices(config, ipc, llm, cwd, env);
   const deps = {
     ...createOrchestratorDeps(config, ipc, pluginRuntime, services, llm), ragConfig,
-    profile_embedding: ragConfig.preference_embedding_enabled ? discoverLoopbackEmbeddingEndpoint(dataDir) : null,
+    get profile_embedding() {
+      return ragConfig.preference_embedding_enabled
+        ? readProfileEmbeddingEndpoint(settingsPaths.models_path, config.embedding) : null;
+    },
   };
   const token = readOwnerToken(config, env);
   const adminBase = options.server_url ?? env.SAVALET_SERVER_URL ?? defaultServerUrl(config);
@@ -350,6 +335,8 @@ export async function createDefaultCliRuntime(
       ipc,
       env,
       cwd,
+      models_path: settingsPaths.models_path,
+      rag_settings: ragSettings,
       annotations_db_path: resolve(cwd, config.storage.data_dir, "annotations.sqlite"),
       services,
       ...(llm ? { llm } : {}),
@@ -375,111 +362,6 @@ export async function createDefaultCliRuntime(
     cwd,
   };
 }
-
-// ---------- 参数解析 ----------
-
-export interface ParsedCliCommand {
-  command: string;
-  positionals: string[];
-  values: Record<string, unknown>;
-  config_path?: string;
-  server_url?: string;
-}
-
-const CLI_OPTIONS = {
-  config: { type: "string" as const },
-  help: { type: "boolean" as const, short: "h" },
-  version: { type: "boolean" as const, short: "v" },
-  workspace: { type: "string" as const, short: "w" },
-  partition: { type: "string" as const, short: "p" },
-  domain: { type: "string" as const, short: "d" },
-  mode: { type: "string" as const },
-  "top-k": { type: "string" as const },
-  "max-chars": { type: "string" as const },
-  "max-depth": { type: "string" as const },
-  "no-profile": { type: "boolean" as const },
-  start: { type: "string" as const },
-  end: { type: "string" as const },
-  title: { type: "string" as const },
-  body: { type: "string" as const },
-  kind: { type: "string" as const },
-  lines: { type: "string" as const },
-  heading: { type: "string" as const },
-  tags: { type: "string" as const },
-  agent: { type: "string" as const },
-  doc: { type: "string" as const },
-  out: { type: "string" as const, short: "o" },
-  full: { type: "boolean" as const },
-  id: { type: "string" as const },
-  scope: { type: "string" as const },
-  status: { type: "string" as const },
-  format: { type: "string" as const },
-  server: { type: "string" as const },
-  transport: { type: "string" as const },
-  url: { type: "string" as const },
-  "include-drafts": { type: "boolean" as const },
-  "profile-only": { type: "boolean" as const },
-  "exclude-drafts": { type: "boolean" as const },
-};
-
-export function parseCliArgs(argv: readonly string[]): ParsedCliCommand {
-  let parsed;
-  try {
-    parsed = parseArgs({
-      args: [...argv],
-      options: CLI_OPTIONS,
-      allowPositionals: true,
-      strict: true,
-    });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new CliError("INVALID_ARGUMENTS", `参数不合法：${message}`, 2);
-  }
-  const positionals = parsed.positionals.map((value) => String(value));
-  const command = positionals[0] ?? "";
-  return {
-    command,
-    positionals,
-    values: parsed.values as Record<string, unknown>,
-    ...(typeof parsed.values.config === "string" ? { config_path: parsed.values.config } : {}),
-    ...(typeof parsed.values.server === "string" ? { server_url: parsed.values.server } : {}),
-  };
-}
-
-const USAGE = `Savalet（知侍）本地 CLI
-
-用法：
-  savalet brief "<查询>" [--domain <场景>] [--partition <分区>] [--workspace <id>] [--mode hybrid|lexical|vector] [--top-k <n>] [--max-chars <n>] [--no-profile] [--format md|json]
-  savalet outline <doc_id> [--max-depth <1-6>] [--format md|json]
-  savalet slice <doc_id> [--start <行号>] [--end <行号>] [--format md|json]
-  savalet annotate <doc_id> --title "<标题>" --body "<批注内容>" [--kind insight|pitfall|summary|correction|todo] [--lines <起始-结束>] [--heading "<章节>"] [--tags "t1,t2"] [--agent <名称>] [--format md|json]
-  savalet annotations [--status draft|active|all] [--doc <doc_id>] [--kind <类型>] [--format md|json]
-  savalet export-pack [--out <目录>] [--profile-only | --partition <分区>] [--domain <场景>] [--include-drafts] [--format md|json]
-  savalet scan [--workspace <id>] [--full] [--config <path>]
-  savalet ask "<问题>" [--workspace <id>] [--config <path>]
-  savalet profile list [--status draft|active|rejected] [--scope <scope>]
-  savalet profile confirm --id <entry_id>
-  savalet profile reject --id <entry_id>
-  savalet profile export [--scope <scope1,scope2>] [--format json|md] [--exclude-drafts]
-  savalet integrate [${INTEGRATE_TARGETS.join("|")}|all] [--transport cli-skill|stdio|http] [--url <serverUrl>] [--format json|text]
-  savalet serve [--config <path>]
-
-全局选项：
-  --config <path>   指定配置文件（默认 config/savalet.local.yaml 或 config/savalet.example.yaml）
-  --server <url>    主人管理 API 地址（默认 http://127.0.0.1:<server.port>）
-  --help, -h        显示帮助
-  --version, -v     显示版本
-
-无服务离线直读说明：
-  - savalet brief / slice / export-pack 优先连接常驻 savaletd；若未启动后台服务，
-    会自动以只读模式直连本地 savalet.sqlite 与用户画像（毫秒级响应，无需开守护进程）；
-  - savalet integrate 支持 cli-skill（免服务最低 Token）、stdio（离线直读兜底）与 http 三种模式；
-  - 通用技能文件：${INTEGRATE_SKILL_PATH}。
-
-安全说明：
-  - 笔记写入必须先交互确认，再由服务端执行 checkPath(write_note) 校验；
-  - 主人管理命令需要环境变量 SAVALET_OWNER_TOKEN；
-  - 本工具不提供文件删除或任意 Shell 执行。`;
 
 // ---------- 命令实现 ----------
 
@@ -804,11 +686,16 @@ function createLightweightContext(
   const sqlitePath = env.SAVALET_SQLITE_PATH?.trim()
     ? resolve(env.SAVALET_SQLITE_PATH.trim())
     : resolve(rootDir, config.storage.sqlite_path);
-  const embedding = discoverLoopbackEmbeddingEndpoint(dataDir);
-  const ipc = createResilientSavaletdClient({
+  if (parsed.server_url !== undefined || env.SAVALET_MCP_ALLOWED_SCOPES !== undefined ||
+      (env.SAVALET_MCP_USER_ID ?? "owner") !== "owner") {
+    throw new CliError("ACTION_FORBIDDEN", "请使用指定服务或已限定范围的 MCP 入口。", 1);
+  }
+  const ipc = createLocalKnowledgeClient({
+    env,
+    deployment: config.deployment.mode,
     ipc_endpoint: config.ipc.endpoint,
     sqlite_path: sqlitePath,
-    embedding,
+    get embedding() { return discoverLoopbackEmbeddingEndpoint(dataDir); },
   });
   const knowledgeOrg = createKnowledgeOrgStore({
     file_path: join(dataDir, "knowledge-org.json"),
@@ -918,11 +805,14 @@ async function commandBrief(
 
   const annDbPath = join(ctx.data_dir, "annotations.sqlite");
   const annotations = existsSync(annDbPath) ? createAnnotationStore({ db_path: annDbPath }) : undefined;
+  const paths = embeddingSettingsPaths(ctx.root_dir, ctx.data_dir, process.env);
   try {
     const response = await buildContextBrief(
       {
-        retrieval: readRetrievalPreferences(ctx.data_dir),
-        get profile_embedding() { return discoverLoopbackEmbeddingEndpoint(ctx.data_dir); },
+        retrieval: providedRuntime ? providedRuntime.deps.ragConfig : readRetrievalPreferences(ctx.data_dir, paths.rag_settings_path),
+        get profile_embedding() {
+          return providedRuntime ? providedRuntime.deps.profile_embedding : readProfileEmbeddingEndpoint(paths.models_path, ctx.config.embedding);
+        },
         ipc: ctx.ipc,
         allowed_scopes: allowedScopes,
         profile_user: ctx.profile_user,
@@ -958,6 +848,12 @@ async function commandBrief(
   } finally {
     annotations?.close();
   }
+}
+
+function knowledgeReadError(error: unknown, fallback: string): string {
+  if (ipcDenialCode(error)) return "未获授权或文档不可见，请核对当前接入的授权。";
+  if (error instanceof IpcClientError && error.http_status !== undefined) return fallback;
+  return error instanceof Error ? error.message : fallback;
 }
 
 async function commandOutline(
@@ -1023,7 +919,7 @@ async function commandOutline(
     }
     return 0;
   } catch (error) {
-    io.err(error instanceof Error ? error.message : "获取文档章节大纲失败");
+    io.err(knowledgeReadError(error, "获取文档章节大纲失败"));
     return 1;
   } finally {
     annotations?.close();
@@ -1129,7 +1025,7 @@ async function commandAnnotate(
     }
     return 0;
   } catch (error) {
-    io.err(error instanceof Error ? error.message : "提交知识批注失败");
+    io.err(knowledgeReadError(error, "提交知识批注失败"));
     return 1;
   } finally {
     store.close();
@@ -1244,7 +1140,7 @@ async function commandSlice(
     }
     return 0;
   } catch (error) {
-    io.err(error instanceof Error ? error.message : "文档切片失败");
+    io.err(knowledgeReadError(error, "文档切片失败"));
     return 1;
   }
 }
@@ -1330,42 +1226,14 @@ export async function runCli(
   argv: readonly string[],
   providedRuntime?: CliRuntime,
 ): Promise<number> {
-  let parsed: ParsedCliCommand;
-  try {
-    parsed = parseCliArgs(argv);
-  } catch (error) {
-    if (error instanceof CliError) {
-      (providedRuntime?.io ?? createNodeCliIo()).err(error.message);
-      return error.exit_code;
-    }
-    throw error;
-  }
+  return dispatch(argv, providedRuntime?.io, parsed => runOffline(parsed, providedRuntime));
+}
 
+export async function runOffline(
+  parsed: ParsedCliCommand,
+  providedRuntime?: CliRuntime,
+): Promise<number> {
   const io = providedRuntime?.io ?? createNodeCliIo();
-  if (parsed.values.version === true) {
-    io.out(`${APP_CLI_NAME} ${CLI_VERSION}`);
-    return 0;
-  }
-  if (parsed.values.help === true || parsed.command === "help" || parsed.command === "") {
-    io.out(USAGE);
-    return parsed.command === "" && parsed.values.help !== true ? 2 : 0;
-  }
-
-  // 接入配置生成完全离线，不需要启动服务或读取配置。
-  if (parsed.command === "integrate") {
-    return runIntegrate(
-      {
-        ...(parsed.positionals[1] ? { target: parsed.positionals[1] } : {}),
-        ...(typeof parsed.values.transport === "string"
-          ? { transport: parsed.values.transport }
-          : {}),
-        ...(typeof parsed.values.url === "string" ? { url: parsed.values.url } : {}),
-        ...(typeof parsed.values.format === "string" ? { format: parsed.values.format } : {}),
-      },
-      io,
-    );
-  }
-
   // 方案一 / 方案三 / 分层大纲 / 独立批注：无守护进程轻量命令，跳过 LLM Gateway / 插件装配，毫秒级直读 SQLite 或常驻 IPC。
   if (
     parsed.command === "brief" ||
@@ -1398,6 +1266,12 @@ export async function runCli(
     }
   }
 
+  const command = parsed.command;
+  if (command !== "scan" && command !== "ask" && command !== "profile" && command !== "serve") {
+    io.err("未知命令。请运行 savalet --help 查看用法。");
+    return 2;
+  }
+
   let runtime: CliRuntime;
   try {
     runtime =
@@ -1421,7 +1295,7 @@ export async function runCli(
   }
 
   try {
-    switch (parsed.command) {
+    switch (command) {
       case "scan":
         return await commandScan(runtime, parsed);
       case "ask":
@@ -1431,9 +1305,6 @@ export async function runCli(
       case "serve":
         await runtime.serve();
         return 0;
-      default:
-        runtime.io.err(`未知命令：${parsed.command}\n\n${USAGE}`);
-        return 2;
     }
   } catch (error) {
     if (error instanceof CliError) {

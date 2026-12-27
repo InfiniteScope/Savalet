@@ -72,8 +72,8 @@ function normalizeAllowedScopes(scopes: readonly string[]): string[] {
   return result;
 }
 
-const BRIEF_GUIDE = "涉及往年样本、旧记录、笔记或项目约定，即使未点名知识库，先调用一次 savalet_brief。保留主题、简称、时间条件。简报含可引用原文，依据齐全时直接回答。缺失、截断、冲突或需精读时再查。仅查事实或拒绝画像时 include_profile=false。拒绝工具或本地检索时跳过。";
-const PREFERENCE_GUIDE = "解释概念、比较、给建议、写作或编码前，先调用一次 savalet_get_user_profile，即使只要简短回答或代码。query 沿用用户的动作、主题原词及本轮限制，不替换简称。落实适用的篇幅、讲解顺序、例子、语言和风格，当前要求优先，勿复述画像。已从简报取得偏好、问候、纯计算、格式转换或用户拒绝使用工具或画像时跳过。";
+const BRIEF_GUIDE = "涉及往年样本、旧记录、笔记或项目约定，即使未点名知识库，先调用一次 savalet_brief。query 用资料主题、原简称和时间条件，省略输出格式。简报含可引用原文，依据齐全时直接回答。缺失、截断、冲突或需精读时再查。仅查事实或拒绝画像时 include_profile=false。拒绝工具或本地检索时跳过。";
+const PREFERENCE_GUIDE = "解释概念、比较、给建议、写作或编码前，先调用一次 savalet_get_user_profile，即使只要简短回答或代码。简报仅有资料且需按习惯创作时也要查。query 保留用户原来的任务短句（动作、对象、本轮限制），别缩成检索词或替换简称。落实适用的篇幅、讲解顺序、例子、语言和风格，当前要求优先，勿复述画像。已从简报取得偏好、问候、纯计算、格式转换或用户拒绝使用工具或画像时跳过。";
 const FEEDBACK_CUE = "用户说出平时的习惯、反复纠正你的回答方式或明确说今后沿用某个做法时，本轮就用 prefs 的 savalet_propose_profile_draft 提交待审，无需等用户说“记住”。";
 const FEEDBACK_GUIDE = FEEDBACK_CUE + "近期或长期兴趣、本人验证有效的通用办法也适用。只传一句完整的本人原话，保留条件。遇到提问与偏好并存时，查询和提建议各一次。单纯赞同、临时要求、引文、助手建议、敏感或项目私有内容、拒绝工具或记录时跳过。不要补写、重试或声称已生效。";
 const TASK_QUERY = { type: "string", minLength: 1, maxLength: 500, description: "简短任务主题与本轮要求，不含密钥、私密原文或路径。" };
