@@ -7,6 +7,7 @@ import {
   assertBudget,
   createActivityTimeoutController,
   createToolNameCodec,
+  readGatewayJson,
   estimateTokens,
   type ActivityTimeoutController,
   type GatewayRequestOptions,
@@ -266,14 +267,15 @@ export class AnthropicGateway implements LlmGateway {
       if (!response.ok) {
         let msg = `Anthropic 请求失败（HTTP ${response.status}）`;
         try {
-          const errJson = (await response.json()) as unknown;
+          const errJson = await readGatewayJson(response, guard);
           if (isRecord(errJson)) {
             const inner = isRecord(errJson.error) ? errJson.error : errJson;
             if (typeof inner.message === "string" && inner.message.trim().length > 0) {
               msg = sanitizeProtocolError(inner.message);
             }
           }
-        } catch {
+        } catch (cause) {
+          if (cause instanceof LlmGatewayError) throw cause;
           // 忽略非 JSON 错误体
         }
         throw new LlmGatewayError("UPSTREAM_ERROR", msg, { status: response.status });
@@ -293,8 +295,9 @@ export class AnthropicGateway implements LlmGateway {
 
       let data: unknown;
       try {
-        data = await response.json();
+        data = await readGatewayJson(response, guard);
       } catch (cause) {
+        if (cause instanceof LlmGatewayError) throw cause;
         throw new LlmGatewayError("INVALID_RESPONSE", "Anthropic 返回了非 JSON 响应", {
           status: response.status,
           cause,
@@ -724,14 +727,15 @@ export class GeminiGateway implements LlmGateway {
       if (!response.ok) {
         let msg = `Gemini 请求失败（HTTP ${response.status}）`;
         try {
-          const errJson = (await response.json()) as unknown;
+          const errJson = await readGatewayJson(response, guard);
           if (isRecord(errJson)) {
             const inner = isRecord(errJson.error) ? errJson.error : errJson;
             if (typeof inner.message === "string" && inner.message.trim().length > 0) {
               msg = sanitizeProtocolError(inner.message);
             }
           }
-        } catch {
+        } catch (cause) {
+          if (cause instanceof LlmGatewayError) throw cause;
           // 忽略非 JSON 错误体
         }
         throw new LlmGatewayError("UPSTREAM_ERROR", msg, { status: response.status });
@@ -752,8 +756,9 @@ export class GeminiGateway implements LlmGateway {
 
       let data: unknown;
       try {
-        data = await response.json();
+        data = await readGatewayJson(response, guard);
       } catch (cause) {
+        if (cause instanceof LlmGatewayError) throw cause;
         throw new LlmGatewayError("INVALID_RESPONSE", "Gemini 返回了非 JSON 响应", {
           status: response.status,
           cause,

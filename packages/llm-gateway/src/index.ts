@@ -181,6 +181,9 @@ export function createActivityTimeoutController(
       wallTimer = undefined;
     }
     controller.abort();
+    // fetch wrappers and body readers need not observe AbortSignal. End
+    // every pending race as well, since the timers were just cleared.
+    rejectTimeout?.(new LlmGatewayError("ABORTED", "模型请求已被调用方取消"));
   };
 
   if (externalSignal) {
@@ -219,6 +222,18 @@ export function createActivityTimeoutController(
       }
     },
   };
+}
+
+/** The response body can still stall after headers arrive. Also guard
+ * fetch wrappers whose JSON readers ignore the request's AbortSignal. */
+export async function readGatewayJson(response: Response, guard: ActivityTimeoutController): Promise<unknown> {
+  try {
+    return await Promise.race([response.json(), guard.timeoutPromise]);
+  } catch (cause) {
+    if (guard.isTimedOut()) throw new LlmGatewayError("TIMEOUT", guard.timeoutMessage(), {cause});
+    if (guard.isAbortedExternally()) throw new LlmGatewayError("ABORTED", "模型请求已被调用方取消", {cause});
+    throw cause;
+  }
 }
 
 export interface GatewayResponse {
@@ -1039,6 +1054,7 @@ export class OpenAiCompatibleGateway implements LlmGateway {
   private readonly config: OpenAiCompatibleConfig;
   private readonly endpoint: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly textReceiptModels = new Set<string>();
 
   constructor(config: OpenAiCompatibleConfig) {
     if (!config || typeof config !== "object") {
@@ -1070,6 +1086,7 @@ export class OpenAiCompatibleGateway implements LlmGateway {
       throw new LlmGatewayError("CONFIG_ERROR", `未配置 ${budget.model_tier} 档模型`);
     }
 
+    const portableEstimate = estimate.input_tokens;
     const turns = assembleOpenAiMessages(envelope);
     const messages = !options.images?.length ? turns : [
       ...turns.slice(0, -1),
@@ -1108,7 +1125,7 @@ export class OpenAiCompatibleGateway implements LlmGateway {
     if (Array.isArray(options.tools) && options.tools.length > 0) {
       // Reasoning and signed thought protocols may require the original
       // provider state. Do not reconstruct or return it.
-      if (envelope.read_receipts && !options.images?.length &&
+      if (envelope.read_receipts && !options.images?.length && !this.textReceiptModels.has(model) &&
           !this.config.model_capabilities?.[model]?.reasoning &&
           !/deepseek|gemini|claude|anthropic|generativelanguage\.googleapis/i.test(model + " " + this.endpoint)) {
         const projection = projectReadReceipts(envelope, turns, options.tools, toolCodec,
@@ -1163,7 +1180,7 @@ export class OpenAiCompatibleGateway implements LlmGateway {
     };
 
     const startedAt = Date.now();
-    try {
+    const send = async () => {
       let response: Response;
       try {
         response = await Promise.race([
@@ -1187,38 +1204,49 @@ export class OpenAiCompatibleGateway implements LlmGateway {
         throw new LlmGatewayError("UPSTREAM_ERROR", "无法连接模型服务", { cause });
       }
       notifyActivity();
-
+      return response;
+    };
+    const readJson = async (response: Response) => {
+      let data: unknown;
+      try {
+        data = await readGatewayJson(response, guard);
+      } catch (cause) {
+        if (cause instanceof LlmGatewayError) throw cause;
+        throw new LlmGatewayError("INVALID_RESPONSE", "模型服务返回了非 JSON 响应", {status: response.status, cause});
+      }
+      if (!isRecord(data)) {
+        throw new LlmGatewayError("INVALID_RESPONSE", "模型服务响应不是 JSON 对象", {status: response.status});
+      }
+      return data;
+    };
+    try {
+      let response = await send();
+      while (!response.ok) {
+        const data = await readJson(response);
+        const error = isRecord(data.error) ? data.error : data;
+        const message = typeof error.message === "string" ? error.message : "";
+        // Some compatible endpoints accept tool definitions but reject
+        // tool-role history. Only a clear pre-generation validation error
+        // permits a single re-encoding. Never repeat a real tool call.
+        if (requestBody.messages !== messages && (response.status === 400 || response.status === 422) &&
+            !data.usage && !data.choices && !error.usage && !guard.controller.signal.aborted &&
+            /tool_call_id|reasoning_content|thought_signature|messages.{0,48}tool_calls|role.{0,14}\btool\b|tool.{0,12}(?:role|message)|last message.{0,30}user/i.test(message)) {
+          requestBody.messages = messages;
+          estimate.input_tokens = portableEstimate;
+          response = await send();
+          if (response.ok) this.textReceiptModels.add(model);
+          continue;
+        }
+        throw new LlmGatewayError("UPSTREAM_ERROR",
+          message ? sanitizeErrorMessage(message) : `模型服务请求失败（HTTP ${response.status}）`,
+          {status: response.status});
+      }
       const contentType = String(response.headers.get("content-type") ?? "").toLowerCase();
       const isEventStream = contentType.includes("text/event-stream");
       const latencyMs = Date.now() - startedAt;
 
       if (!isEventStream) {
-        let data: unknown;
-        try {
-          data = await response.json();
-        } catch (cause) {
-          throw new LlmGatewayError("INVALID_RESPONSE", "模型服务返回了非 JSON 响应", {
-            status: response.status,
-            cause,
-          });
-        }
-        if (!isRecord(data)) {
-          throw new LlmGatewayError("INVALID_RESPONSE", "模型服务响应不是 JSON 对象", {
-            status: response.status,
-          });
-        }
-
-        if (!response.ok) {
-          const errorBody: Record<string, unknown> = isRecord(data.error) ? data.error : {};
-          const upstreamMessage =
-            typeof errorBody.message === "string"
-              ? sanitizeErrorMessage(errorBody.message)
-              : `模型服务请求失败（HTTP ${response.status}）`;
-          throw new LlmGatewayError("UPSTREAM_ERROR", upstreamMessage, {
-            status: response.status,
-          });
-        }
-
+        const data = await readJson(response);
         const choices = Array.isArray(data.choices) ? data.choices : [];
         const firstChoice: Record<string, unknown> = isRecord(choices[0]) ? choices[0] : {};
         const message: Record<string, unknown> = isRecord(firstChoice.message)
@@ -1282,24 +1310,6 @@ export class OpenAiCompatibleGateway implements LlmGateway {
           ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
           ...(reasoning.length > 0 ? { reasoning } : {}),
         };
-      }
-
-      if (!response.ok) {
-        // 错误响应通常仍是 JSON；尽量解析服务商错误消息但不泄露密钥。
-        let errorBody: Record<string, unknown> = {};
-        try {
-          const data = await response.json();
-          if (isRecord(data)) errorBody = isRecord(data.error) ? data.error : data;
-        } catch {
-          errorBody = {};
-        }
-        const upstreamMessage =
-          typeof errorBody.message === "string"
-            ? sanitizeErrorMessage(errorBody.message)
-            : `模型服务请求失败（HTTP ${response.status}）`;
-        throw new LlmGatewayError("UPSTREAM_ERROR", upstreamMessage, {
-          status: response.status,
-        });
       }
 
       let assembly: StreamAssembly;

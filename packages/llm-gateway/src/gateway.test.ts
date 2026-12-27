@@ -265,6 +265,68 @@ test("completed reads retain separate tool roles and batches without re-sending 
   }
 });
 
+test("only a history-format rejection can fall back once, under the same budget and signal", async () => {
+  const summary = "completed";
+  const text = "ordinary external result";
+  const envelope: PromptEnvelope = {
+    stable_prefix:["rule"], history:[{role:"user",content:"ask"}, {role:"assistant",content:summary}],
+    dynamic_suffix:["other",text],read_receipts:{summary, block:text, entries:[{name:"search",wire:"search",step:0,text}]},
+  };
+  const tools = [{name:"search",description:"find",parameters:{}}];
+  const rejection = {error:{message:"messages[3].tool_calls must contain reasoning_content"}};
+  const responses = [Response.json(rejection,{status:422}),
+    Response.json({choices:[{message:{content:"ok"}}]}),Response.json({choices:[{message:{content:"ok"}}]})];
+  const sent: Array<{tools:unknown[]; messages: Array<{role:string}>}> = [];
+  const signals: unknown[] = [];
+  const config={baseUrl:"http://localhost:10020",mainModel:"other",fastModel:"current"};
+  const gateway = createOpenAiCompatibleGateway({...config,fetch_impl:async (_,init)=>{
+    sent.push(JSON.parse(String(init!.body)));
+    signals.push(init?.signal);
+    return responses.shift()!;
+  }});
+  for (const stream of [true,false]) {
+    const r = await gateway.generate(envelope,budget(),{tools,...(stream?{onDelta:()=>{}}:{})});
+    assert.equal(r.text,"ok");
+    assert.equal(r.usage.input_tokens,assertBudget(envelope,budget(),{tools}).input_tokens);
+  }
+  assert.deepEqual(sent.map(b=>b.messages.at(-1)!.role), ["tool","user","user"]);
+  assert.deepEqual(sent[0]!.tools,sent[1]!.tools);
+  assert.equal(signals[0],signals[1]);
+  for (const [status, payload, expected] of [
+    [400,rejection,2], [400,{error:{message:"invalid tools[0] schema"}},1],
+    [422,{...rejection,usage:{prompt_tokens:100}},1],[400,{...rejection,choices:[]},1],
+    [429,rejection,1],[403,rejection,1],[500,rejection,1],
+  ] as const) {
+    let requests=0;
+    const fail = createOpenAiCompatibleGateway({...config,fetch_impl: async ()=>{
+      requests++;
+      return Response.json(payload,{status});
+    }});
+    await assert.rejects(fail.generate(envelope,budget(),{tools}),{code:"UPSTREAM_ERROR",status});
+    assert.equal(requests,expected);
+  }
+});
+
+test("abort and inactivity apply to JSON bodies even after headers arrive", {timeout:5000}, async () => {
+  for (const status of [200,400]) for (const cancel of [true,false]) {
+    let controller: AbortController;
+    const fetch_impl: typeof fetch = async () => new Response(new ReadableStream({start() {
+      if (cancel) setTimeout(()=>controller.abort(),10);
+    }}), {status});
+    const config = {baseUrl:"http://localhost:10020",apiKey:"unused",model:"test",fetch_impl};
+    for (const gateway of [
+      createOpenAiCompatibleGateway({...config,mainModel:"test",fastModel:"test"}),
+      new AnthropicGateway({...config,protocol:"anthropic"}),
+      new GeminiGateway({...config,protocol:"gemini"}),
+    ]) {
+      controller = new AbortController();
+      await assert.rejects(gateway.generate(ENVELOPE,budget({timeout_ms:cancel?1000:30}),{signal:controller.signal}),{
+        code:cancel?"ABORTED":"TIMEOUT",
+      });
+    }
+  }
+});
+
 test("openai-compatible adapter parses tool calls", async () => {
   const fakeFetch: typeof fetch = async () =>
     new Response(
