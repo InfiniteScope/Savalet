@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { active, desktopUpdateTask, pollDelay, progressLabel, readBackgroundSnapshot, ringFraction, stateLabel, taskLabel, taskTitles, type Task } from "./client/lib/background-tasks.ts";
+import { active, desktopUpdateTask, justFinished, pollDelay, progressLabel, readBackgroundSnapshot, ringFraction, stateLabel, taskLabel, taskTitles, type Task } from "./client/lib/background-tasks.ts";
 
 const observed_at = "2026-10-01T09:31:30.000Z";
 const scan: Task = { id: "job", state: "running", kind: "indexing", progress: { unit: "files", done: 3, total: 8 } };
@@ -93,6 +93,26 @@ test("the companion accepts only in-flight desktop update phases and byte counts
   }
   assert.equal(desktopUpdateTask({ phase: "checking", received: 1, total: 2 })!.progress, undefined);
   assert.equal(desktopUpdateTask({ phase: "downloading", received: 1, total: null })!.progress, undefined);
+});
+
+test("only confirmed transitions for every observed task may close the green ring", () => {
+  const started_at = "2026-10-01T09:31:26.000Z";
+  const job = { ...scan, started_at };
+  const reading: Task = { id: "learning", kind: "agent_learning", state: "running", started_at };
+  const snap = (...tasks: Task[]) => ({ observed_at, tasks, unavailable: [] });
+  const done: Task = { ...job, finished_at: observed_at, state: "completed", progress: { done: 8, total: 8, unit: "files" } };
+  const read: Task = { ...reading, finished_at: observed_at, state: "completed" };
+  assert.equal(justFinished(snap(job, reading), snap(read, done)), true);
+  assert.equal(justFinished(undefined, snap(read, done)), false);
+  assert.equal(justFinished(snap(read, done), snap(read, done)), false);
+  assert.equal(justFinished(snap(job), { ...snap(done), unavailable: ["agent_learning"] }), false);
+  assert.equal(justFinished(snap(job, reading), snap(done)), false);
+  assert.equal(justFinished(snap(job), snap(done, reading)), false);
+  for (const invalid of [
+    { state: "failed" as const }, { issue: "incomplete_vectors" as const }, { progress: scan.progress },
+    { started_at: observed_at }, { kind: "import" as const }, { finished_at: undefined },
+    { finished_at: "2026-10-01T09:59:30.000Z" }, { finished_at: "2026-10-01T09:31:10.000Z" },
+  ]) assert.equal(justFinished(snap(job), snap({ ...done, ...invalid })), false);
 });
 
 test("polling falls back when idle or disconnected", () => {

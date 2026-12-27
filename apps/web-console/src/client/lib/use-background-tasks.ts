@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { ApiError, fetchBackgroundTasks, TASK_WAKE, type UpdateState } from "./api.ts";
-import { active, desktopUpdateTask, pollDelay, type BackgroundSnapshot, type Task } from "./background-tasks.ts";
+import { active, desktopUpdateTask, justFinished, pollDelay, type BackgroundSnapshot, type Task } from "./background-tasks.ts";
 
 type Source = "main" | "companion" | "web";
-type Status = { snapshot?: BackgroundSnapshot; error?: "denied" | "unsupported" | "offline"; refreshing?: boolean };
+type Status = { snapshot?: BackgroundSnapshot; error?: "denied" | "unsupported" | "offline"; refreshing?: boolean; finished?: boolean };
 
 // The native updater is already polled by the workbench. Mirror only an
 // allowlisted phase and quantities, never the host response or task list.
@@ -68,6 +68,13 @@ export function useBackgroundTasks(enabled: boolean, open: boolean, source: Sour
       return;
     }
     let timer: number | undefined;
+    let finishTimer: number | undefined;
+    let previousSnapshot: BackgroundSnapshot | undefined;
+    function clearFinish() {
+      window.clearTimeout(finishTimer);
+      finishTimer = undefined;
+      previousSnapshot = undefined;
+    }
     let scheduled = Infinity;
     let current: AbortController | undefined;
     let last = 0;
@@ -103,10 +110,20 @@ export function useBackgroundTasks(enabled: boolean, open: boolean, source: Sour
         failures = 0;
         paused = false;
         running = snapshot.tasks.some(active);
-        setStatus({ snapshot });
+        if (running || snapshot.unavailable.length || snapshot.tasks.some(t => t.state !== "completed" || t.issue)) {
+          clearFinish();
+        } else if (justFinished(previousSnapshot, snapshot)) {
+          finishTimer = window.setTimeout(() => {
+            finishTimer = undefined;
+            setStatus(previous => previous.finished ? { ...previous, finished: false } : previous);
+          }, 4_000);
+        }
+        previousSnapshot = snapshot;
+        setStatus({ snapshot, finished: finishTimer !== undefined });
       } catch (err) {
         if (current !== controller) return;
         failures++;
+        clearFinish();
         const http = err instanceof ApiError ? err.status : 0;
         paused = http === 401 || http === 403 || http === 404;
         // Never show an old owner's snapshot after the session expires.
@@ -124,6 +141,7 @@ export function useBackgroundTasks(enabled: boolean, open: boolean, source: Sour
 
     function stop() {
       window.clearTimeout(timer);
+      clearFinish();
       scheduled = Infinity;
       current?.abort();
       current = undefined;
@@ -131,7 +149,8 @@ export function useBackgroundTasks(enabled: boolean, open: boolean, source: Sour
     function visible() {
       if (document.hidden) {
         stop();
-        setStatus(previous => previous.refreshing ? { ...previous, refreshing: false } : previous);
+        setStatus(previous => previous.refreshing || previous.finished
+          ? { ...previous, refreshing: false, finished: false } : previous);
       } else if (!current) schedule(0);
     }
     function wake() {

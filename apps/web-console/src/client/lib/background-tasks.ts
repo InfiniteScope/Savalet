@@ -186,3 +186,20 @@ export function pollDelay(running: boolean, open: boolean, failures: number) {
   if (failures) return Math.min(60_000, 5_000 * 2 ** Math.min(failures - 1, 4));
   return open || running ? 2_500 : 15_000;
 }
+
+// A disappearing row may have been cancelled, expired or superseded by
+// another server process. Only a matching terminal receipt closes the arc.
+export function justFinished(previous: BackgroundSnapshot | undefined, current: BackgroundSnapshot) {
+  if (!previous || previous.unavailable.length || current.unavailable.length ||
+      current.tasks.some(task => displayState(task) !== "completed")) return false;
+  const pending = previous.tasks.filter(active);
+  if (!pending.length) return false;
+  const receipts = new Map(current.tasks.map(row => [row.id, row]));
+  return pending.every(task => {
+    const done = receipts.get(task.id);
+    return done && done.kind === task.kind && done.started_at && done.started_at === task.started_at && done.finished_at &&
+      Date.parse(done.started_at) <= Date.parse(done.finished_at) &&
+      Date.parse(done.finished_at) <= Date.parse(current.observed_at) &&
+      (!done.progress || done.progress.done === done.progress.total);
+  });
+}

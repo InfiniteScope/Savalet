@@ -235,9 +235,11 @@ def exercise(browser, lang, theme, size, width, desktop, capture=False, live=Fal
             assert any(task["kind"] == "chat" and task["state"] == "running" for task in data["tasks"]), data
             expect(panel).to_contain_text("已完成", timeout=8500)
             expect(panel.locator(".sv-task-idle")).to_be_visible()
-            expect(trigger.locator(".sv-task-ring.is-idle")).to_be_attached()
+            expect(trigger.locator(".sv-task-done")).to_be_attached()
+            expect(trigger.locator(".sv-task-arc")).to_have_attribute("stroke-dasharray", "100 100")
             expect(page.get_by_text("Local synthetic response", exact=True).first).to_be_visible()
             save(page, "completed")
+            expect(trigger.locator(".sv-task-ring.is-idle")).to_be_attached(timeout=5500)
             assert calls and not page.evaluate("violations") and not errors, errors
             ctx.unroute_all(behavior="wait")
             print("PASS authenticated live aggregate", panel.inner_text(), flush=True)
@@ -273,12 +275,21 @@ def exercise(browser, lang, theme, size, width, desktop, capture=False, live=Fal
             assert trigger.locator(".sv-task-arc").evaluate("e=>getComputedStyle(e).animationName") == "none"
         check_layout(page)
         save(page, "main")
-        current = snapshot([row("warm", "tool_catalog", completed=32, total=128, unit="items")])
+        start_time = datetime.now(timezone.utc).isoformat()
+        current = snapshot([row("warm", "tool_catalog", completed=32, total=128, unit="items", started_at=start_time)])
         refresh.click()
         expect(panel).to_contain_text("Preparing tool catalog" if en else "准备工具目录")
         expect(trigger.locator(".sv-task-arc")).to_have_attribute("stroke-dasharray", "25 100")
         check_layout(page)
         save(page, "catalog")
+        current = snapshot([row("warm", "tool_catalog", "completed", 128, 128, "items",
+                                started_at=start_time, finished_at=datetime.now(timezone.utc).isoformat())])
+        refresh.click()
+        expect(trigger.locator(".sv-task-done")).to_have_count(1)
+        expect(trigger).to_have_attribute("title", re.compile("Completed" if en else "已完成"))
+        expect(trigger.locator(".sv-task-arc")).to_have_attribute("stroke-dasharray", "100 100")
+        check_layout(page)
+        save(page, "complete-check")
         current = snapshot([row("a", "embedding", "failed", 5, 5, issue="incomplete_vectors"),
                             row("b", "indexing", "failed", 6, 6, issue="failed_files"),
                             row("c", "import", "completed", 2, 3),
@@ -288,6 +299,7 @@ def exercise(browser, lang, theme, size, width, desktop, capture=False, live=Fal
         expect(panel.locator(".sv-task-title .is-partial")).to_have_text(
             ["Partial", "Incomplete", "Incomplete"] if en else ["部分完成", "未全部完成", "未全部完成"])
         expect(panel.locator(".sv-task-title .is-failed")).to_have_text("Failed" if en else "失败")
+        expect(trigger.locator(".sv-task-done")).to_have_count(0)
         check_layout(page)
         if desktop:
             save(page, "partial")
@@ -297,6 +309,7 @@ def exercise(browser, lang, theme, size, width, desktop, capture=False, live=Fal
                                 current_progress=dict(done=40, total=100, unit="chunks"))])
         trigger.click()
         expect(trigger.locator(".sv-task-arc")).to_have_attribute("stroke-dasharray", "40 100")
+        expect(trigger.locator(".sv-task-done")).to_have_count(0)
         if desktop:
             save(page, "single")
         current = snapshot([row("active", "migration", completed=2, total=8), row("queued", "import", "queued", 0, 2)])

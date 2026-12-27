@@ -9,8 +9,8 @@ import "./BackgroundTasks.css";
 type Status = ReturnType<typeof useBackgroundTasks>;
 type Placement = "main" | "pill" | "mini";
 
-function Ring({ fraction, running, count, alert, quiet = false }: {
-  fraction?: number; running: boolean; count?: number; alert?: boolean; quiet?: boolean;
+function Ring({ fraction, running, count, alert, quiet = false, finished }: {
+  fraction?: number; running: boolean; count?: number; alert?: boolean; quiet?: boolean; finished?: boolean;
 }) {
   const unknown = running && fraction === undefined;
   const style = !running ? "idle" : unknown && !quiet ? "moving" : "active";
@@ -21,7 +21,9 @@ function Ring({ fraction, running, count, alert, quiet = false }: {
       strokeDasharray={(unknown ? 24 : fraction! * 100) + " 100"}/>}
     {running && fraction === 0 && <circle cx="12" cy="2.5" r="1.5" fill="currentColor"/>}
     {quiet && unknown && <path stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" d="M7 12h.1m4.9 0h.1m4.9 0h.1"/>}
-    {alert ? <path className="sv-task-alert" stroke="currentColor" strokeWidth="2" strokeLinecap="round" d="M12 8v4.5m0 3v.1"/>
+    {finished ? <path className="sv-task-done" stroke="currentColor" strokeWidth="2" strokeLinecap="round"
+      strokeLinejoin="round" fill="none" d="M7.5 12.5l3 3 6-7"/> :
+      alert ? <path className="sv-task-alert" stroke="currentColor" strokeWidth="2" strokeLinecap="round" d="M12 8v4.5m0 3v.1"/>
       : count !== undefined && (count > 1 || (count === 1 && fraction === 0)) &&
         <text x="12" y="15.3" fill="currentColor" textAnchor="middle">{count > 99 ? "+" : count}</text>}
   </svg>;
@@ -106,6 +108,7 @@ export function TaskControl({ status, en, placement, open, onOpen, onDismiss, sh
   const recent = tasks.filter(row => !active(row));
   const count = pending.length;
   const failure = recent.some(task => displayState(task) !== "completed");
+  const finished = status.finished && !shellOffline && !warning && !failure && !count;
   const single = count === 1 ? pending[0] : undefined;
   const activity = single ? [
     taskTitle(single, en), (single.state === "queued" || !single.progress) && stateLabel(single, en),
@@ -120,6 +123,7 @@ export function TaskControl({ status, en, placement, open, onOpen, onDismiss, sh
     : warning ? partial
     : !snapshot ? en ? "Checking…" : "正在读取…"
     : failure ? en ? "Recent task incomplete" : "最近有任务未完成"
+    : finished ? en ? "Completed" : "已完成"
     : en ? "Idle" : "空闲");
   const alert = !!warning || shellOffline || (!count && failure);
   const visible = open && placement !== "pill";
@@ -158,7 +162,8 @@ export function TaskControl({ status, en, placement, open, onOpen, onDismiss, sh
       aria-haspopup="dialog" aria-controls={visible ? id : undefined}
       className={"sv-task-toggle is-" + placement + (placement === "main" ? " v2-icon-btn" : "") + (visible ? " active" : "")}
       aria-busy={open && !visible} onClick={visible ? back : open ? undefined : onOpen}>
-      <Ring running={!!count} fraction={ringFraction(pending)} count={count} alert={alert}/>
+      <Ring running={!!count || !!finished} fraction={finished ? 1 : ringFraction(pending)}
+        count={count} alert={alert} finished={finished}/>
     </button>
     {visible && createPortal(<div className={"sv-task-popover is-" + placement} role="dialog" aria-label={title} tabIndex={-1}
       ref={panel} id={id} onKeyDown={event => {
