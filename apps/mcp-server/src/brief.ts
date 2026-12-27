@@ -1,5 +1,6 @@
 import { APPROXIMATE_MATCH_NOTE, IpcClientError, ipcDenialCode, needsCoverage, orderEvidence, searchForCoverage, selectCoverage } from "@savalet/contracts";
 import { randomUUID } from "node:crypto";
+import { layoutBriefExcerpts } from "./brief-excerpts.ts";
 import { findDocumentSeries, hasHistoryQualifier, wantsSeriesOutline } from "./document-series.ts";
 import { roleForScopes } from "./access.ts";
 import {
@@ -573,48 +574,53 @@ export async function buildContextBrief(
   rendered += "\n## 关键证据片段\n";
 
   const remaining = Math.max(0, maxChars - rendered.length);
+  const sharedScope = hits.length > 1 && hits.every(hit => hit.visibility === hits[0]!.visibility)
+    ? hits[0]!.visibility : undefined;
   const sections = distinctEvidenceWindows(hits).map(evidence => {
     const locator = sanitizeLocator(evidence.locator);
     const evidenceId = shortText(evidence.evidence_id, 128);
     const title = shortText(evidence.title, MAX_EVIDENCE_TITLE_CHARS) || evidenceId;
     const score =
       typeof evidence.score === "number" && Number.isFinite(evidence.score) ? evidence.score : null;
-    const meta = `doc_id=${shortText(evidence.doc_id, 128)} · ${locatorLabel(locator)} · ${evidence.visibility}${
-      score !== null ? ` · score=${score.toFixed(2)}` : ""
-    }`;
-    const heading = `\n### [${evidenceId}] ${title}\n${meta}\n`;
+    const docId = shortText(evidence.doc_id, 128);
+    const citation = `doc_id=${docId} · ${locatorLabel(locator)}`;
+    const scope = " · " + evidence.visibility;
+    const rank = score !== null ? ` · score=${score.toFixed(2)}` : "";
+    const heading = `\n### [${evidenceId}] ${title}\n${citation}${scope}${rank}\n`;
+    const name = locator.path?.split(/[\\/]/u).at(-1);
+    const repeated = title === evidenceId || title === name || title === name?.replace(/\.[^.]+$/u, "");
+    // Keep the score and title in structuredContent. When pressed for space
+    // do not repeat the file name or render a ranking score in the citation.
+    const compact = `\n### [${evidenceId}]${repeated ? "" : " " + title}\n${citation}${sharedScope ? "" : scope}\n`;
     const plain = evidence.context_before || evidence.context_after
       ? undefined : redactText(evidence.text).replace(/\r\n/g, "\n").trim();
-    return { evidence, locator, evidenceId, title, score, heading, plain };
+    return { evidence, locator, evidenceId, docId, title, score, heading, compact, plain };
   });
-  // Allocate only as much as each passage can use. Redistribute unused shares
-  // before clipping anything. Prefer the lead hit for a single fact, but give
-  // multi-source answers and series outlines an even split.
-  const budgets = sections.map(() => 0);
-  let available = Math.max(0, remaining - sections.reduce((sum, s) => sum + s.heading.length + 1, 0));
-  const demands = sections.map((s, index) => ({
-    index, weight: shortLookup && index === 0 ? 2 : 1,
-    length: Math.min(MAX_EVIDENCE_EXCERPT_CHARS, s.plain?.length ?? MAX_EVIDENCE_EXCERPT_CHARS),
-  })).sort((a, b) => a.length / a.weight - b.length / b.weight);
-  let weight = demands.reduce((sum, s) => sum + s.weight, 0);
-  for (const demand of demands) {
-    const allocation = Math.min(demand.length, Math.floor(available * demand.weight / weight));
-    budgets[demand.index] = allocation;
-    available -= allocation;
-    weight -= demand.weight;
-  }
+  const available = Math.max(0, remaining - sections.reduce((sum, s) => sum + s.heading.length + 1, 0));
+  const scopeNote = sharedScope ? `以下片段的作用域：${sharedScope}\n` : "";
+  const compactSpace = remaining - scopeNote.length - sections.reduce((sum, s) => sum + s.compact.length + 1, 0);
+  const compact = request.max_chars === undefined && compactSpace > available && available < sections.reduce(
+    (sum, s) => sum + Math.min(s.plain?.length ?? MAX_EVIDENCE_EXCERPT_CHARS, MAX_EVIDENCE_EXCERPT_CHARS), 0,
+  );
+  if (compact) rendered += scopeNote;
+  const layouts = layoutBriefExcerpts(
+    sections.map(s => s.plain), available, MAX_EVIDENCE_EXCERPT_CHARS, shortLookup,
+    query, compact ? compactSpace : available,
+  );
   const summaries: EvidenceSummary[] = [];
   for (const [index, section] of sections.entries()) {
-    const { evidence, locator, evidenceId, title, score, heading, plain } = section;
-    const bodyBudget = budgets[index]!;
-    const body = plain === undefined || plain.length > bodyBudget
-      ? evidenceWindow(evidence, query, bodyBudget) : { text: plain, truncated: false };
+    const { evidence, locator, evidenceId, title, score, plain } = section;
+    const heading = compact ? section.compact : section.heading;
+    const { budget, excerpt } = layouts[index]!;
+    const body = excerpt !== undefined ? { text: excerpt, truncated: true }
+      : plain === undefined || plain.length > budget
+        ? evidenceWindow(evidence, query, budget) : { text: plain, truncated: false };
     if (body.truncated) truncated = true;
     rendered += `${heading}${body.text}\n`;
 
     summaries.push({
       evidence_id: evidenceId,
-      doc_id: shortText(evidence.doc_id, 128),
+      doc_id: section.docId,
       source_type: evidence.source_type as EvidenceSourceType,
       title,
       excerpt: body.text,
