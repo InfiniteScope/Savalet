@@ -21,6 +21,7 @@ import { lstat, readdir } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createAgentLearning } from "./agent-learning.ts";
+import { BackgroundTasks } from "./background-tasks.ts";
 import { profileQueue } from "./profile-scheduler.ts";
 import { homedir, platform, release, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -149,6 +150,7 @@ import {
   deriveSessionSecret,
   isHttpsRequest,
   isSameOriginStateChange,
+  isSameOriginRequest,
   isSessionRevoked,
   issueSessionCookie,
   readSessionToken,
@@ -717,7 +719,7 @@ function hasProxyHeaders(req: IncomingMessage): boolean {
 // A bearer token authenticates the owner, not the device. Local extension
 // management and dispatch also require a direct request to the loopback host.
 function isLocalExtensionRequest(req: IncomingMessage): boolean {
-  return isDirectLoopback(req) && !hasProxyHeaders(req) && isSameOriginStateChange(req) &&
+  return isDirectLoopback(req) && !hasProxyHeaders(req) && isSameOriginRequest(req) &&
     /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i.test(req.headers.host ?? "") &&
     !["via", "cf-connecting-ip", "true-client-ip", "x-original-host"].some(name => Object.hasOwn(req.headers, name));
 }
@@ -1238,14 +1240,16 @@ export async function createSavaletServer(
     data_dir: resolvedDataDir, storage_path: options.chat_feedback_path, now: clock,
   });
   const isIsolatedTestDataDir = isNodeTest && !insideTestDirectory(resolvedDataDir, sysTmp);
+  const background = new BackgroundTasks(options.ipc, now);
   const extensions = deployment.mode === "local" && !isIsolatedTestDataDir
     ? new ExtensionStore(resolvedDataDir, { home: options.agent_home_dir, env }) : undefined;
   const offline = deployment.mode === "local" && !isIsolatedTestDataDir
-    ? new OfflineTranslation(resolvedDataDir, config.web_tools) : undefined;
+    ? new OfflineTranslation(resolvedDataDir, config.web_tools, { background }) : undefined;
   let discovery: Discovery | undefined;
   if (deployment.mode === "local") {
     try {
-      discovery = new Discovery(config.web_tools, isIsolatedTestDataDir ? undefined : join(resolvedDataDir, "discovery.json"));
+      discovery = new Discovery(config.web_tools, isIsolatedTestDataDir ? undefined : join(resolvedDataDir, "discovery.json"),
+        undefined, undefined, background);
     } catch {
       console.warn("[discovery] Cannot load discovery.json, keeping original data");
     }
@@ -1485,7 +1489,7 @@ export async function createSavaletServer(
     }
 
     const epoch = learningEpoch;
-    const work = (async () => {
+    const work = background.run("profile", async () => {
       const privateWorkspaces = conversationsOnly ? [] : config.workspaces.filter(
         (ws) =>
           !ws.visibility.startsWith("blog-public") &&
@@ -1636,7 +1640,7 @@ export async function createSavaletServer(
         scanned_sessions: conversations.length,
         mode: synthMode,
       };
-    })();
+    });
 
     if (!conversationsOnly) profileSyncInFlight = work;
     trackProfileJob(work);
@@ -1749,7 +1753,7 @@ export async function createSavaletServer(
         },
         dataDir: resolvedDataDir, home: options.agent_home_dir ?? homedir(), now,
         enabled: isAutoProfileSyncEnabled, context: () => ownerContext({}, ""),
-        service: services.profile_user, audit: activeAudit, track: trackProfileJob,
+        service: services.profile_user, audit: activeAudit, track: trackProfileJob, background,
       })
     : undefined;
   registerWebToolsOnRuntime(runtime.tools, services.web_tools);
@@ -2485,10 +2489,10 @@ export async function createSavaletServer(
         });
         let projection = await sessionStore.projectContext(ctx.session_id, message);
         if (projection.stats.needs_compaction) {
-          const compacted = await sessionStore.compactSession(ctx.session_id, {
+          const compacted = await background.run("compression", () => sessionStore.compactSession(ctx.session_id, {
             mode: "auto",
             ...(llm ? { llm } : {}),
-          });
+          }));
           if (compacted.compacted && compacted.checkpoint) {
             // Validation may still return a non-stream response. Writing here
             // would commit implicit HTTP headers before startSse.
@@ -2940,9 +2944,15 @@ export async function createSavaletServer(
       }, 15_000);
       sseKeepaliveTimer.unref?.();
     }
+    const activity = owner && deployment.mode === "local"
+      ? background.start(interactionMode === "work" ? "work" : "chat") : undefined;
+    // Do not report completion before readback/rollback, or if the client
+    // still needs to authorize a proposed change.
+    if (activity) res.once("close", () => activity.finish(res.writableFinished ? "failed" : "discard"));
     try {
       answer = await handler(ctx, turnDeps);
     } catch (error) {
+      activity?.finish(turnAbort.signal.aborted ? "discard" : "failed");
       stopSseKeepalive();
       if (task) await serializeWorkspaceMutation(() => work.finish(task!, ctx, permissionMode === "auto_write", "INTERNAL_ERROR"));
       const reasonCode =
@@ -2979,9 +2989,9 @@ export async function createSavaletServer(
         [LOCAL_NOTES_TOOL_NAME, RESEARCH_PATCH_TOOL, LOCAL_PATCH_TOOL].includes(item.tool_name))) {
       task = await serializeWorkspaceMutation(startWork);
     }
+    const failure = orchestrationFailed ? "ORCHESTRATOR_ERROR" : answer.warnings.find(code =>
+      /^(?:LLM_ERROR|WORK_INTERRUPTED|BUDGET_EXHAUSTED|WRITE_READBACK_MISMATCH|TOOL_FAILED_REPEATED|TOOL_DENIED_REPEATED|EMPTY_MODEL_RESPONSE|ABORTED|NO_WRITE_RECEIPT|TOOL_ARGS_INVALID:unstructured|WORK_WRITE_FAILED|WORK_INCOMPLETE|LLM_GATEWAY_NOT_CONFIGURED)/.test(code));
     if (task) {
-      const failure = orchestrationFailed ? "ORCHESTRATOR_ERROR" : answer.warnings.find(code =>
-        /^(?:LLM_ERROR|WORK_INTERRUPTED|BUDGET_EXHAUSTED|WRITE_READBACK_MISMATCH|TOOL_FAILED_REPEATED|TOOL_DENIED_REPEATED|EMPTY_MODEL_RESPONSE|ABORTED|NO_WRITE_RECEIPT|TOOL_ARGS_INVALID:unstructured|WORK_WRITE_FAILED|WORK_INCOMPLETE|LLM_GATEWAY_NOT_CONFIGURED)/.test(code));
       const state = await serializeWorkspaceMutation(() =>
         work.finish(task!, ctx, permissionMode === "auto_write", disconnected() ? "ABORTED" : failure, rawApprovals.length > 0,
           answer.warnings.includes("WORK_REVIEW_PENDING")));
@@ -3089,6 +3099,9 @@ export async function createSavaletServer(
       res.end();
       return;
     }
+    const incomplete = failure || answer.warnings.some(code =>
+      ["WORK_ROLLED_BACK", "WORK_CONFLICT", "WORK_TEST_EDIT_PENDING", "TESTS_PENDING"].includes(code));
+    activity?.finish(incomplete ? "failed" : approvals.length ? "discard" : "completed");
     const modeFields = {
       ...(task ? { work_task: work.view(task) } : {}),
       interaction_mode: answer.interaction_mode ?? interactionMode,
@@ -4099,6 +4112,11 @@ export async function createSavaletServer(
   async function handleAdminRequest(
     req: IncomingMessage, res: ServerResponse, url: URL, path: string,
   ): Promise<void> {
+    if (path === "/api/admin/background-tasks") {
+      if (deployment.mode !== "local" || !isLocalExtensionRequest(req)) return sendFailure(res, 403, "LOCAL_ONLY");
+      if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
+      return sendJson(res, 200, await background.snapshot());
+    }
     if (path === "/api/admin/agent-learning") {
       if (!agentLearning || !isLocalExtensionRequest(req)) return sendFailure(res, 403, "LOCAL_ONLY");
       if (req.method === "GET") return sendJson(res, 200, agentLearning.status());
@@ -4275,15 +4293,18 @@ export async function createSavaletServer(
           const abort = new AbortController();
           const cancel = () => abort.abort();
           res.once("close", cancel);
+          const activity = background.start(translating ? "translation" : "discovery");
           try {
             const result = translating
               ? await discovery.translate(body.value.id, gateway, abort.signal)
               : await discovery.summarize(body.value.id, gateway, body.value.en === true, abort.signal);
+            activity.finish(result ? "completed" : "discard");
             if (!result) return sendFailure(res, 404, "ARTICLE_NOT_FOUND");
             return sendJson(res, 200, result);
           } catch (error) {
-            if (abort.signal.aborted) return;
             const busy = translating ? "TRANSLATION_BUSY" : "SUMMARY_BUSY";
+            activity.finish(abort.signal.aborted || (error instanceof Error && error.message === busy) ? "discard" : "failed");
+            if (abort.signal.aborted) return;
             if (error instanceof Error && error.message === busy) return sendFailure(res, 409, busy);
             return sendFailure(res, 502, translating ? "TRANSLATION_FAILED" : "ARTICLE_SUMMARY_FAILED");
           } finally { res.off("close", cancel); }
@@ -4419,7 +4440,7 @@ export async function createSavaletServer(
         }
       }
       const { approval_id: _id, ...params } = body.value;
-      const result = await executeApprovedVerification(ctx, options.ipc, {
+      const result = await background.run("verification", () => executeApprovedVerification(ctx, options.ipc, {
         ...(params as unknown as VerifierRunParams),
         ...(boundApproval?.expected_sha256 ? { expected_sha256: boundApproval.expected_sha256 } : {}),
         confirmed_by: ctx.viewer.user_id,
@@ -4429,7 +4450,7 @@ export async function createSavaletServer(
         resolve_workspace: (id) => resolveVerifierWorkspace(config, cwd, id),
         still_enabled: () => runtime.plugin_host.isEnabled(DESKTOP_VERIFIER_PLUGIN_ID),
         audit: activeAudit,
-      });
+      }), value => value.status === "success");
       emitLog(result.status === "success" ? "info" : "warn", "verification_confirmed", "受控脚本验证确认结果", {
         ...result.audit, status: result.status, reason_code: result.reason_code,
         exit_code: result.exit_code, timed_out: result.timed_out, duration_ms: result.duration_ms,
@@ -6682,11 +6703,11 @@ export async function createSavaletServer(
       if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
       const sessionId = decodeURIComponent(sessionCompactMatch[1] ?? "");
       try {
-        const result = await sessionStore.compactSession(sessionId, {
+        const result = await background.run("compression", () => sessionStore.compactSession(sessionId, {
           mode: "manual",
           ...(llm ? { llm } : {}),
           force: true,
-        });
+        }));
         sendJson(res, 200, {
           compacted: result.compacted,
           ...(result.reason ? { reason: result.reason } : {}),

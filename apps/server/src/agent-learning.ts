@@ -13,6 +13,7 @@ import {
 } from "@savalet/profile-user";
 import { historyLocation } from "./agent-history-locations.mjs";
 import { watchHistory } from "./agent-history-watch.ts";
+import type { Activity, BackgroundTasks } from "./background-tasks.ts";
 import { createReviewStore, type BehaviorScope } from "./agent-review-store.ts";
 import { readText, writeAtomic } from "./transfer-snapshot.ts";
 
@@ -46,6 +47,7 @@ type Options = {
   locationEnv?: Record<string, string | undefined>;
   hostWatch?: (clients: readonly string[]) => void;
   model?: () => Model | undefined;
+  background?: BackgroundTasks;
   track: (job: Promise<unknown>) => void;
 };
 
@@ -273,9 +275,10 @@ export function createAgentLearning(options: Options) {
       if (close) watches.set(id, close);
     }
   }
-  function checkSources(changes?: Changes, deep = false) {
+  function checkSources(changes?: Changes, deep = false, task?: Activity) {
     const sources = [...consent].filter(([client]) => readable(client) && (!changes || changes.has(client)))
       .map(([client, state]) => ({ client, since: state.since, prior: ready.has(client) ? undefined : fingerprints.get(client), paths: changes?.get(client), deep: deep && client === "codex" }));
+    task?.progress(0, sources.length, "clients");
     return new Promise<Map<Client, Result>>((resolve, reject) => {
       const messages = new Map<Client, Result>();
       clearTimeout(idle);
@@ -291,7 +294,10 @@ export function createAgentLearning(options: Options) {
       const exit = () => { finish(false); resolve(messages); };
       const message = (value: Result & { done?: boolean }) => {
         if (value.done) { finish(true); resolve(messages); }
-        else if (isClient(value.client)) messages.set(value.client, value);
+        else if (isClient(value.client)) {
+          messages.set(value.client, value);
+          task?.progress(messages.size, sources.length, "clients");
+        }
       };
       function finish(keep: boolean) {
         clearTimeout(timeout);
@@ -321,7 +327,11 @@ export function createAgentLearning(options: Options) {
     const guard = deep ? setInterval(() => {
       if (current === version) authorized();
     }, 500) : undefined;
-    const records = await checkSources(changes, deep).catch(() => new Map<Client, Result>()).finally(() => clearInterval(guard));
+    const read = options.background?.start("agent_learning");
+    const records = await checkSources(changes, deep, read).catch(() => new Map<Client, Result>()).finally(() => clearInterval(guard));
+    const incomplete = [...consent.keys()].some(client => readable(client) && (!changes || changes.has(client))
+      && (!records.has(client) || records.get(client)?.error === "unavailable"));
+    read?.finish(!valid() ? "discard" : incomplete ? "failed" : "completed");
     if (!valid() || !authorized()) return;
     for (const [client, state] of consent) {
       if (!valid()) return;
@@ -408,6 +418,8 @@ export function createAgentLearning(options: Options) {
             flush.delete(client);
             const request = controller = new AbortController();
             const guard = setInterval(() => { if (!canSend()) request.abort(); }, 350);
+            const task = options.background?.start("agent_review");
+            let reviewed = false;
             try {
               const result = await reviewHistory(data.sessions, {
                 mode: review.mode, model: model.gateway, signal: request.signal, authorized: canSend,
@@ -424,10 +436,15 @@ export function createAgentLearning(options: Options) {
               memory = result.memory;
               check.pending_messages = result.pending;
               check.model_error = result.error;
+              reviewed = !result.error || result.error === "limited" || result.error === "rejected";
               if (result.error === "limited" && !deep) scheduleReview(client);
               if (!result.error || result.error === "limited" || result.error === "rejected") candidates = result.drafts;
               else candidates = [...result.drafts, ...fallback()];
-            } finally { clearInterval(guard); controller = undefined; }
+            } finally {
+              task?.finish(request.signal.aborted || !valid() ? "discard" : reviewed ? "completed" : "failed");
+              clearInterval(guard);
+              controller = undefined;
+            }
           }
         } else candidates = fallback();
         if (!valid() || !authorized()) return;

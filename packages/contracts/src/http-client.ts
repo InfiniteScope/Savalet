@@ -10,6 +10,7 @@ import type {
   ChangesRecentParams,
   ChangesRecentResult,
   HealthResult,
+  IndexActivity,
   IndexConfigureParams,
   IndexConfigureResult,
   IndexSearchParams,
@@ -403,6 +404,28 @@ export function createHttpSavaletdClient(
       return request<HealthResult>("system.health", {});
     },
 
+    async indexActivity(): Promise<IndexActivity> {
+      const snapshot = await request<IndexActivity>("index.activity", {}, Math.min(1_500, timeoutMs));
+      const malformed = () => new IpcClientError("IPC_PROTOCOL_ERROR", "index.activity 返回的进度无效");
+      if (!Array.isArray(snapshot?.jobs)) throw malformed();
+      const ids = new Set<number>();
+      const time = (value: string) => typeof value === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(value)
+        && Number.isFinite(Date.parse(value));
+      return { jobs: snapshot.jobs.map(row => {
+        if (!row || typeof row !== "object") throw malformed();
+        const { id, started_at, finished_at, files_done, files_total, embedding, chunks_done, chunks_total, issue } = row;
+        if (![id, files_done, files_total, chunks_done, chunks_total].every(n => Number.isSafeInteger(n) && n >= 0)
+          || id === 0 || ids.has(id) || !time(started_at) || (finished_at !== undefined && !time(finished_at))
+          || typeof embedding !== "boolean" || files_done > files_total || chunks_done > chunks_total
+          || (!embedding && chunks_total > 0) || (issue !== undefined && issue !== "failed_files" && issue !== "incomplete_vectors")) {
+          throw malformed();
+        }
+        ids.add(id);
+        return { id, started_at, files_done, files_total, embedding, chunks_done, chunks_total,
+          ...(finished_at && { finished_at }), ...(issue && { issue }) };
+      }) };
+    },
+
     async scanWorkspace(params: WorkspaceScanParams): Promise<WorkspaceScanResult> {
       return request<WorkspaceScanResult>("workspace.scan", params, scanTimeoutMs);
     },
@@ -430,7 +453,11 @@ export function createHttpSavaletdClient(
 
     async listCatalog(params: CatalogListParams): Promise<CatalogListResult> {
       const result = await request<CatalogListResult>("catalog.list", params);
-      const files = Array.isArray(result.files) ? result.files : [];
+      if (!Array.isArray(result?.files) || !result.files.every(file => isRecord(file) &&
+        typeof file.visibility === "string" && typeof file.workspace_id === "string")) {
+        throw new IpcClientError("IPC_PROTOCOL_ERROR", "catalog.list 响应中的 files 无效");
+      }
+      const files = result.files;
       const scopes = normalizeVisibleScopes(params.visible_scopes);
       const filtered = filterByVisibleScopes(files, scopes)
         .filter(file => params.workspace_id === undefined || file.workspace_id === params.workspace_id);
@@ -445,7 +472,11 @@ export function createHttpSavaletdClient(
 
     async recentChanges(params: ChangesRecentParams): Promise<ChangesRecentResult> {
       const result = await request<ChangesRecentResult>("changes.recent", params);
-      const changes = Array.isArray(result.changes) ? result.changes : [];
+      if (!Array.isArray(result?.changes) || !result.changes.every(row => isRecord(row) &&
+        typeof row.visibility === "string" && typeof row.workspace_id === "string")) {
+        throw new IpcClientError("IPC_PROTOCOL_ERROR", "changes.recent 响应中的 changes 无效");
+      }
+      const changes = result.changes;
       const scoped = filterByVisibleScopes(changes, normalizeVisibleScopes(params.visible_scopes))
         .filter(c => !params.workspace_id || c.workspace_id === params.workspace_id);
       return {
@@ -458,9 +489,14 @@ export function createHttpSavaletdClient(
 
     async searchIndex(params: IndexSearchParams): Promise<IndexSearchResult> {
       const result = await request<IndexSearchResult>("index.search", params);
-      const hits = Array.isArray(result.hits) ? result.hits : [];
+      if (!Array.isArray(result?.hits) || !result.hits.every(hit => isRecord(hit) &&
+        typeof hit.visibility === "string" && typeof hit.doc_id === "string" && typeof hit.evidence_id === "string"
+        && typeof hit.text === "string" && isRecord(hit.locator))) {
+        throw new IpcClientError("IPC_PROTOCOL_ERROR", "index.search 响应中的 hits 无效");
+      }
       return {
-        hits: filterByVisibleScopes(hits, normalizeVisibleScopes(params.visible_scopes)),
+        hits: filterByVisibleScopes(result.hits, normalizeVisibleScopes(params.visible_scopes))
+          .filter(hit => params.workspace_id === undefined || hit.locator.workspace_id === params.workspace_id),
         ...(result.diagnostics ? { diagnostics: result.diagnostics } : {}),
       };
     },

@@ -67,7 +67,10 @@ function manageExtension(server, port) {
       }
     }, idleMs);
   };
-  server.prependListener("request", (_req, res) => {
+  server.prependListener("request", (req, res) => {
+    // Polling from the progress ring should not extend the supervised
+    // service's idle lease.
+    if (req.method === "GET" && req.url === "/api/admin/background-tasks") return;
     active++;
     clearTimeout(timer);
     res.once("close", () => { active--; reset(); });

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, mkdirSync } from "node:fs";
 import { writeLocalState } from "./local-state.ts";
+import type { BackgroundTasks } from "./background-tasks.ts";
 import { dirname } from "node:path";
 import { DOMParser } from "@xmldom/xmldom";
 import type { DiscoveryMark, DiscoveryPaper, DiscoverySource, DiscoveryState, UserProfileEntry } from "@savalet/contracts";
@@ -213,7 +214,10 @@ export class Discovery {
     return this.state.sources ?? (this.state.topics.length ? ["arxiv", ...(this.state.blogs ? legacyBlogs : [])] : []);
   }
   private readonly loadBlog: typeof fetchBlogDocument;
-  constructor(config: WebToolsConfig, file?: string, load = fetchArxivFeed, loadBlog = fetchBlogDocument) {
+  private readonly background?: BackgroundTasks;
+  constructor(config: WebToolsConfig, file?: string, load = fetchArxivFeed, loadBlog = fetchBlogDocument,
+    background?: BackgroundTasks) {
+    this.background = background;
     this.loadBlog = loadBlog;
     this.config = config;
     this.file = file;
@@ -363,7 +367,15 @@ export class Discovery {
     while (!this.closed) {
       const due = this.sources.filter(id => !attempted.has(id) && Date.now() - (this.lastFetch.get(id) ?? 0) >= 60_000);
       if (!due.length) return;
-      await this.sync(due);
+      const activity = this.background?.start("discovery");
+      let ok = false;
+      try {
+        await this.sync(due);
+        ok = !due.some(id => id === "arxiv" ? this.state.issue === "unavailable" || this.state.issue === "limited"
+          : this.state.unavailable_sources?.includes(BLOG_FEEDS[id].name));
+      } finally {
+        activity?.finish(this.closed ? "discard" : ok ? "completed" : "failed");
+      }
       for (const id of due) {
         if (this.sources.includes(id)) this.lastFetch.set(id, Date.now());
         attempted.add(id);

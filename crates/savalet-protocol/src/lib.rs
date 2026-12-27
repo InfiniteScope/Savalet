@@ -333,6 +333,35 @@ pub struct HealthResult {
     pub index_queue_depth: u32,
 }
 
+/// Snapshot of work in this daemon only. Contains no workspace or document identifiers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexActivity {
+    pub jobs: Vec<IndexJob>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexJob {
+    pub id: u64,
+    pub started_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    pub files_done: u64,
+    pub files_total: u64,
+    pub embedding: bool,
+    // Chunk counts refer to the current batch, never the whole collection.
+    pub chunks_done: u64,
+    pub chunks_total: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue: Option<IndexJobIssue>,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexJobIssue {
+    FailedFiles,
+    IncompleteVectors,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceScanParams {
     pub workspace_id: String,

@@ -244,6 +244,11 @@ const MUTATING_METHODS: ReadonlySet<string> = new Set(["POST", "PUT", "PATCH", "
 export function isSameOriginStateChange(req: IncomingMessage): boolean {
   const method = String(req.method ?? "GET").toUpperCase();
   if (!MUTATING_METHODS.has(method)) return true;
+  return isSameOriginRequest(req);
+}
+
+/** Local-only reads must reject an explicit foreign browser origin too. */
+export function isSameOriginRequest(req: IncomingMessage): boolean {
   const host = req.headers.host;
   const expectedProtocol: "http:" | "https:" = isHttpsRequest(req) ? "https:" : "http:";
   const origin = req.headers.origin;
@@ -258,7 +263,7 @@ export function isSameOriginStateChange(req: IncomingMessage): boolean {
   if (fetchSite.length > 0 && fetchSite !== "same-origin" && fetchSite !== "none") {
     return false;
   }
-  if (method === "POST") {
+  if (String(req.method).toUpperCase() === "POST") {
     const contentType = String(req.headers["content-type"] ?? "").toLowerCase();
     return contentType.includes("application/json");
   }

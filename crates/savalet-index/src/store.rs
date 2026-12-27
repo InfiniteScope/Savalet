@@ -582,6 +582,17 @@ impl SqliteIndex {
         workspace: &'a WorkspaceRoot,
         files: &'a [FileRecord],
     ) -> impl Iterator<Item = (&'a FileRecord, Result<(), IndexError>)> + 'a {
+        self.index_files_with_progress(workspace, files, |_, _, _| {})
+    }
+
+    /// The callback reports completed chunks, batch size and any gaps. No
+    /// text or vectors leave this layer, and no SQLite lock is held here.
+    pub fn index_files_with_progress<'a>(
+        &'a self,
+        workspace: &'a WorkspaceRoot,
+        files: &'a [FileRecord],
+        mut embedding_progress: impl FnMut(usize, usize, bool) + 'a,
+    ) -> impl Iterator<Item = (&'a FileRecord, Result<(), IndexError>)> + 'a {
         let short_text =
             |f: &FileRecord| f.size_bytes <= SMALL_TEXT_BYTES && !is_rich_document_mime(&f.mime);
         let embedding = self.embedding();
@@ -604,9 +615,12 @@ impl SqliteIndex {
                     .flat_map(|p| p.chunks.iter().take(p.embed_limit).map(|c| c.text.as_str()))
                     .collect();
                 let provider = embedding.provider.as_deref();
-                let vectors = Self::embed_documents(provider, &inputs, || {
-                    self.binding_current(&embedding, Some(&workspace.workspace_id))
-                });
+                let vectors = Self::embed_with_progress(
+                    provider,
+                    &inputs,
+                    || self.binding_current(&embedding, Some(&workspace.workspace_id)),
+                    &mut embedding_progress,
+                );
                 let space = provider
                     .and_then(EmbeddingProvider::space_id)
                     .map(str::to_owned);
@@ -723,17 +737,31 @@ impl SqliteIndex {
         })
     }
 
-    /// 每个输入留一个槽位。仅在提供方未处理拆批时尝试单条，额度错误直接熔断，
-    /// 其余分块仍然建立词法索引。网络调用期间不占用 SQLite 连接。
+    #[cfg(test)]
     fn embed_documents(
         provider: Option<&dyn EmbeddingProvider>,
         texts: &[&str],
+        enabled: impl FnMut() -> bool,
+    ) -> Vec<Option<Vec<f32>>> {
+        Self::embed_with_progress(provider, texts, enabled, |_, _, _| {})
+    }
+
+    /// 每个输入留一个槽位。仅在提供方未处理拆批时尝试单条，额度错误直接熔断，
+    /// 其余分块仍然建立词法索引。网络调用期间不占用 SQLite 连接。
+    fn embed_with_progress(
+        provider: Option<&dyn EmbeddingProvider>,
+        texts: &[&str],
         mut enabled: impl FnMut() -> bool,
+        mut on_progress: impl FnMut(usize, usize, bool),
     ) -> Vec<Option<Vec<f32>>> {
         let mut vectors = vec![None; texts.len()];
         let Some(embedder) = provider else {
             return vectors;
         };
+        if texts.is_empty() {
+            return vectors;
+        }
+        let mut done = 0;
         let mut last_failed = false;
         'batches: for (group, slots) in texts
             .chunks(EMBED_BATCH_SIZE)
@@ -742,6 +770,7 @@ impl SqliteIndex {
             if !enabled() {
                 break;
             }
+            on_progress(done, texts.len(), false);
             match embedder.embed_batch(group) {
                 Ok(batch) if batch.len() == group.len() => {
                     for (slot, vector) in slots.iter_mut().zip(batch) {
@@ -768,7 +797,13 @@ impl SqliteIndex {
                     }
                 }
             }
+            done += slots.iter().filter(|v| v.is_some()).count();
         }
+        // A failed provider may stop in the middle of a batch.
+        if done != texts.len() {
+            done = vectors.iter().filter(|v| v.is_some()).count();
+        }
+        on_progress(done, texts.len(), done != texts.len());
         vectors
     }
 
@@ -2931,11 +2966,14 @@ mod tests {
         let catalog =
             Arc::new(SqliteCatalog::open_in_memory(Arc::new(SecurityPolicy::default())).unwrap());
         let index = SqliteIndex::with_embedding(catalog, Arc::new(OfflineBridge)).unwrap();
-        let result = SqliteIndex::embed_documents(
+        let mut events = Vec::new();
+        let result = SqliteIndex::embed_with_progress(
             index.embedding().provider.as_deref(),
             &["a", "b", "c"],
             || true,
+            |done, total, incomplete| events.push((done, total, incomplete)),
         );
+        assert_eq!(events, vec![(0, 3, false), (0, 3, true)]);
         assert_eq!(result, vec![None; 3]);
     }
 

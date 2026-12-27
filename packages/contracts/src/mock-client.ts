@@ -42,6 +42,7 @@ export function createMockSavaletdClient(dataset: MockDataset = {}): SavaletdCli
   const evidences = dataset.evidences ?? [];
 
   return {
+    async indexActivity() { return { jobs: [] }; },
     async health(): Promise<HealthResult> {
       return {
         version: "0.1.0-mock",

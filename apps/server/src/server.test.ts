@@ -242,6 +242,50 @@ test("profile scenarios are owner-managed and context packs expose labels only f
   assert.doesNotMatch(body.combined_markdown, /个人旅行|皮具缝线|domain:s_/);
 });
 
+test("background activity requires a direct local owner and only reports counters for live work", { timeout: 15_000 }, async t => {
+  let reads = 0, time = Date.now();
+  const ipc = createMockSavaletdClient();
+  ipc.indexActivity = async () => {
+    reads++;
+    return { jobs: [{ id: 96, started_at: new Date(time).toISOString(), files_done: 0, files_total: 1,
+      embedding: true, chunks_done: 128, chunks_total: 250 }] };
+  };
+  const started = Promise.withResolvers<void>(), gate = Promise.withResolvers<void>();
+  const { base } = await startServer(t, { now: () => time, ipc, handler: async () => {
+    started.resolve();
+    await gate.promise;
+    return answer("private answer");
+  } });
+  const url = base + "/api/admin/background-tasks";
+  const headers = { Authorization: "Bearer " + OWNER_TOKEN };
+  assert.ok([401, 403].includes((await fetch(url)).status));
+  for (const extra of [{ "X-Forwarded-For": "127.0.0.1" }, { Via: "proxy" }, { Origin: "https://example.org" }]) {
+    assert.equal((await fetch(url, { headers: { ...headers, ...extra } as Record<string, string> })).status, 403);
+  }
+  assert.equal((await postJson(base, "/api/admin/background-tasks", {}, headers)).status, 405);
+  const remote = await startServer(t, { config: makeConfig(".", { deployment: { mode: "server" } }), ipc });
+  assert.equal((await fetch(remote.base + "/api/admin/background-tasks", { headers })).status, 403);
+  assert.equal(reads, 0);
+  const pending = postJson(base, "/api/chat", { message: "private question" }, headers);
+  try {
+    await started.promise;
+    const response = await fetch(url, { headers });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    const body = await response.json();
+    assert.doesNotMatch(JSON.stringify(body), /private|notes|sender|session|authorization/i);
+    assert.deepEqual(body.tasks.map((row: any) => row.kind).sort(), ["chat", "embedding"]);
+    assert.equal(body.tasks.find((row: any) => row.kind === "embedding").current_progress.done, 128);
+    time += 1000;
+  } finally { gate.resolve(); }
+  assert.equal((await pending).status, 200);
+  const completed = await (await fetch(url, { headers })).json();
+  assert.equal(completed.tasks.find((row: any) => row.kind === "chat").state, "completed");
+  time += 16_000;
+  const later = await (await fetch(url, { headers })).json();
+  assert.equal(later.tasks.some((row: any) => row.kind === "chat"), false);
+});
+
 test("storage transfer requires a local owner and rejects proxy and remote origins", async t => {
   const home = mkdtempSync(join(tmpdir(), "savalet-transfer-access-"));
   const { base } = await startServer(t, {
@@ -1215,7 +1259,10 @@ test("uninstalling public Q&A closes guest access across restarts, reinstall is 
       jsonrpc: "2.0", id: 1, method: "tools/list",
     })).status));
   }
-  const restored = (await (await patch(other.base, { installed: true })).json()).plugin;
+  const reinstall = await patch(other.base, { installed: true });
+  const response = await reinstall.json();
+  assert.equal(reinstall.status, 200, response.error);
+  const restored = response.plugin;
   assert.equal(restored.installed, true);
   assert.equal(restored.enabled, false);
   assert.equal((await postJson(other.base, "/api/chat", { message: "articles" })).status, 403);

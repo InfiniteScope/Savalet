@@ -448,6 +448,13 @@ watcher:
     assert_eq!(health["index_queue_depth"], 0);
     assert_eq!(health["version"], env!("CARGO_PKG_VERSION"));
 
+    // Activity is an ephemeral counter snapshot, never catalog contents.
+    let activity = call(&endpoint, "index.activity", json!({}));
+    let activity = ok_result(&activity);
+    assert!(activity["jobs"].is_array());
+    assert!(!activity.to_string().contains("ws_private"));
+    assert!(!activity.to_string().contains("ws_public"));
+
     // 2. workspace.scan（启动时已扫描，增量应为 0 变更）
     let scan = call(
         &endpoint,

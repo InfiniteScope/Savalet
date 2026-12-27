@@ -8,6 +8,7 @@ mod config;
 mod core;
 mod daemon;
 mod extension;
+mod index_activity;
 mod extract;
 mod personal;
 mod server;

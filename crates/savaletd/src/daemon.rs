@@ -1,6 +1,7 @@
 //! 数据面服务层：装配编目、索引与安全策略，并实现 IPC v1 方法分发。
 
 use crate::config::{is_local_embedding_base_url, RuntimeConfig, WorkspaceSettings};
+use crate::index_activity::{Activity, IndexActivities};
 use savalet_catalog::{
     is_rich_document_mime, CatalogConfig, CatalogError, CatalogStore, SqliteCatalog,
     DEFAULT_MAX_INDEXABLE_BYTES,
@@ -39,13 +40,18 @@ fn index_changed_files(
     root: &WorkspaceRoot,
     files: &[FileRecord],
     log_progress: bool,
+    activity: &Activity,
 ) -> Result<(usize, usize, usize), DaemonError> {
     let total = files.len();
     let mut indexed_ok = 0usize;
     let mut skipped = 0usize;
     let mut failed = 0usize;
 
-    for (idx, (file, result)) in index.index_files(root, files).enumerate() {
+    let results = index.index_files_with_progress(root, files, |done, total, incomplete| {
+        activity.embedding(done, total, incomplete);
+    });
+    for (idx, (file, result)) in results.enumerate() {
+        let before_failures = failed;
         match result {
             Ok(_) => {
                 indexed_ok += 1;
@@ -61,6 +67,7 @@ fn index_changed_files(
                     catalog.set_index_state(file, state, None, Some(&message))
                 {
                     if log_progress {
+                        activity.file_processed(true);
                         eprintln!(
                             "savaletd: 更新索引状态失败 {}（{}）：{}",
                             file.rel_path, file.doc_id, db_err
@@ -83,6 +90,7 @@ fn index_changed_files(
             }
         }
 
+        activity.file_processed(failed != before_failures);
         let progress_step = if total <= 20 { 1 } else { 20 };
         if log_progress && ((idx + 1) % progress_step == 0 || idx + 1 == total) {
             eprintln!(
@@ -194,6 +202,7 @@ fn allow_local_limits(profile: &EmbeddingRuntime) -> bool {
 /// 常驻数据面状态。
 pub struct Daemon {
     catalog: Arc<SqliteCatalog>,
+    activities: IndexActivities,
     index: Arc<SqliteIndex>,
     policy: Arc<SecurityPolicy>,
     workspaces: RwLock<BTreeMap<String, WorkspaceEntry>>,
@@ -313,6 +322,7 @@ impl Daemon {
         }
         let daemon = Self {
             catalog,
+            activities: IndexActivities::default(),
             index,
             policy,
             workspaces: RwLock::new(workspaces),
@@ -391,6 +401,7 @@ impl Daemon {
             .cloned()
             .ok_or_else(|| DaemonError::UnknownWorkspace(workspace_id.to_string()))?;
         let mut state = entry.scan.lock().unwrap_or_else(|e| e.into_inner());
+        let mut activity = self.activities.begin();
         let outcome = self.catalog.scan_workspace_detailed(&entry.root, mode)?;
         for file_id in &outcome.removed_file_ids {
             self.index.remove_file(file_id)?;
@@ -398,8 +409,14 @@ impl Daemon {
         drop(workspaces);
         if !matches!(*state, ScanState::Idle) {
             state.enqueue(mode, outcome.changed_files, &outcome.removed_file_ids);
+            activity.discard();
             return Ok(outcome.result);
         }
+        if outcome.changed_files.is_empty() {
+            activity.discard();
+            return Ok(outcome.result);
+        }
+        activity.set_total(outcome.changed_files.len());
 
         let has_rich_docs = outcome
             .changed_files
@@ -413,6 +430,7 @@ impl Daemon {
                 &entry.root,
                 &outcome.changed_files,
                 false,
+                &activity,
             )?;
         } else {
             // 富文档（PDF/Office 等）解析与远程向量化耗时较高：全部立即转入后台线程，
@@ -423,10 +441,18 @@ impl Daemon {
                 outcome.changed_files.split_at(INITIAL_SYNC_BATCH)
             };
             if !sync_batch.is_empty() {
-                index_changed_files(&self.catalog, &self.index, &entry.root, sync_batch, false)?;
+                index_changed_files(
+                    &self.catalog,
+                    &self.index,
+                    &entry.root,
+                    sync_batch,
+                    false,
+                    &activity,
+                )?;
             }
 
             let bg_catalog = Arc::clone(&self.catalog);
+            let activities = self.activities.clone();
             let bg_index = Arc::clone(&self.index);
             let queue = Arc::clone(&entry.scan);
             let bg_root = entry.root.clone();
@@ -451,8 +477,14 @@ impl Daemon {
                         armed: true,
                     };
                     loop {
-                        match index_changed_files(&bg_catalog, &bg_index, &bg_root, &bg_files, true)
-                        {
+                        match index_changed_files(
+                            &bg_catalog,
+                            &bg_index,
+                            &bg_root,
+                            &bg_files,
+                            true,
+                            &activity,
+                        ) {
                             Ok((ok, skipped, failed)) => eprintln!(
                                 "savaletd: 工作区 {} 后台索引完成：成功 {}，跳过 {}，失败 {}",
                                 bg_root.workspace_id, ok, skipped, failed
@@ -486,8 +518,15 @@ impl Daemon {
                                 return;
                             }
                         }
+                        if bg_files.is_empty() {
+                            *next = ScanState::Idle;
+                            guard.armed = false;
+                            return;
+                        }
                         *next = ScanState::Running;
                         drop(next);
+                        activity = activities.begin();
+                        activity.set_total(bg_files.len());
                         bg_files.sort_by_key(|file| file.size_bytes);
                     }
                 })
@@ -586,6 +625,10 @@ impl Daemon {
                     &options,
                 )?;
                 to_value(result)
+            }
+            "index.activity" => {
+                let _: HealthParams = parse_params(params)?;
+                to_value(self.activities.snapshot())
             }
             "index.embedding_status" => {
                 let params = parse_params(params)?;
@@ -988,8 +1031,13 @@ workspaces:
         wait.recv_timeout(Duration::from_secs(5)).unwrap();
         let pending = || daemon.catalog.list_pending_files("demo").unwrap();
         assert_eq!(pending().len(), 1);
+        let running = daemon.activities.snapshot().jobs;
+        assert_eq!(running.len(), 1);
+        assert!(running[0].finished_at.is_none());
+        assert!(running[0].files_done < running[0].files_total);
         daemon.scan_workspace("demo", ScanMode::Full).unwrap();
         assert_eq!(pending().len(), 2);
+        assert_eq!(daemon.activities.snapshot().jobs, running);
         fs::write(docs.join("late.md"), "late").unwrap();
         daemon
             .scan_workspace("demo", ScanMode::Incremental)

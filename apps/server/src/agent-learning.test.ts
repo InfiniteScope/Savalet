@@ -507,12 +507,17 @@ test("manual model scans return while busy and revoking a reader discards even a
     assert.equal((await response.json() as any).running, true);
     const signal = await started.promise;
     assert.equal(signal?.aborted, false);
+    const snapshot = await (await fetch(f.base + "/api/admin/background-tasks", { headers })).json();
+    assert.ok(snapshot.tasks.some((item: any) => item.kind === "agent_review" && item.state === "running"));
+    assert.doesNotMatch(JSON.stringify(snapshot), /codex|rollout|session|花圃/i);
     assert.equal((await f.post({ action: "scan" })).status, 409);
     assert.equal((await f.post({ action: "configure", client: "codex", enabled: false, recent: false })).status, 200);
     assert.equal(signal?.aborted, true);
   } finally { release.resolve(); }
   const status = await f.idle();
   assert.equal(codexGrant(status).enabled, false);
+  const later = await (await fetch(f.base + "/api/admin/background-tasks", { headers })).json();
+  assert.ok(!later.tasks.some((item: any) => item.kind === "agent_review"));
   assert.equal(f.calls.length, 1);
   assert.equal(status.usage.suggestions, 0);
   assert.deepEqual(await f.entries(), []);

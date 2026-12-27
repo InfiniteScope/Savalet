@@ -1,5 +1,5 @@
-import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
+import { writeLocalState } from "./local-state.ts";
 import { dirname, join } from "node:path";
 import type { DeploymentMode } from "@savalet/contracts";
 import type { PluginHost, PluginStatus } from "@savalet/plugin-host";
@@ -149,14 +149,7 @@ export function createPluginSettingsStore(options: {
       const next = { ...entries, [id]: entry };
       if (path) {
         mkdirSync(dirname(path), { recursive: true });
-        const temp = `${path}.${randomUUID()}.tmp`;
-        try {
-          writeFileSync(temp, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600, flag: "wx" });
-          renameSync(temp, path);
-        } catch (error) {
-          rmSync(temp, { force: true });
-          throw error;
-        }
+        writeLocalState(path, JSON.stringify(next, null, 2) + "\n", { flush: true });
       }
       entries = next;
       return structuredClone(entry);

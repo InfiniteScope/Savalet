@@ -6,9 +6,10 @@ import { dirname, join } from "node:path";
 import { Worker } from "node:worker_threads";
 import { downloadEnglishChinesePart, englishChinesePack, WebToolsError, type WebToolsConfig, type WebToolsOptions } from "@savalet/web-tools";
 import { findFirefoxParts, matchesPart, readFirefoxPart, type FirefoxCache, type Part } from "./firefox-translation.ts";
+import type { Activity, BackgroundTasks } from "./background-tasks.ts";
 import { maxOfflineCharacters, maxGlossaryCharacters, parseGlossary, type TranslationGlossary, type TranslationPackStatus } from "@savalet/contracts/discovery";
 
-type Options = { profileRoots?: string[]; web?: WebToolsOptions; retryDelayMs?: number };
+type Options = { profileRoots?: string[]; web?: WebToolsOptions; retryDelayMs?: number; background?: BackgroundTasks };
 
 class PackError extends Error {
   readonly reason: NonNullable<TranslationPackStatus["failure"]>;
@@ -48,6 +49,7 @@ export class OfflineTranslation {
   private readonly glossaryPath: string;
   private readonly config: WebToolsConfig;
   private download?: AbortController;
+  private activity?: Activity;
   private downloading?: Promise<void>;
   private received = 0;
   private readonly partial: string;
@@ -125,11 +127,15 @@ export class OfflineTranslation {
     if (this.isBusy() || status.state === "ready") return;
     const controller = this.download = new AbortController();
     this.received = status.received;
+    this.activity = this.options.background?.start("translation");
+    this.activity?.progress(this.received, total, "bytes");
     this.failure = undefined;
     this.phase = "checking";
     this.downloading = this.save(controller.signal, allowNetwork && this.config.enabled).catch(error => {
       if (!controller.signal.aborted) this.failure = error instanceof PackError ? error.reason : "storage";
     }).finally(() => {
+      this.activity?.finish(controller.signal.aborted ? "discard" : this.failure ? "failed" : "completed");
+      this.activity = undefined;
       this.download = undefined;
       this.phase = undefined;
     });
@@ -192,6 +198,7 @@ export class OfflineTranslation {
         .catch(() => { throw new PackError("storage"); });
       if (!bytesWritten) throw new PackError("storage");
       this.received += bytesWritten;
+      this.activity?.progress(this.received, total, "bytes");
       offset += bytesWritten;
     }
   }
@@ -263,6 +270,7 @@ export class OfflineTranslation {
     if (this.status().state !== "ready") throw Error("PACK_REQUIRED");
     signal.throwIfAborted();
     this.active = true;
+    const activity = this.options.background?.start("translation");
     clearTimeout(this.idle);
     try {
       const terms = parseGlossary(this.glossary().text);
@@ -287,8 +295,10 @@ export class OfflineTranslation {
         worker.postMessage({ texts, terms });
       });
       this.idle = setTimeout(() => this.stop(), 12_000).unref();
+      activity?.finish();
       return output;
     } catch (error) {
+      activity?.finish(signal.aborted ? "discard" : "failed");
       this.stop();
       if (error instanceof Error && error.message === "PACK_INVALID") this.damaged = true;
       throw error;

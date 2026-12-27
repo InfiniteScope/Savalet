@@ -452,6 +452,21 @@ export interface HealthResult {
   index_queue_depth: number;
 }
 
+/** Process-local activity counters. Chunk counts describe the current batch only. */
+export interface IndexActivity {
+  jobs: Array<{
+    id: number;
+    started_at: string;
+    finished_at?: string;
+    files_done: number;
+    files_total: number;
+    embedding: boolean;
+    chunks_done: number;
+    chunks_total: number;
+    issue?: "failed_files" | "incomplete_vectors";
+  }>;
+}
+
 export interface WorkspaceScanParams {
   workspace_id: string;
   mode: ScanMode;
@@ -696,6 +711,8 @@ export interface FilesystemErrorDetail {
 
 export interface SavaletdClient {
   health(): Promise<HealthResult>;
+  /** Live IPC only. An offline catalog has no authoritative activity information. */
+  indexActivity?(): Promise<IndexActivity>;
   scanWorkspace(params: WorkspaceScanParams): Promise<WorkspaceScanResult>;
   registerWorkspace?(params: WorkspaceRegisterParams): Promise<WorkspaceRegisterResult>;
   unregisterWorkspace?(params: WorkspaceUnregisterParams): Promise<WorkspaceUnregisterResult>;
