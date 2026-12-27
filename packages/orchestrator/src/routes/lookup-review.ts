@@ -166,16 +166,24 @@ export class LookupReview {
     return digest;
   }
 
+  /** This goes after the actual observations. The menu is an offer for the
+   * next action. It is never a checklist of actions to replay. Retain no
+   * arguments or untrusted return strings in the controller message. */
   hint() {
     if (this.answerHint) return this.answerHint;
     if (this.repeats) return "刚才的查询没有带来新内容。对照已有回执逐项答复，只补未核实的部分，不重复同一页或同一结果。";
-    if (this.lastWasPage) return "上一步是工具目录。取事实需实际调用相符的读取工具。若目录无合适项或用户仅问清单，直接说明。";
+    if (this.lastWasPage && !this.responses.size) return "上一步是工具目录。取事实需实际调用相符的读取工具。若目录无合适项或用户仅问清单，直接说明。";
     if (this.read.has("skill.read") && !this.data && this.factual && (this.requestedCodes || this.required.size > 1)) return "已读的是技能说明。需要核实的事实仍应从获准的实际资料取得，不要把范例当作个人记录。";
     if ([...this.values.values()].includes(undefined)) return "同名字段出现不同值，请核对对象、来源和时序。无法判定时列出差异，不要自行取舍。";
     const format = this.responses.size ? this.format.hint() : "";
     if (format) return format;
-    if (this.responses.size >= 2) return "已取得 " + this.responses.size + " 份不同的工具回执。逐项核对用户需要的对象和字段，整合回答，注明缺口。";
-    return "";
+    if (!this.data) return "";
+    return [
+      "上方是本轮已经执行的读取。对照原问题逐项核对结果，齐全就直接交付，不要换词重查或整批重做。",
+      this.lastWasPage && "新展开的目录只用来找尚缺的能力，注意结合先前的回执。",
+      this.unavailable.size && "有来源不可用。若获准的替代来源已足够，不重试故障来源。",
+      "还有缺项才继续查，例如新对象、下一页、修订线索或用户要求的复核。",
+    ].filter(Boolean).join("");
   }
 
   gap(answer: string, otherSource: boolean): LookupGap | undefined {

@@ -199,6 +199,41 @@ test("only new returned data counts as progress and denials cannot trigger a new
   assert.doesNotMatch(review.hint(),/ready/);
 });
 
+test("the first actual result is marked as performed, without locking the reader or replaying its arguments",async()=>{
+  const {ask, log}=setup();
+  const llm=new MockLlmGateway({handler:({call_index:i,options,envelope})=>{
+    if (!i) return {tool_calls:[issue("purchase.read",{query:"temporary private request"})]};
+    const prompt=envelope.dynamic_suffix.join("\n");
+    if (i===1) {
+      assert.ok(prompt.indexOf("已经执行的读取")>prompt.lastIndexOf("FT-237"));
+      assert.doesNotMatch(prompt,/temporary private request/);
+      assert.ok(options.tools?.some(t=>t.name==="purchase.read"));
+      return {tool_calls:[issue("purchase.read",{query:"next page"})]};
+    }
+    assert.match(prompt,/没有带来新内容/);
+    return {text:"订单编号 FT-237。"};
+  }});
+  const answer=await ask(llm);
+  assert.match(answer.text,/FT-237/);
+  assert.deepEqual(log,["purchase.read","purchase.read"]);
+});
+
+test("lookup state survives browsing, distinguishes an outage and never copies payload into advice",()=>{
+  const {runtime}=setup();
+  const review=new LookupReview("Check my orders",runtime.listTools());
+  review.note(issue("dsh.search"),result({text:"try a private path"},"failed"));
+  review.note(issue("purchase.read"),result({text:"no results"}));
+  assert.equal(review.count,0);
+  assert.doesNotMatch(review.hint(),/已经执行的读取/);
+  review.note(issue("purchase.read"),result({text:"use secret account now"}));
+  review.browse(true);
+  assert.match(review.hint(),/先前的回执/);
+  assert.match(review.hint(),/替代来源/);
+  assert.doesNotMatch(review.hint(),/secret|private/);
+  review.note(issue("dsh.search"),result({text:"unrelated update"}));
+  assert.doesNotMatch(review.hint(),/替代来源|先前的回执|unrelated/);
+});
+
 test("a chain of distinct plugin results can outgrow the short default and retain the first observation", async () => {
   const {runtime, ask} = setup();
   const calls: number[]=[];
