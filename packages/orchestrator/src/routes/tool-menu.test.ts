@@ -168,6 +168,43 @@ test("actual AgentLoop can request an unseen schema and use it next round; a gue
   assert.equal(llm.callCount, 3);
 });
 
+test("parallel catalog requests expose all pages together without executing duplicate or guessed arguments", async () => {
+  const { runtime, log } = setup();
+  const [a,b,c] = [72,94,125].map(i => extras[i]!.name) as [string,string,string];
+  const llm = new MockLlmGateway({handler:({call_index:i,options,envelope}) => {
+    if (!i) return {tool_calls:[
+      {call_id:"a",tool_name:DISCOVER,arguments:{query:a}},
+      {call_id:"dup",tool_name:a,arguments:{ignore:"DO_NOT_COPY"}},
+      {call_id:"b",tool_name:DISCOVER,arguments:{offset:0,query:b}},
+      {call_id:"bad",tool_name:DISCOVER,arguments:{offset:-2}},
+      {call_id:"c",tool_name:c,arguments:{ignore:"DO_NOT_COPY"}},
+    ]};
+    if (i===1) {
+      for (const name of [a,b,c]) assert.ok(names(options.tools ?? []).has(name));
+      assert.deepEqual(log,[]);
+      assert.doesNotMatch(JSON.stringify(envelope),/DO_NOT_COPY/);
+      return {tool_calls:[a,b,c].map(name=>({call_id:name,tool_name:name,arguments:{}}))};
+    }
+    return {text:"三项已核实。"};
+  }});
+  const result=await handleRequest(request,{ipc:createMockSavaletdClient(),tools:runtime,llm});
+  assert.deepEqual(log,[a,b,c]);
+  assert.deepEqual(result.trace?.filter(t=>t.tool_name===DISCOVER).map(t=>t.status),["success","success","failed","success"]);
+  assert.equal(llm.callCount,3);
+});
+
+test("a catalog-only loop reserves its final answer even with no runtime observations", async () => {
+  const {runtime,log}=setup();
+  const llm=new MockLlmGateway({handler:({options})=>options.tools?.length ?
+    {tool_calls:[{call_id:"page",tool_name:DISCOVER,arguments:{query:"unused"}}]} :
+    {text:"没有匹配的读取能力，暂时无法核对。"}});
+  const result=await handleRequest(request, {ipc:createMockSavaletdClient(),tools:runtime,llm,harnessConfig:{max_agent_steps:4}});
+  assert.equal(llm.callCount,4);
+  assert.deepEqual(log,[]);
+  assert.match(result.text,/暂时无法核对/);
+  assert.ok(!result.warnings?.includes("BUDGET_EXHAUSTED"));
+});
+
 test("revoked tools disappear after lookup and repeated lookups cannot buy unlimited rounds", async () => {
   const { runtime, log } = setup();
   const target = extras[127]!.name;

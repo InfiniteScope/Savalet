@@ -1,5 +1,6 @@
 import { fileExcerpt, listingReceipt, renderObservations, repeatedRead, SourceMemory, visibleFullReads, type Observation } from "./observation-memory.ts";
 import { ReadCoverage } from "./read-coverage.ts";
+import { LookupReview } from "./lookup-review.ts";
 import { referenceChain, type ReferencePage } from "./reference-chain.ts";
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -533,6 +534,8 @@ export async function handleAgentLoop(
     ((office && /\.(?:docx|pptx|xlsx)$/i.test(candidateTarget)) || (tabular && /\.json$/i.test(candidateTarget)))
     ? candidateTarget : undefined;
   const canExpand = ctx.viewer.role === "owner" && !explicitInstruction;
+  const lookups = canExpand && ctx.interaction_mode === "work" && !ctx.strict_grounding &&
+    !deps.agentDelegation && !deps.requestedPlugin ? new LookupReview(ctx.message, descriptors) : undefined;
   let longTask = canExpand &&
     (plan.synthesis || plan.followReferences || projectEdit || plan.review || targets.goals.inputs.size > 1 ||
       targets.goals.outputs.size > 1 || targets.goals.minimum > 1);
@@ -541,18 +544,22 @@ export async function handleAgentLoop(
   let discoverTable = false;
   let redirectedTable = false;
   let retriedParameters = false;
-  const observations: (Observation & {reference?: ReferencePage; version?: unknown})[] = [];
+  const observations: (Observation & {reference?: ReferencePage; version?: unknown; lookup?: string})[] = [];
   const earlier = canExpand ? new SourceMemory() : undefined;
   const evict = (index: number) => {
     const [removed] = observations.splice(index, 1);
     earlier?.remember(removed);
   };
-  const observe = (call: ToolCall, result: ToolResult, verified = false, evidenceSet?: string):
+  const observe = (call: ToolCall, result: ToolResult, verified = false, evidenceSet?: string, lookup?: string):
       {reference?:ReferencePage; repeatedFile?:boolean} | undefined => {
     const key = readKey(call);
     const file = call.tool_name === "workspace.read_file" && result.status === "success"
       ? JSON.stringify([result.content.workspace_id, result.content.rel_path]) : undefined;
     const text = (verified ? VERIFIED_READ_LABEL : "") + formatToolObservation(call, result, !!localDelivery || !!approvalSources);
+    if (lookup) {
+      const previous = observations.findIndex(row => row.lookup === lookup && row.text === text);
+      if (previous >= 0) observations.splice(previous, 1);
+    }
     sums?.observe(call,result,text,observations);
     if (approvalSources && limits && call.tool_name === "workspace.read_file" &&
         call.arguments.workspace_id === ctx.location?.workspace_id && typeof call.arguments.rel_path === "string") {
@@ -592,6 +599,7 @@ export async function handleAgentLoop(
       text, ...(receipt ? { receipt } : {}),
       ...(reference ? { reference } : {}),
       ...(evidenceSet ? {evidenceSet} : {}),
+      ...(lookup ? {lookup} : {}),
       ...(call.tool_name === "workspace.aggregate" && result.status === "success" &&
         result.content.complete === true && !result.truncated
         ? { tableInputs: [call.arguments.rel_path,call.arguments.join_path].filter(p => typeof p === "string")
@@ -607,11 +615,11 @@ export async function handleAgentLoop(
     });
     // One batch can contain more than ten independent short files. Budget by
     // characters so all of them can reach the model in the very next step.
-    if (projectEdit || (longTask && progress.reads >= 3)) {
+    if (projectEdit || (longTask && progress.reads >= 3) || (lookups?.count ?? 0) >= 3) {
       let size = 0, other = 0;
       for (let i = observations.length - 1; i >= 0; i--) {
         const entry = observations[i]!;
-        if ((!entry.file && !entry.passage && ++other > 6) || i < observations.length - MAX_ACTIVE_FILE_ROWS ||
+        if ((!entry.file && !entry.passage && !entry.lookup && ++other > 6) || i < observations.length - MAX_ACTIVE_FILE_ROWS ||
             size + entry.text.length > MAX_AGENT_OBSERVATIONS * MAX_AGENT_OBSERVATION_CHARS) {
           evict(i);
         } else size += entry.text.length;
@@ -792,6 +800,10 @@ export async function handleAgentLoop(
   let extendedAt = -1;
   let readBackIndex = 0;
   let aggregateDelivered = false;
+  const otherSource = () => collected.size > 0 || progress.reads > 0 || aggregateDelivered;
+  const checkLookups = () => lookups?.engaged && !plan.change && !plan.requiresRun && !progress.attempted &&
+    !unavailablePackages.size && !written.size && !clarifyScope && !deps.signal?.aborted;
+  const lookupGap = (raw: string) => checkLookups() ? lookups?.gap(parseModelAnswer(raw).text, otherSource()) : undefined;
   const discoveryTools = new Set(["catalog.query", "workspace.list_files", "workspace.search_files", "knowledge.search", "web.search"]);
   const focusOnSources = () => canExpand && !deniedCounts.size && progress.repeatedSearches > 0 &&
     (progress.repeatedSearches > 1 || progress.readListedFiles(ctx.location?.workspace_id));
@@ -811,6 +823,7 @@ export async function handleAgentLoop(
   let nextId = 0;
   let previousFailure: string | undefined;
   let finalText = "";
+  let partialLookup = "";
   let completed = false;
   let pendingApproval: string | undefined;
   let stoppedEarly = false;
@@ -918,7 +931,8 @@ export async function handleAgentLoop(
     const expandable = steps < MAX_AUTOMATIC_STEPS && steps >= plan.steps && longTask && !finishAfterRepeat &&
         !deps.harnessConfig?.max_agent_steps && progress.advancing && !deniedCounts.size &&
         extendedAt !== progress.advancingRounds &&
-        !!(missingWork || pending.length || projectEdit || plan.synthesis || plan.review || progress.reads >= 3);
+        !!(missingWork || pending.length || projectEdit || plan.synthesis || plan.review || progress.reads >= 3 ||
+          (lookups?.count ?? 0) >= 2);
     const extend = () => {
       extendedAt = progress.advancingRounds;
       steps = Math.min(MAX_AUTOMATIC_STEPS, steps + 4);
@@ -975,8 +989,8 @@ export async function handleAgentLoop(
         ? "只处理有明确依据的要求。若来源冲突且用户没有指定取舍，停止修改，标出依据与冲突位置后询问。"
         : "上一步重复了已有读取，没有执行新操作。逐项核对回执和原始任务，优先提交尚未完成的操作。若信息不足，改查不同路径或范围。不能继续时明确说明障碍。";
     }
-    const answerOnly = finishAfterRepeat || retriedSummary || completeList ||
-      (observations.length > 0 && step === steps - 1);
+    const answerOnly = finishAfterRepeat || retriedSummary || completeList || !!lookups?.summaryOnly ||
+      ((observations.length > 0 || catalog.browsed) && step === steps - 1);
     const unvisited = !answerOnly && referenceHint;
     referenceHint = undefined;
     const implementing = projectEdit && progress.sourceCount >= 4 && !progress.attempted &&
@@ -1017,7 +1031,8 @@ export async function handleAgentLoop(
       ? selected.map(tool => officeMenu(tool, officeOnly, !!offeredCorrections.length)) : selected;
     const live = !answerOnly && (catalog.active || descriptors.some(d => !registrationCurrent(d))) ?
       new Set(runtime.listTools().map(tool => tool.name)) : undefined;
-    const eligible = live ? scoped.filter(tool => live.has(tool.name)) : scoped;
+    const eligible = scoped.filter(tool => (!live || live.has(tool.name)) &&
+      (!lookups?.verifying || lookups.canRead(tool.name)));
     // A user-set short plan can leave no time to discover, act and answer.
     // Prefer the original full offer on its last action if it fits comfortably.
     const finalOffer = catalog.active && !answerOnly && steps - step <= 2 &&
@@ -1099,6 +1114,7 @@ export async function handleAgentLoop(
       dynamic_suffix: [
         ...ownerProfile.domain_suffix,
         ...(selection?.hint ? [selection.hint] : []),
+        ...(lookups?.hint() ? [lookups.hint()] : []),
         ...(deps.workCheckpoint && (deps.workCheckpoint.done.length || deps.workCheckpoint.seen.length)
           ? ["从本机断点继续原任务。下方已恢复文件的正文是修改后的现值，禁止当成原值重新套用操作。只补剩余要求，缺少原值就说明并暂停。此前读过的路径仅供参考 " +
              JSON.stringify(deps.workCheckpoint.seen.slice(-24))] : []),
@@ -1240,9 +1256,9 @@ export async function handleAgentLoop(
       stepWarnings,
       {
         ...(!answerOnly ? { tools: offered, deferTextForToolCall: true } : {}),
-        ...(clarifyScope || longTask || plan.change || plan.engineering || plan.requiresRun || plan.avoidRun || progress.attempted || progress.advancingRounds || checkGaps || ctx.strict_grounding ? {
+        ...(checkLookups() || clarifyScope || longTask || plan.change || plan.engineering || plan.requiresRun || plan.avoidRun || progress.attempted || progress.advancingRounds || checkGaps || ctx.strict_grounding ? {
           acceptText: (text: string, response) => !clarifyScope && !response.output_truncated && !response.tool_calls?.length &&
-            !checkGaps && !pendingFiles && !needsTests &&
+            !checkGaps && !pendingFiles && !needsTests && !lookupGap(text) &&
             !unavailablePackages.size && !pendingOfficeEdits.size && !sums?.pending && !sums?.claim(text,written) &&
             !reportedUnfinished && !awaitingRevision.size && !fieldConflict(text) && assess(text).state==="clear" &&
             !unstructuredCall(text) && (!ctx.strict_grounding || !!collected.size) && !deps.signal?.aborted && nowMs(deps) < turnDeadline &&
@@ -1285,6 +1301,22 @@ export async function handleAgentLoop(
 
     const responseText = typeof response.text === "string" ? response.text.trim() : "";
     let toolCalls = Array.isArray(response.tool_calls) ? response.tool_calls : [];
+    if (lookups?.verifying && toolCalls.length) {
+      // A rejected lookup draft is never authority to execute anything.
+      // Intersect with this exact read-only offer even if a provider sends
+      // a hidden tool name, a write, or a tool call on a no-tool request.
+      const safe = new Set(offered.map(t => t.name));
+      toolCalls = answerOnly ? [] : toolCalls.filter(c => safe.has(c.tool_name) &&
+        (c.tool_name === DISCOVER || lookups.canRead(c.tool_name)));
+      if (!toolCalls.length) {
+        warnings.push("WORK_INCOMPLETE");
+        finalText = /\p{Script=Han}/u.test(ctx.message)
+          ? "本轮核对未能完成。检查阶段只允许读取已授权资料，未执行其他操作。"
+          : "The review could not finish. Only authorized reads were allowed. No other actions ran.";
+        completed = true;
+        return;
+      }
+    }
     if (!answerOnly && toolCalls.some(c => c.tool_name === "mcp.read" && c.arguments?.discover === true)) {
       // Runtime calls are sequential, but a model cannot have seen new handles
       // from an earlier call in this same response. Previously seen pairs are
@@ -1296,23 +1328,42 @@ export async function handleAgentLoop(
     if (selection?.deferred.size && toolCalls.length) {
       // A catalog request changes only the *next* offer. Never forward a
       // guessed name/arguments to a hidden tool, even in a mixed batch.
-      const lookup = toolCalls.find(c => c.tool_name === DISCOVER);
-      const deferred = toolCalls.find(c => selection.deferred.has(c.tool_name));
-      if (lookup || deferred) {
-        const args = lookup ? (lookup.arguments_parse_error || !isRecord(lookup.arguments)
-          ? { invalid: true } : lookup.arguments) : { query: selection.deferred.get(deferred!.tool_name)! };
-        const page = await traceStep(deps, {
-          tool_name: DISCOVER,
-          summary: "查找本轮已授权的工具",
-          status: value => value.valid ? "success" : "failed",
-          result_summary: value => value.valid ? "展开 " + value.count + " 个工具" : "目录参数无效",
-        }, () => catalog.lookup(args, eligible));
+      const requests = new Map<string, Record<string, unknown>>();
+      for (const call of toolCalls) {
+        const deferred = selection.deferred.get(call.tool_name);
+        if (call.tool_name !== DISCOVER && !deferred) continue;
+        const args: Record<string,unknown> = deferred ? {query:deferred} :
+          call.arguments_parse_error || !isRecord(call.arguments) ? {invalid:true} : call.arguments;
+        // Treat a guessed hidden name like a request for its schema only.
+        // No arguments, including those of a duplicate guess, are retained.
+        const id = Object.keys(args).some(k => k !== "query" && k !== "offset") ? "invalid" :
+          JSON.stringify([args.query === undefined ? "" : args.query, args.offset === undefined ? 0 : args.offset]);
+        if (!requests.has(id)) requests.set(id, args);
+      }
+      if (requests.size) {
+        let advanced = false;
+        let append = false;
+        for (const args of requests.values()) {
+          if (!canContinue()) return;
+          const page = await traceStep(deps, {
+            tool_name: DISCOVER,
+            summary: "查找本轮已授权的工具",
+            status: value => value.valid ? "success" : "failed",
+            result_summary: value => value.valid ? "展开 " + value.count + " 个工具" : "目录参数无效",
+          }, () => catalog.lookup(args, eligible, append));
+          advanced ||= page.advanced;
+          append = true;
+        }
+        lookups?.browse(advanced);
         toolCalls = toolCalls.filter(c => c.tool_name !== DISCOVER && !selection.deferred.has(c.tool_name));
         // Only fresh pages earn a step under automatic planning. A fixed
         // ceiling, deadline, tool-call limit or terminal review still wins.
         if (!toolCalls.length) {
-          if (page.advanced && canExpand && !deps.harnessConfig?.max_agent_steps &&
-              steps >= plan.steps && steps < MAX_AUTOMATIC_STEPS) steps++;
+          if (advanced && canExpand && !deps.harnessConfig?.max_agent_steps &&
+              steps >= plan.steps && steps < MAX_AUTOMATIC_STEPS) {
+            steps++;
+            maxTotalToolCalls = Math.max(maxTotalToolCalls, steps * 4);
+          }
           return [];
         }
       }
@@ -1437,6 +1488,27 @@ export async function handleAgentLoop(
         return [];
       }
       if (malformed) warnings.push("TOOL_ARGS_INVALID:unstructured");
+      const lookupIssue = !malformed && responseText && lookupGap(responseText);
+      if (lookupIssue && lookups) {
+        const summarize = lookupIssue === "fields" || lookupIssue === "answer";
+        const remaining = summarize ? 1 : 2;
+        const canGrow = !deps.harnessConfig?.max_agent_steps && steps >= plan.steps && lookups.count > 0 &&
+          step + remaining < MAX_AUTOMATIC_STEPS;
+        if (!deniedCounts.size && !response.output_truncated && !failedWrites.size &&
+            (step + remaining < steps || canGrow) &&
+            lookups.retry(lookupIssue, !answerOnly && eligible.some(t => lookups.canRead(t.name)))) {
+          if (lookupIssue === "fields") partialLookup = lookups.partial(parseModelAnswer(responseText).text,
+            !/\p{Script=Han}/u.test(ctx.message));
+          steps = Math.max(steps, step + remaining + 1);
+          maxTotalToolCalls = Math.max(maxTotalToolCalls, steps * 4);
+          return [];
+        }
+        warnings.push("WORK_INCOMPLETE");
+        finalText = lookups.finish(lookupIssue, parseModelAnswer(responseText).text,
+          !/\p{Script=Han}/u.test(ctx.message), otherSource());
+        completed = true;
+        return;
+      }
       if (response.output_truncated && written.size) {
         warnings.push("WORK_INTERRUPTED");
         finalText = receiptSummary(progress,["最终答复被截断，尚未核对全部要求。请检查已有文件再继续。"]);
@@ -1497,6 +1569,11 @@ export async function handleAgentLoop(
       warnings.push("WORK_INTERRUPTED");
       finalText = receiptSummary(progress,["收尾时模型仍请求执行操作，本步未执行。请核对已有文件再继续。"]);
       completed = true;
+    } else if (catalog.browsed && !observations.length) {
+      warnings.push("WORK_INCOMPLETE");
+      finalText = /\p{Script=Han}/u.test(ctx.message) ? "本轮只查阅了工具目录，没有取得可用于核对的结果。" :
+        "Only the tool catalog was consulted. There is no verified result yet.";
+      completed = true;
     }
   };
 
@@ -1531,6 +1608,7 @@ export async function handleAgentLoop(
       (progress.repeatedSearches > 0 || toolCalls.some(call => call.tool_name === "changes.recent" || discoveryTools.has(call.tool_name) &&
         !(call.tool_name === "catalog.query" && call.arguments.offset !== undefined)));
     const evidenceCount = collected.size;
+    const handlesBeforeBatch = lookups?.candidates ?? 0;
     // Resolve links only after the entire local read batch has succeeded.
     // Listings supply no edges, even if an entry looks like a pointer.
     let referenceBatch:ReferencePage[] | undefined = follow && localReads && !progress.attempted && !progress.failures ? [] : undefined;
@@ -1787,6 +1865,11 @@ export async function handleAgentLoop(
         }
       }
       coverage.note(call, result);
+      const lookup = lookups?.note(call, result);
+      if (lookup) {
+        progress.lookup(lookup);
+        if (lookups!.count >= 2) longTask = true;
+      }
       targets.note(call, result);
       if (approvalFolder && call.tool_name === "workspace.list_files" && call.arguments.workspace_id === ctx.location?.workspace_id &&
           call.arguments.rel_dir === approvalFolder) {
@@ -1837,7 +1920,7 @@ export async function handleAgentLoop(
         if (receipt && receipt === call.arguments.rel_path && result.content.workspace_id === call.arguments.workspace_id) failedWrites.delete(id);
         else if (result.status !== "pending_approval") failedWrites.add(id);
       }
-      const observation = !receipt || !localDelivery ? observe(call, result, false, evidenceSet) : undefined;
+      const observation = !receipt || !localDelivery ? observe(call, result, false, evidenceSet, lookup) : undefined;
       if (result.status!=="success" || result.content.workspace_id!==ctx.location?.workspace_id) {
         repeatedFiles=false;
         referenceBatch=undefined;
@@ -1968,6 +2051,13 @@ export async function handleAgentLoop(
     }
 
     if (stopAfterTools || reportedUnfinished) break;
+    // Nested skill and MCP catalogs also need a real action step. Count
+    // newly returned handles once per batch, not queries, offsets or retries.
+    if (lookups && lookups.candidates > handlesBeforeBatch && !deniedCounts.size &&
+        !deps.harnessConfig?.max_agent_steps && steps >= plan.steps && steps < MAX_AUTOMATIC_STEPS) {
+      steps++;
+      maxTotalToolCalls = Math.max(maxTotalToolCalls, steps * 4);
+    }
     if (follow && referenceBatch?.length && !deniedCounts.size) {
       const visible = observations.flatMap(row=>row.key && row.reference ? [row.reference] : []);
       nextReference = follow.advance(referenceBatch,visible);
@@ -2160,6 +2250,7 @@ export async function handleAgentLoop(
       ? "模型服务拒绝了计费请求，请检查账户余额或更换模型。" : "";
     const partial = written.size ? "已写入的文件仍保留，任务未完成。继续前请先核对现有修改。" : "";
     text = `本次多步工具执行因上游模型调用失败而中断（${codeLabel}${detailText}）。${action}${partial}${collectedSection}`;
+    if (partialLookup && !deniedCounts.size) text = partialLookup + "\n\n" + text;
     claimedEvidenceIds = evidences.slice(0, 5).map((evidence) => evidence.evidence_id);
   } else if (repeatedFailure || repeatedDenial) {
     const collectedSection = evidences.length > 0

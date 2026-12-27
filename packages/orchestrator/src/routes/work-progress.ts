@@ -115,6 +115,11 @@ export class WorkProgress {
   hasTestEdit = false;
   requestedRun = false;
   get sourceCount(): number { return this.sources.size; }
+  // Extension outcomes are useful for continuing a long read. They are
+  // never file preimages, local citations, verifier results or permissions.
+  lookup(fingerprint: string) {
+    this.facts.add("extension:" + fingerprint);
+  }
   // Only the *returned* flat root. Never infer that a filtered or
   // partial listing covers the workspace, let alone other workspaces.
   readListedFiles(workspace: string | undefined) {

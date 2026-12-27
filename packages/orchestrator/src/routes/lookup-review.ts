@@ -1,0 +1,234 @@
+import { createHash } from "node:crypto";
+import type { ToolCall, ToolResult } from "@savalet/contracts";
+import type { ToolDescriptor } from "@savalet/tool-runtime";
+import { receiptParts, requestedValues, typedValues } from "./lookup-receipt.ts";
+
+const reading = new Set(["catalog.read", "index.read", "knowledge.search", "knowledge.slice",
+  "annotation.read", "dsh.search", "skill.read", "mcp.read", "mcp.discover"]);
+const builtins = new Set(["catalog.query", "knowledge.search", "knowledge.slice", "knowledge.outline",
+  "workspace.list_files", "workspace.search_files", "workspace.read_file", "workspace.aggregate",
+  "changes.recent", "research.outline_read"]);
+const normalize = (value: string) => value.normalize("NFKC").toLowerCase().replace(/\s+/gu, " ").trim();
+const bare = /^(?:好(?:的)?|已?(?:全部)?(?:完成|处理|查完|核对|查询完毕|执行完毕)|(?:all )?done|ok(?:ay)?|completed|checked)[\s.!。！]*$/iu;
+const qualified = /未能|没有|未验证|待核实|不清楚|无法确认|提供一下|缺乏|暂未|尚未|查无|没拿到|未得到|没(?:有)?(?:查|搜|读|检索|找到|拿到|获取|取得)|未(?:查|搜|读|核|找到|获取|取得|返回|匹配|命中|确定|完成|提供|授权|执行)|查不到|找不到|缺少|缺失|不确定|无法|不能|不可用|失败|受限|无权限|不足以|请确认|请提供|暂无|无结果|\b(?:cannot|can't|couldn't|unable|missing|not (?:found|available|confirmed|verified|provided)|no (?:data|results?|match(?:es)?|records?|access)|not enough|could not|did not|no way|can you clarify|failed|unavailable|insufficient|which one)\b/iu;
+const ask = /查|找|搜|核[实对]|检索|读取|查询|确认|告诉|给出|分别|列出|对比|多少|几[时点号月日]|哪些|哪[天里个辆年]|谁|何[时处]|[？?]|\b(?:find|check|verify|confirm|tell|list|look up|from|using|what|when|where|who|how many)\b/iu;
+const inventory = /(?:有哪些|列出|支持|可用|能用).{0,12}(?:工具|技能|插件|扩展)|(?:工具|技能|插件|扩展).{0,10}(?:清单|列表|有哪些|能做什么|怎么用)|\b(?:list|which|what)\b.{0,26}\b(?:tools|skills|extensions|plugins)\b/iu;
+const avoids = /(?:禁止|不要|(?<!分)别(?:查|用|去|搜)|不用|无需|不必|不可|仅使用|只用)|\b(?:do not|don't|without|avoid|skip|never|no tools)\b/iu;
+const affirmative = /已(?:经)?(?:查|读|核对|确认|检索)|查到|找到了|显示|工具返回|根据.{1,50}结果|\b(?:i (?:read|checked|found|verified)|confirmed|according to|tool returned)\b/iu;
+const key = (...items: unknown[]) => createHash("sha256").update(JSON.stringify(items)).digest("hex");
+
+const codeRequest = /编号|序列号|标识(?:符)?|识别码|代号|凭单号|单号|批号|\b(?:identifiers?|serial(?: numbers?)?|ids?|reference numbers?|codes?)\b/iu;
+const codes = /(?<![a-z0-9_-])(?=[a-z0-9_-]{3,36}(?![a-z0-9_-]))(?=[a-z0-9_-]*[a-z])(?=[a-z0-9_-]*\d)[a-z0-9]+(?:[-_][a-z0-9]+)*(?![a-z0-9_-])/giu;
+function identifiers(text: string) {
+  return new Set(normalize(text).match(codes) ?? []);
+}
+
+export type LookupGap = "source" | "empty" | "description" | "fields" | "answer";
+
+export function correctionHint(gap: LookupGap) {
+  if (gap === "fields") return "按用户指定的字段逐项对照已有回执，刚才的答复可能遗漏或写错了原始编号、数值或时间。只写相关且可核实的值，冲突或缺失要说明。";
+  if (gap === "answer") return "请直接回答用户点名的事项，逐项核对已有工具结果。不要只说已完成。";
+  const reason = gap === "description" ? "刚才只浏览了工具目录，尚未取到实际结果。" :
+    gap === "empty" ? "所查工具尚未返回可核实的正文。" : "用户点名的来源还没有实际读取回执。";
+  return reason + "核对原任务，如有合适的已授权读取工具，只补缺项，勿重复失败参数。无匹配、存在歧义或受限时如实说明，禁止猜测。";
+}
+
+/** Per-request outcome journal. Descriptions, call IDs, aliases, refusals,
+ * empty results and duplicates are never counted as new facts. Decisions can
+ * prompt a review, but cannot select a tool, supply arguments or authorize it. */
+export class LookupReview {
+  private readonly readers = new Set<string>();
+  private readonly extensions = new Set<string>();
+  private readonly required = new Set<string>();
+  private readonly read = new Set<string>();
+  private readonly responses = new Set<string>();
+  private readonly identifiers = new Set<string>();
+  private readonly values = new Map<string, string | undefined>();
+  private readonly request: string;
+  private readonly provided: Set<string>;
+  private readonly requestedCodes: boolean;
+  private readonly enumerate: boolean;
+  private readonly factual: boolean;
+  private readonly handles = new Set<string>();
+  private readonly unavailable = new Set<string>();
+  private catalog = 0;
+  private repeats = 0;
+  private checked = 0;
+  private data = 0;
+  private lastWasPage = false;
+  private retriedRead = false;
+  private retriedAnswer = false;
+  private answerHint = "";
+
+  constructor(message: string, tools: readonly ToolDescriptor[]) {
+    const request = this.request = normalize(message);
+    this.factual = (ask.test(request) || codeRequest.test(request)) && !inventory.test(request);
+    this.requestedCodes = this.factual && codeRequest.test(request);
+    this.enumerate = /逐(?:项|条|个)|全部|分别|所有|每(?:件|个|项|条)|\b(?:all|each|both|every)\b/iu.test(request);
+    this.provided = this.requestedCodes ? identifiers(request) : new Set();
+    for (const { name, action } of tools) {
+      if (!reading.has(action)) continue;
+      this.readers.add(name);
+      if (!builtins.has(name)) this.extensions.add(name);
+    }
+    if (this.factual && !avoids.test(request)) {
+      const direct = /(?:请|要|麻烦|帮我|务必)?(?:用|使用|从|通过|在|调用|查询|核对|读取|查一下)\s*(?:我的|本地|这个|已授权的)?\s*(dsh|mcp|技能)|\b(?:via|use|using|in|from|through|query|check)\s+(?:the |my )?(dsh|mcp|skill)\b/giu;
+      for (const m of request.matchAll(direct)) {
+        const next = request.slice(m.index + m[0].length).match(/^(?:\s*(?:和|及|与|、|以及|\band\b|&)\s*(?:dsh|mcp|技能|skill\b))+/iu)?.[0];
+        for (const source of [m[1] ?? m[2], ...(next?.match(/dsh|mcp|技能|skill/giu) ?? [])]) {
+          const name = source === "dsh" ? "dsh.search" : source === "mcp" ? "mcp.read" : "skill.read";
+          if (this.extensions.has(name)) this.required.add(name);
+        }
+      }
+    }
+  }
+
+  get engaged() { return !!(this.required.size || this.checked || this.catalog); }
+  get count() { return this.responses.size; }
+  get candidates() { return this.handles.size; }
+  get verifying() { return this.retriedRead || this.retriedAnswer; }
+  get summaryOnly() { return this.retriedAnswer; }
+  canRead(name: string) { return this.readers.has(name); }
+
+  browse(advanced: boolean) {
+    if (this.extensions.size === 0) return;
+    this.catalog++;
+    this.lastWasPage = true;
+    this.repeats = advanced ? 0 : this.repeats + 1;
+  }
+
+  /** Return a stable digest only when substantive content was received.
+   * The caller may use it for progress and observation retention, never ACL. */
+  note(call: ToolCall, result: ToolResult) {
+    const name = call.tool_name;
+    if (!this.extensions.has(name)) return;
+    const args = call.arguments;
+    const directory = (name === "skill.read" || name === "mcp.read") && (args.discover === true || args.summary === true ||
+      (name === "mcp.read" && !args.tool) || Array.isArray(result.content.candidates) || Array.isArray(result.content.tools));
+    if (directory) {
+      const before = this.candidates;
+      const rows = result.content.candidates ?? result.content.tools;
+      if (result.status === "success" && Array.isArray(rows)) for (const row of rows) {
+        if (!row || typeof row !== "object") continue;
+        const id = row.tool ?? row.name;
+        if (typeof id === "string" && id) this.handles.add(key(name,row.service ?? args.service,id));
+      }
+      this.browse(this.candidates > before || (args.summary === true && result.status === "success"));
+      return;
+    }
+    this.lastWasPage = false;
+    this.checked++;
+    this.answerHint = "";
+    if (result.status !== "success") {
+      if (result.status !== "failed" || result.content.reason_code !== "INVALID_ARGUMENTS") this.unavailable.add(name);
+      return;
+    }
+    this.unavailable.delete(name);
+    const passages = receiptParts(result.content);
+    if (!passages.length) return;
+    this.read.add(name);
+    const target = name === "mcp.read" ? [args.service,args.tool] :
+      name === "skill.read" ? result.content.alias ?? args.name : undefined;
+    const digest = key(name, target, passages);
+    if (this.responses.has(digest)) {
+      this.repeats++;
+      return digest;
+    }
+    this.repeats = 0;
+    this.responses.add(digest);
+    if (name !== "skill.read") this.data++;
+    if (this.factual && name !== "skill.read" && passages.length === 1 && !result.truncated && !result.content.truncated) {
+      const passage = passages[0]!;
+      for (const [label,value] of requestedValues(this.request,passage)) {
+        // More than one distinct value for the same field may be a revision,
+        // conflict or separate subject. Do not force stale fields back in.
+        const k = key(label), v = key(value);
+        this.values.set(k, this.values.has(k) && this.values.get(k) !== v ? undefined : v);
+      }
+      // A single short receipt for an explicitly requested code is a
+      // conservative signal. Never carry raw fields into a corrective prompt.
+      if (this.requestedCodes && passage.length <= 320 && (codeRequest.test(passage) || passage.split(/\s+/).length <= 2)) {
+        const values = [...identifiers(passage)].filter(v => !this.provided.has(v));
+        if (values.length === 1) this.identifiers.add(key(values[0]));
+      }
+    }
+    return digest;
+  }
+
+  hint() {
+    if (this.answerHint) return this.answerHint;
+    if (this.repeats) return "刚才的查询没有带来新内容。对照已有回执逐项答复，只补未核实的部分，不重复同一页或同一结果。";
+    if (this.lastWasPage) return "上一步是工具目录。取事实需实际调用相符的读取工具。若目录无合适项或用户仅问清单，直接说明。";
+    if (this.read.has("skill.read") && !this.data && this.factual && (this.requestedCodes || this.required.size > 1)) return "已读的是技能说明。需要核实的事实仍应从获准的实际资料取得，不要把范例当作个人记录。";
+    if ([...this.values.values()].includes(undefined)) return "同名字段出现不同值，请核对对象、来源和时序。无法判定时列出差异，不要自行取舍。";
+    if (this.responses.size >= 2) return "已取得 " + this.responses.size + " 份不同的工具回执。逐项核对用户需要的对象和字段，整合回答，注明缺口。";
+    return "";
+  }
+
+  gap(answer: string, otherSource: boolean): LookupGap | undefined {
+    if (!this.engaged || !this.factual) return;
+    const text = normalize(answer);
+    const limited = qualified.test(text);
+    const unsupportedCode = !this.data && !otherSource && this.requestedCodes &&
+      text.split(/[。.！!?？;\n]/u).some(sentence => !qualified.test(sentence) &&
+        [...identifiers(sentence)].some(id => !this.provided.has(id)));
+    if ((limited || /[?？]$/.test(text)) && !unsupportedCode) return;
+    if ([...this.required].some(name => !this.read.has(name))) return "source";
+    if (!this.data && !otherSource &&
+        (unsupportedCode || bare.test(text) || (!this.read.has("skill.read") && affirmative.test(text)))) {
+      if (this.checked) return "empty";
+      if (this.catalog) return "description";
+    }
+    if (bare.test(text)) return "answer";
+    if (this.values.size) {
+      const included = new Set([...typedValues(text)].map(v => key(v)));
+      if ([...this.values.values()].some(v => v && !included.has(v))) return "fields";
+    }
+    if (this.identifiers.size && !otherSource) {
+      const included = new Set([...identifiers(text)].map(id => key(id)));
+      // A multi-hop answer may legitimately omit intermediary IDs.
+      const missing = [...this.identifiers].filter(id => !included.has(id));
+      if (missing.length && (this.enumerate || missing.length === this.identifiers.size)) return "fields";
+    }
+    return;
+  }
+
+  /** An answer-only retry can fail for network reasons. Only retain a
+   * partial draft if it includes a checked value and no contradictory ID. */
+  partial(answer: string, english: boolean) {
+    let verified = false;
+    if (this.requestedCodes) {
+      for (const code of identifiers(answer)) {
+        if (this.provided.has(code)) continue;
+        if (!this.identifiers.has(key(code))) return "";
+        verified = true;
+      }
+    }
+    const fields = new Set(this.values.values());
+    for (const v of typedValues(answer)) if (fields.has(key(v))) verified = true;
+    return verified ? this.finish("fields", answer, english, false) : "";
+  }
+
+  retry(gap: LookupGap, hasAction: boolean) {
+    const summarize = gap === "fields" || gap === "answer";
+    if (summarize ? this.retriedAnswer : (this.verifying || this.unavailable.size || !hasAction)) return false;
+    this.retriedAnswer = summarize;
+    this.retriedRead = !summarize;
+    this.answerHint = correctionHint(gap);
+    return true;
+  }
+
+  finish(gap: LookupGap, text: string, english: boolean, otherSource: boolean) {
+    // Do not let a conclusion grounded only in a catalog escape. Preserve
+    // other useful, independently verified work on partial completion.
+    const unsupported = (gap === "description" || gap === "empty" || gap === "source") && !this.data && !otherSource;
+    const mismatch = gap === "fields" && !otherSource && this.identifiers.size > 0 &&
+      [...identifiers(text)].some(id => !this.provided.has(id) && !this.identifiers.has(key(id)));
+    if (unsupported || mismatch || gap === "answer") return english
+      ? "I couldn't verify the requested details from the available results. The lookup is incomplete."
+      : "本轮没有取得足以核对所问内容的结果，查询尚未完成。";
+    const note = gap === "fields" ? (english ? "Some requested fields could not be verified." : "部分所需字段未能核对。")
+      : (english ? "I couldn't confirm all the requested sources." : "本轮未能核对全部指定来源。");
+    return text + "\n\n" + note;
+  }
+}
