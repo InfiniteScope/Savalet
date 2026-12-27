@@ -79,13 +79,19 @@ function scopesOf(workspaces: unknown): Set<string> {
   return scopes;
 }
 
+export class McpScopeError extends ConfigError {
+  constructor() {
+    super("MCP 没有获准访问的范围");
+  }
+}
+
 function restrictScopes(scopes: Set<string>, requested: unknown): Set<string> {
   if (requested === undefined) return scopes;
   if (!Array.isArray(requested) || requested.some(s => typeof s !== "string" || !SCOPE_PATTERN.test(s.trim()))) {
     throw new ConfigError("MCP 允许范围配置无效");
   }
   const subset = new Set(requested.map(s => s.trim()).filter(s => scopes.has(s)));
-  if (!subset.size) throw new ConfigError("MCP 没有获准访问的范围");
+  if (!subset.size) throw new McpScopeError();
   return subset;
 }
 

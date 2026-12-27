@@ -1,11 +1,38 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { checkMcp } from "./mcp-doctor.ts";
+
+test("doctor diagnoses only confirmed empty access grants and does not expose their names", async t => {
+  const root = mkdtempSync(join(tmpdir(), "MCP access-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const env = {
+    SAVALET_HOME: root, SAVALET_CONFIG: join(root, "fixture.yaml"), SystemRoot: process.env.SystemRoot,
+    TMP: tmpdir(), TEMP: tmpdir(), TMPDIR: tmpdir(),
+  };
+  for (const [scopes, override] of [
+    [["ws:removed"], {}],
+    [["blog-public"], { SAVALET_MCP_ALLOWED_SCOPES: "ws:removed" }],
+    [["global"], { SAVALET_MCP_USER_ID: "guest" }],
+  ] as const) {
+    writeFileSync(env.SAVALET_CONFIG, "mcp:\n  allowed_scopes: " + JSON.stringify(scopes) + "\n");
+    const result = await checkMcp({ ...env, ...override });
+    assert.equal(result.ok, false);
+    assert.equal(result.stage, "initialize");
+    assert.equal(result.code, "SCOPE_FORBIDDEN");
+    assert.doesNotMatch(JSON.stringify(result), /removed|global|guest|blog-public|fixture/);
+  }
+  // An unreadable configuration remains a launch problem, even if it
+  // contains an error code in its text.
+  writeFileSync(env.SAVALET_CONFIG, "mcp:\n  allowed_scopes: SCOPE_FORBIDDEN\n");
+  const malformed = await checkMcp(env);
+  assert.equal(malformed.ok, false);
+  assert.equal(malformed.code, "EARLY_EXIT");
+});
 
 test("doctor probes evidence search after a valid empty brief without changing the explicit binding", async t => {
   const root = mkdtempSync(join(tmpdir(), "MCP doctor-"));

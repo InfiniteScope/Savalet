@@ -1,4 +1,4 @@
-import { stdioBinding } from "./config.ts";
+import { McpScopeError, stdioBinding } from "./config.ts";
 import { createMcpEndpoint, serveStdio, toolError, type McpStdioIo } from "./protocol.ts";
 import { createToolCatalog, MCP_READ_ONLY_TOOL_NAMES, type McpServerOptions } from "./tool-catalog.ts";
 
@@ -9,6 +9,7 @@ export async function main(
   feedbackClient?: McpServerOptions["feedback_client"],
   io?: McpStdioIo,
   entry?: URL,
+  checkAccess = false,
 ): Promise<void> {
   const { config, current } = stdioBinding(env, entry);
   const catalog = createToolCatalog({
@@ -17,6 +18,9 @@ export async function main(
     preferences_only: preferencesOnly,
     feedback_client: feedbackClient,
   });
+  // Only the self-check needs a distinct diagnosis for an empty effective
+  // grant. Ordinary guest connections continue to advertise no private tools.
+  if (checkAccess && catalog.allowedScopes.length === 0) throw new McpScopeError();
   let runtime: ReturnType<typeof import("./tools.ts").openStdioTools> | undefined;
   const reconnect = () => toolError("MCP_RESTART_REQUIRED",
     "Savalet 已更新或原接入配置不再有效。请核对配置，在外部客户端重新连接 Savalet MCP。");

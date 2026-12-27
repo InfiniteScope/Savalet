@@ -2,6 +2,7 @@
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { isPreferenceClient, isPromptHook } from "@savalet/contracts/agent-clients";
+import { McpScopeError } from "./config.ts";
 import { main } from "./stdio.ts";
 
 // Node resolves symlinks and Windows junctions when loading the module, but
@@ -30,6 +31,7 @@ if (isMain && process.argv[2]?.startsWith("--prompt-hook=")) {
     if (client === "cursor") process.stdout.write(JSON.stringify({ continue: true }) + "\n");
   }
 } else if (isMain) {
+  const checkAccess = process.argv.length === 3 && process.argv[2] === "--check-access";
   const flags = process.argv.slice(2).filter(arg => arg.startsWith("--feedback-client"));
   const source = flags[0]?.match(/^--feedback-client=(.+)$/)?.[1];
   const feedback = isPreferenceClient(source) ? source : undefined;
@@ -37,10 +39,12 @@ if (isMain && process.argv[2]?.startsWith("--prompt-hook=")) {
     process.stderr.write("[savalet-mcp] 请选择一种有效的偏好接入模式\n");
     process.exitCode = 2;
   } else main(process.env, process.argv.includes("--preferences-only") || !!feedback,
-      feedback, undefined, new URL(import.meta.url)).catch(() => {
+      feedback, undefined, new URL(import.meta.url), checkAccess).catch(error => {
     // 启动异常可能含配置路径或私密值，不能直接转给外部客户端。
     process.stderr.write("[savalet-mcp] 启动失败，请核对安装、配置和当前访问授权。\n");
-    process.exitCode = 1;
+    // EX_NOPERM is reserved for the doctor's own startup check. No scope
+    // names, configuration values or startup exception text cross the pipe.
+    process.exitCode = checkAccess && error instanceof McpScopeError ? 77 : 1;
   });
 }
 

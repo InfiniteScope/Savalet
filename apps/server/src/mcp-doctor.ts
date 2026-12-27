@@ -44,7 +44,7 @@ export async function checkMcp(env: NodeJS.ProcessEnv = process.env): Promise<Mc
     .some(key => env[key] !== undefined)) return result("ACTION_FORBIDDEN");
   try {
     return await new Promise<McpCheck>((done) => {
-      const child = spawn(process.execPath, [serverEntry()], {
+      const child = spawn(process.execPath, [serverEntry(), "--check-access"], {
         env: childEnvironment(env), stdio: ["pipe", "pipe", "ignore"], windowsHide: true,
       });
       let failure: McpCheck | undefined;
@@ -59,6 +59,11 @@ export async function checkMcp(env: NodeJS.ProcessEnv = process.env): Promise<Mc
       child.stdout.on("error", () => stop("EARLY_EXIT"));
       child.once("close", code => {
         clearTimeout(timeout);
+        // Only this local entry in --check-access mode uses EX_NOPERM for
+        // an empty effective grant, before its first protocol response.
+        if (stage === "initialize" && code === 77 && (!failure || failure.code === "EARLY_EXIT")) {
+          return done(result("SCOPE_FORBIDDEN"));
+        }
         if (failure) return done(failure);
         if (stage !== "shutdown") return done(result("EARLY_EXIT"));
         if (code !== 0) return done(result("SHUTDOWN_FAILED"));
