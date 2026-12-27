@@ -170,7 +170,7 @@ function listener(port, key, dispatch, shutdown) {
   const recent = new Map();
   const started = Date.now();
   return async (req, res) => {
-    const reject = () => { res.writeHead(401, { Connection: "close" }); res.end(); };
+    const reject = (status = 401) => { res.writeHead(status, { Connection: "close" }); res.end(); };
     const headers = req.headers;
     if (req.socket.remoteAddress !== host || headers.host !== host + ":" + port ||
         req.url !== route || req.method !== "POST" || headers["content-type"] !== "application/json" ||
@@ -184,7 +184,10 @@ function listener(port, key, dispatch, shutdown) {
       request = openRequest(Buffer.concat(chunks).toString("utf8"), key);
       const now = Date.now();
       for (const [id, until] of recent) if (until < now) recent.delete(id);
-      if (request.time < started || recent.has(request.id) || recent.size >= 180) return reject();
+      if (request.time < started || recent.has(request.id)) return reject();
+      // Keep unexpired IDs. Only a fresh, authenticated request may learn
+      // the bridge is at capacity. The Savalet client maps 429 to DSH_BUSY.
+      if (recent.size >= 180) return reject(429);
       recent.set(request.id, now + 61_000);
     } catch { return reject(); }
     if (res.destroyed || shutdown.aborted) return;

@@ -130,6 +130,29 @@ test("reject replay, invalid envelopes, browser requests and misdirected replies
   assert.deepEqual(await post(body), reject);
 });
 
+test("a full replay window reports busy only for fresh authenticated requests and recovers", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const { post, key, info, state, search } = await fixture(t);
+  // One info request was issued by fixture(). Keep every accepted ID live.
+  const first = sealRequest({ action: "info" }, key);
+  assert.equal((await post(first.body)).status, 200);
+  for (let i = 2; i < 180; i++) {
+    assert.equal((await post(sealRequest({ action: "info" }, key).body)).status, 200);
+  }
+  const request = sealRequest({ action: "search", query: "Plan", fingerprint: info.fingerprint }, key);
+  assert.deepEqual(await post(request.body), { status: 429, body: "" });
+  const reject = { status: 401, body: "" };
+  assert.deepEqual(await post(first.body), reject);
+  assert.deepEqual(await post(sealRequest({ action: "info" }, randomBytes(32).toString("base64url")).body), reject);
+  assert.deepEqual(await post(request.body, { Origin: "https://example.org" }), reject);
+  assert.equal(state.calls.length, 0);
+  now += 61_001;
+  assert.deepEqual(await post(first.body), reject);
+  assert.equal((await search()).ok, true);
+  assert.equal(state.calls.length, 1);
+});
+
 test("visibility, rerank, approval-time changes, post-call changes and content filters fail closed", async t => {
   const { state, info, search, send } = await fixture(t);
   assert.equal(info.scope, "selected");
