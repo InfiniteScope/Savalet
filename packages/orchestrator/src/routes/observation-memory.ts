@@ -15,9 +15,23 @@ export interface Observation {
   receipt?: string;
   folded?: boolean;
   excerpt?: string;
+  /** Digest of a substantive read, assigned by LookupReview. */
+  lookup?: string;
   ids?: readonly string[];
   pinned?: boolean;
   readFailure?: string;
+}
+
+// Use only the redacted, already visible tool envelope. Do not expand nested
+// strings, include arguments, or turn an old excerpt into a fresh tool call.
+function archivedRead(text: string) {
+  try {
+    const { tool_name, status, content, truncated } = JSON.parse(text.slice(text.indexOf("{")));
+    if (status !== "success" || typeof tool_name !== "string" || !content) return;
+    const body = redactText(JSON.stringify(content));
+    const excerpt = body.length > 240 ? body.slice(0, 160) + "…" + body.slice(-76) : body;
+    return JSON.stringify([tool_name, excerpt, ...(truncated || content.truncated || body !== excerpt ? ["partial"] : [])]);
+  } catch { return; }
 }
 
 // Older pages used to disappear completely after ten observations. Keep
@@ -26,10 +40,19 @@ export interface Observation {
 export class SourceMemory {
   private readonly earlier: Observation[] = [];
   private readonly pinned = new Map<string, string>();
+  private readonly reads = new Map<string, string>();
 
   remember(row: Observation | undefined) {
     if (row?.pinned && row.file && !this.pinned.has(row.file) && this.pinned.size < 2) {
       this.pinned.set(row.file, row.text);
+      return;
+    }
+    if (row?.lookup && !row.file && !row.ids?.length) {
+      const excerpt = archivedRead(row.text);
+      if (excerpt) {
+        this.reads.set(row.lookup, excerpt);
+        if (this.reads.size > 48) this.reads.delete(this.reads.keys().next().value!);
+      }
       return;
     }
     if (!row || !(row.excerpt || row.ids?.length)) return;
@@ -45,7 +68,7 @@ export class SourceMemory {
   }
 
   render(rows: readonly Observation[], collected: ReadonlyMap<string, Evidence>, query: string): string[] {
-    if (!this.earlier.length && !this.pinned.size) return [];
+    if (!this.earlier.length && !this.pinned.size && !this.reads.size) return [];
     const active = new Set(rows.flatMap(row => row.ids ?? []));
     const excerpts = new Set(rows.map(row => row.excerpt));
     const output: string[] = [];
@@ -68,6 +91,11 @@ export class SourceMemory {
           evidenceWindow(item, query, 280).text])));
         active.add(id);
       }
+    }
+    // File and citation excerpts retain priority and the same shared budget.
+    if (this.reads.size) {
+      const live = new Set(rows.map(row => row.lookup));
+      for (const [digest, excerpt] of this.reads) if (!live.has(digest)) add(excerpt);
     }
     const references = [...this.pinned].filter(([file])=>!rows.some(row=>row.file === file)).map(([,text])=>text);
     return [

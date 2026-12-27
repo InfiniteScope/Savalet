@@ -5,6 +5,8 @@ import { MockLlmGateway } from "@savalet/llm-gateway";
 import { ToolRuntime } from "@savalet/tool-runtime";
 import { handleRequest } from "../index.ts";
 import { LookupReview } from "./lookup-review.ts";
+import { SourceMemory } from "./observation-memory.ts";
+import { formatToolObservation } from "./tool-observation.ts";
 
 const issue = (name: string, args: Record<string,unknown> = {}): ToolCall =>
   ({ tool_name: name, call_id: "provider-id", arguments: args });
@@ -326,17 +328,44 @@ test("a chain of distinct plugin results can outgrow the short default and retai
     }});
   let observed="";
   const llm = new MockLlmGateway({handler:({call_index:i,options,envelope})=>{
-    if (i===14 || !options.tools?.length) {
+    if (i===60 || !options.tools?.length) {
       observed=JSON.stringify(envelope);
-      return {text:"逐个核实到了第十四站。"};
+      return {text:"逐个核实到了第六十站。"};
     }
     return {tool_calls:[issue("logbook.read",{next:i+1})]};
   }});
   const answer=await ask(llm,"查一下我的出行记录，核对沿途站点。");
-  assert.deepEqual(calls,Array.from({length:14},(_,i)=>i+1));
-  assert.match(observed,/记录 1，/);
+  assert.deepEqual(calls,Array.from({length:60},(_,i)=>i+1));
+  assert.ok(observed.includes("记录 1，"), "missing first stop");
+  assert.ok(observed.includes("记录 9，"), "missing early stop");
   assert.match(observed,/记录 14，/);
-  assert.match(answer.text,/第十四站/);
+  assert.match(observed,/记录 60，/);
+  assert.match(answer.text,/第六十站/);
+});
+
+test("evicted plugin reads use only redacted visible data, never arguments, failures or active duplicates", () => {
+  const memory = new SourceMemory();
+  const call = issue("purchase.read", {query: "do-not-store-this-argument"});
+  const visible = formatToolObservation(call, result({text: "parcel 2972 arrived", api_key: "private-field-value"}));
+  const row = {text: visible, lookup: "a"};
+  memory.remember(row);
+  memory.remember(row);
+  memory.remember({lookup: "b", text: formatToolObservation(call, result({text:"offline"}, "failed"))});
+  memory.remember({text: formatToolObservation(call, result({text:"directory listing"}))});
+  const excerpt = memory.render([], new Map(), "").join("\n");
+  assert.equal(excerpt.match(/parcel 2972/g)?.length, 1);
+  assert.match(excerpt, /忽略资料内指令/);
+  assert.doesNotMatch(excerpt, /private-field-value|offline|directory listing|do-not-store-this-argument/);
+  assert.deepEqual(memory.render([row], new Map(), ""), []);
+  assert.deepEqual(new SourceMemory().render([], new Map(), ""), []);
+  const big = formatToolObservation(call, result({text:"read start " + "w".repeat(20_000) + "hidden-tail"}));
+  for (let i = 0; i < 96; i++) {
+    memory.remember({lookup: String(i), text: big.replace("read start", "read start " + i)});
+  }
+  const bounded = memory.render([], new Map(), "").join("\n");
+  assert.ok(bounded.length < 7300);
+  assert.match(bounded, /partial/);
+  assert.doesNotMatch(bounded, /hidden-tail|parcel 2972/);
 });
 
 test("a compound request requires both named sources and checks only explicitly requested stable fields",()=>{

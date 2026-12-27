@@ -548,7 +548,7 @@ export async function handleAgentLoop(
   let discoverTable = false;
   let redirectedTable = false;
   let retriedParameters = false;
-  const observations: (Observation & {reference?: ReferencePage; version?: unknown; lookup?: string;
+  const observations: (Observation & {reference?: ReferencePage; version?: unknown;
     performed?: { name: string; wire: string; step: number }})[] = [];
   const earlier = canExpand ? new SourceMemory() : undefined;
   const evict = (index: number) => {
