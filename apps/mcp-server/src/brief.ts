@@ -251,15 +251,6 @@ function isUsableEvidence(value: unknown, scopes: readonly string[]): value is E
   );
 }
 
-function clip(text: string, maxChars: number): { text: string; truncated: boolean } {
-  if (maxChars <= 0) return { text: "", truncated: text.length > 0 };
-  if (text.length <= maxChars) return { text, truncated: false };
-  return {
-    text: `${text.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`,
-    truncated: true,
-  };
-}
-
 function buildContext(options: ContextBriefOptions, now: number): {
   ctx: RequestContext;
   scopes: string[];
@@ -598,8 +589,8 @@ export async function buildContextBrief(
   for (const [index, section] of sections.entries()) {
     const { evidence, locator, evidenceId, title, score, heading, plain } = section;
     const bodyBudget = budgets[index]!;
-    const body = plain === undefined || (shortLookup && plain.length > bodyBudget)
-      ? evidenceWindow(evidence, query, bodyBudget) : clip(plain, bodyBudget);
+    const body = plain === undefined || plain.length > bodyBudget
+      ? evidenceWindow(evidence, query, bodyBudget) : { text: plain, truncated: false };
     if (body.truncated) truncated = true;
     rendered += `${heading}${body.text}\n`;
 

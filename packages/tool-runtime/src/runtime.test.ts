@@ -644,6 +644,38 @@ test("knowledge.search refreshes settings and redacts the joined window before c
   assert.deepEqual(flags, [true, false]);
 });
 
+test("knowledge search focuses a tail hit and leaves a cursor for the unseen prefix", async () => {
+  const ipc = createMockSavaletdClient({ files: [] });
+  ipc.searchIndex = async () => ({hits: [{ ...PUBLIC_EVIDENCE,
+    text: "other line\n".repeat(90) + "inspection window 2028, every Friday",
+  }]});
+  const runtime = new ToolRuntime();
+  for (const tool of createCoreToolAdapters(ipc, { evidence_text_chars: 64 })) runtime.register(tool);
+  const result = await runtime.invoke(guestCtx(), {
+    call_id: "search", tool_name: "knowledge.search", arguments: { query: "inspection window 2028" },
+  });
+  assert.equal(result.status, "success");
+  assert.match(JSON.stringify(result.content.hits), /every Friday/);
+  assert.equal(result.truncated, true);
+  assert.equal(result.next_cursor, "doc:d_pub:line:42");
+});
+
+test("a cut cannot expose text from an otherwise redacted multi-line key", async () => {
+  const ipc = createMockSavaletdClient({ files: [] });
+  const label = "PRIVATE KEY";
+  ipc.searchIndex = async () => ({hits: [{ ...PUBLIC_EVIDENCE,
+    text: ["intro", "-----BEGIN " + label + "-----", "mock-data-".repeat(32), "-----END " + label + "-----", "end"].join("\n"),
+  }]});
+  const runtime = new ToolRuntime();
+  for (const tool of createCoreToolAdapters(ipc, { evidence_text_chars: 72 })) runtime.register(tool);
+  const result = await runtime.invoke(guestCtx(), {
+    call_id: "search", tool_name: "knowledge.search", arguments: { query: "intro" },
+  });
+  assert.equal(result.status, "success");
+  assert.match(JSON.stringify(result.content.hits), /redacted-secret/);
+  assert.doesNotMatch(JSON.stringify(result.content.hits), /mock-data|PRIVATE KEY/);
+});
+
 test("a clipped hit resumes on the incomplete line, not the following one", async () => {
   const ipc = createMockSavaletdClient({ files: [] });
   ipc.searchIndex = async () => ({ hits: [{ ...PUBLIC_EVIDENCE, text: "abc\n" + "x".repeat(300) }] });

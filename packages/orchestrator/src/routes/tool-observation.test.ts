@@ -44,6 +44,25 @@ test("large search results keep every citation and line location in valid JSON",
   assert.equal(row.truncated, true);
 });
 
+test("repacking many tool hits keeps the match and each evidence ID", () => {
+  const hits = Array.from({ length: 15 }, (_, i) => ({
+    evidence_id: "ev_" + i, doc_id: "d" + i, title: "Archive",
+    locator: { start_line: 1, end_line: 4 }, text: "other ".repeat(192) + "start time 15:30",
+  }));
+  const text = formatToolObservation(
+    { call_id: "read", tool_name: "knowledge.search", arguments: { query: "start time" } },
+    result({ hits }, { evidence_ids: hits.map(h => h.evidence_id) }),
+  );
+  const json = text.slice(text.indexOf("{"));
+  assert.ok(json.length <= MAX_AGENT_OBSERVATION_CHARS);
+  const found = JSON.parse(json).content.hits;
+  assert.equal(found.length, 15);
+  for (const [i, row] of found.entries()) {
+    assert.equal(row.evidence_id, hits[i]!.evidence_id);
+    assert.match(row.text, /start time 15:30/);
+  }
+});
+
 test("truncation preserves redaction, status and the continuation marker", () => {
   const row = observation("web.fetch", result({ text: "D:\\private\\memo.txt\n" + "abc".repeat(7000) },
     { next_cursor: "offset:4096", truncated: true }));

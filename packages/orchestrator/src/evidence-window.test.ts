@@ -55,6 +55,12 @@ test("redaction precedes cropping even for a key split across the matching and a
   assert.doesNotMatch(output, /PRIVATE KEY|sensitive-part|redact-it/);
 });
 
+test("a similar identifier at the start cannot crowd out the exact record", () => {
+  const text = "AB-120 retired. AB-12.2 withdrawn. " + "abc ".repeat(240) + "AB-12 approved.";
+  assert.match(evidenceWindow({ ...passage, text }, "AB-12", 52).text, /AB-12 approved/);
+  assert.match(evidenceWindow({ ...passage, text }, "ＡＢ-１２", 52).text, /AB-12 approved/);
+});
+
 test("all cropped bodies stay in budget and preserve UTF-16 boundaries", () => {
   for (const n of [0, 1, 8, 12, 100, 1300, 3179, 3180, 3181, 3199, 3200, 3201, 4001]) {
     for (const prefix of [0, 1, 1200, 3200]) {

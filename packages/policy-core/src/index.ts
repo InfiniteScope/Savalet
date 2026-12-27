@@ -1,5 +1,5 @@
 import { createEvidenceWindows } from "./evidence-window.ts";
-export { MAX_PROMPT_EVIDENCE_CHARS, topicTokens } from "./evidence-window.ts";
+export { MAX_PROMPT_EVIDENCE_CHARS, topicTokens, focusExcerpt } from "./evidence-window.ts";
 import type {
   PolicyDecision,
   PolicyReasonCode,

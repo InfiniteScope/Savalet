@@ -1895,6 +1895,26 @@ test("MCP applies version and workspace checks before taking the requested page"
   assert.equal(brief.evidences[0]?.evidence_id, "ev_new");
 });
 
+test("MCP search and explicit brief budgets retain a late match even without neighbours", async () => {
+  const ipc = makeIpc();
+  const query = "calibration schedule";
+  ipc.searchIndex = async () => ({ hits: [{
+    ...PUBLIC_EVIDENCE, text: "regulations\n".repeat(560) + "calibration schedule = quarterly",
+  }] });
+  const brief = await buildContextBrief({ ipc, allowed_scopes: ["blog-public"] },
+    { query, max_chars: 1200, max_evidence: 1 });
+  assert.match(brief.evidences[0]!.excerpt, /schedule = quarterly/);
+  assert.ok(brief.truncated);
+  const { server } = makeServer({ ipc });
+  const result = await rpc(server, "tools/call", {
+    name: "savalet_search_evidence", arguments: { query, top_k: 1 },
+  });
+  const excerpt = toolPayload(result).hits[0];
+  assert.equal(excerpt.evidence_id, PUBLIC_EVIDENCE.evidence_id);
+  assert.match(excerpt.text, /schedule = quarterly/);
+  assert.ok(excerpt.text.length <= 4000);
+});
+
 test("MCP separates requested output fields and file identifiers from document content", async () => {
   const ipc = makeIpc();
   const queries: string[] = [];

@@ -264,9 +264,9 @@ function createExecutor(
         visible_scopes: allowedScopes, ...(workspaceId ? { workspace_id: workspaceId } : {}), query, mode,
       }, topK, () => policy(ctx, "catalog.read").allowed,
       scope => policy(ctx, "knowledge.slice", { scope }).allowed);
-      const sanitized = distinctEvidenceWindows(hits).map(hit => sanitizeEvidence(
-        hit.context_before || hit.context_after ? { ...hit, text: evidenceWindow(hit, query, MAX_EVIDENCE_CHARS).text } : hit,
-      ));
+      const sanitized = distinctEvidenceWindows(hits).map(hit => sanitizeEvidence({
+        ...hit, text: evidenceWindow(hit, query, MAX_EVIDENCE_CHARS).text,
+      }));
       return textResult({ hits: sanitized, count: sanitized.length, visible_scopes: allowedScopes });
     } catch (error) {
       return toolError(knowledgeFailureCode(error));

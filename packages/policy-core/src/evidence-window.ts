@@ -35,37 +35,52 @@ function slice(text: string, start: number, end: number): string {
   return text.slice(start, end);
 }
 
-function focus(text: string, query: string, limit: number): string {
-  if (limit <= 2) return slice(text, 0, limit);
-  if (text.length <= limit) return text;
-  const q = query.trim().slice(0, 500).toLowerCase();
-  const identifiers = q.match(/[a-z0-9]+(?:[_.-][a-z0-9]+)+|[\p{Script=Han}]{3,}/gu) ?? [];
+/** Select a contiguous excerpt from already redacted text. The caller can
+ * distinguish a missing prefix from a tail cut when computing a read cursor. */
+export function focusExcerpt(text: string, query: string, limit: number) {
+  if (limit <= 2) return { text: slice(text, 0, Math.max(0, limit)), start: 0 };
+  if (text.length <= limit) return { text, start: 0 };
+  const q = query.trim().slice(0, 500).normalize("NFKC").toLowerCase();
+  const identifiers = q.match(/[a-z0-9]+(?:[_.-][a-z0-9]+)+|[\p{Script=Han}]{3,}|\b\d{2,}\b/gu) ?? [];
   const terms = [...new Set([...identifiers, ...topicTokens(q)])].slice(0, 64);
   // Preserve UTF-16 offsets for the single character whose default lowercase
   // expands into two code points. All scoring still uses the selected text.
   const lower = text.replaceAll("İ", "i").toLowerCase();
   const starts = new Set([0, text.length - limit + 1]);
+  // Score full identifiers against the original boundaries. A window ending
+  // halfway through "AB-120" must not turn that token into a match for AB-12.
+  const exact = new Map<string, number>();
+  for (const key of new Set(identifiers.filter(t => /^[a-z0-9]/.test(t)).slice(0, 12))) {
+    for (let i = lower.indexOf(key); i !== -1; i = lower.indexOf(key, i + 1)) {
+      const j = i + key.length;
+      if (/[\w-]/.test((lower[i - 1] ?? "") + (lower[j] ?? "")) ||
+        (lower[j] === "." && /\d/.test(lower[j + 1] ?? ""))) continue;
+      exact.set(key, i);
+      break;
+    }
+  }
   // 只对超长正文做局部选择。相邻窗口互相覆盖，罕见标识符即使在末尾也能参与。
   const step = Math.max(Math.floor(limit / 4), Math.ceil(text.length / 48));
   for (let offset = step; offset < text.length - limit; offset += step) starts.add(offset);
-  for (const key of [q, ...identifiers.slice(0, 4)]) {
+  for (const key of [q, ...terms.slice(0, 12)]) {
     if (key.length < 2) continue;
-    const match = lower.indexOf(key);
+    const match = exact.get(key) ?? lower.indexOf(key);
     if (match >= 0) starts.add(Math.max(0, Math.min(text.length - limit + 1, match - Math.floor(limit / 2))));
   }
 
   let best = -1;
-  let result = "";
+  let result = { text: "", start: 0 };
   for (const start of starts) {
     const width = limit - Number(start > 0);
     const end = start + width < text.length ? start + width - 1 : text.length;
     const body = slice(text, start, end);
     const part = body.toLowerCase();
-    const score = terms.reduce((sum, token) => sum + Number(part.includes(token)), 0)
+    let score = terms.reduce((sum, token) => sum + Number(part.includes(token)), 0)
       + (q.length >= 2 && part.includes(q) ? terms.length + 1 : 0);
+    for (const [id, pos] of exact) if (pos >= start && pos + id.length <= end) score += 2;
     if (score > best) {
       best = score;
-      result = (start ? "…" : "") + body + (end < text.length ? "…" : "");
+      result = { text: (start ? "…" : "") + body + (end < text.length ? "…" : ""), start };
     }
   }
   return result;
@@ -76,7 +91,7 @@ export function createEvidenceWindows(redactText: (text: string, options?: { pre
     const before = typeof evidence.context_before === "string" ? evidence.context_before.trim() : "";
     const core = typeof evidence.text === "string" ? evidence.text : "";
     const after = typeof evidence.context_after === "string" ? evidence.context_after.trim() : "";
-    if (!before && !after) return ["", redactText(core), ""];
+    if (!before && !after) return ["", redactText(core, { preserve_line_breaks: true }), ""];
     // 先整体脱敏，再按原行数拆回三段。密钥可能跨过相邻块与命中段的边界。
     const raw = [before, core, after].join("\n");
     const clean = redactText(raw, { preserve_line_breaks: true });
@@ -118,7 +133,7 @@ export function createEvidenceWindows(redactText: (text: string, options?: { pre
   /** 命中段先占预算，剩余空间再给最靠近它的前后文。 */
   function evidenceWindow(evidence: Evidence, query: string, limit = MAX_PROMPT_EVIDENCE_CHARS) {
     const [before, core, after] = redactedParts(evidence);
-    const anchor = focus(core, query, limit);
+    const { text: anchor, start } = focusExcerpt(core, query, limit);
     const budget = limit - anchor.length;
     const left = before ? BEFORE.length + before.length + 1 : 0;
     const right = after ? AFTER.length + after.length : 0;
@@ -135,6 +150,9 @@ export function createEvidenceWindows(redactText: (text: string, options?: { pre
       hasBefore: Boolean(prefix),
       hasAfter: Boolean(suffix),
       truncated: anchor !== core || prefix !== before || suffix !== after,
+      coreTruncated: anchor !== core,
+      // Never skip a hidden prefix. Otherwise re-read the incomplete line.
+      resumeLineOffset: start === 0 && anchor !== core ? anchor.split("\n").length - 1 : 0,
     };
   }
   return { distinctEvidenceWindows, evidenceWindow, redactedParts };

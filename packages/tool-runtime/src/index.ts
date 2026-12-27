@@ -20,7 +20,6 @@ import {
   effectiveVisibleScopes,
   evaluatePolicy,
   evidenceWindow,
-  redactedEvidenceParts,
   redactText,
   redactToolResult,
   type AuditTrail,
@@ -555,22 +554,16 @@ function isUsableEvidence(value: unknown): value is Evidence {
 function compactEvidence(evidence: Evidence, maxChars: number, query: string): CompactEvidenceResult {
   // Do not emit raw neighbours alongside their redacted, budgeted rendering.
   const { context_before, context_after, context_start_line, context_end_line, ...core } = evidence;
-  const hasContext = context_before || context_after;
-  const rawText = hasContext ? redactedEvidenceParts(evidence)[1] : (evidence.text ?? "");
-  const kept = rawText.length > maxChars ? rawText.slice(0, maxChars) : rawText;
-  const textTruncated = rawText.length > maxChars;
+  const window = evidenceWindow(evidence, query, maxChars);
   return {
     evidence: {
       ...core,
       title: typeof evidence.title === "string" ? evidence.title : "",
       locator: isRecord(evidence.locator) ? evidence.locator : {},
-      text: textTruncated ? `${kept}${TRUNCATION_MARKER}` :
-        hasContext ? evidenceWindow(evidence, query, maxChars).text : kept,
+      text: window.text,
     },
-    text_truncated: textTruncated,
-    // A hit can start in the middle of a line. Re-read the line that
-    // contained the cut rather than skipping the rest of that line.
-    resume_line: (evidence.locator?.start_line ?? 1) + kept.split("\n").length - 1,
+    text_truncated: window.coreTruncated,
+    resume_line: (evidence.locator?.start_line ?? 1) + window.resumeLineOffset,
   };
 }
 

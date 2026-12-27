@@ -1,5 +1,5 @@
 import type { ToolCall, ToolResult } from "@savalet/contracts";
-import { redactText, redactToolResult } from "@savalet/policy-core";
+import { focusExcerpt, redactText, redactToolResult } from "@savalet/policy-core";
 import { MAX_AGENT_OBSERVATION_CHARS, isRecord, safeLabel } from "../shared.ts";
 
 export const FULL_READ_LABEL = "工作区、路径、全文 ";
@@ -8,7 +8,7 @@ export function isPatchTool(name: string): boolean {
   return name === "research.patch_note" || name === "local_notes.patch";
 }
 
-function shortHit(hit: unknown, chars: number): unknown {
+function shortHit(hit: unknown, chars: number, query: string): unknown {
   if (!isRecord(hit)) return hit;
   const { evidence_id, doc_id, title, locator, text, text_truncated } = hit;
   return {
@@ -17,7 +17,7 @@ function shortHit(hit: unknown, chars: number): unknown {
       workspace_id: locator.workspace_id, path: locator.path, start_line: locator.start_line, end_line: locator.end_line,
     } : {}),
     ...(typeof text === "string" ? {
-      text: text.slice(0, chars), text_truncated: !!text_truncated || text.length > chars,
+      text: focusExcerpt(text, query, chars).text, text_truncated: !!text_truncated || text.length > chars,
     } : {}),
   };
 }
@@ -118,8 +118,9 @@ export function formatToolObservation(call: ToolCall, rawResult: ToolResult, com
   }
   // Give each result a snippet and a location instead of losing later hits.
   if (call.tool_name === "knowledge.search" && Array.isArray(content.hits)) {
+    const query = typeof call.arguments.query === "string" ? call.arguments.query : "";
     for (const size of [900, 480, 240, 120, 48, 0]) {
-      const hits = content.hits.map((hit) => shortHit(hit, size));
+      const hits = content.hits.map((hit) => shortHit(hit, size, query));
       const row = JSON.stringify({ ...meta, truncated: true, content: { hits } });
       if (row.length <= limit) return label + row;
     }
