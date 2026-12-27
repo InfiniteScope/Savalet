@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { active, desktopUpdateTask, pollDelay, progressLabel, readBackgroundSnapshot, ringFraction, stateLabel, taskLabel, type Task } from "./client/lib/background-tasks.ts";
+import { active, desktopUpdateTask, pollDelay, progressLabel, readBackgroundSnapshot, ringFraction, stateLabel, taskLabel, taskTitles, type Task } from "./client/lib/background-tasks.ts";
 
 const observed_at = "2026-10-01T09:31:30.000Z";
 const scan: Task = { id: "job", state: "running", kind: "indexing", progress: { unit: "files", done: 3, total: 8 } };
@@ -26,6 +26,20 @@ test("task display uses only known statuses and never returns raw paths, credent
       { observed_at, tasks: [{ ...scan, state: "unknown" }] }, { observed_at, tasks: [{ ...scan, kind: "constructor" }] }]) {
     assert.throws(() => readBackgroundSnapshot(raw));
   }
+});
+
+test("same-name jobs remain distinguishable on completion while translation packages have their own label", () => {
+  const first: Task = { ...scan, id: "zz-private", state: "completed", started_at: observed_at };
+  const later: Task = { ...scan, id: "aa-private", started_at: "2026-10-01T09:33:00.000Z" };
+  const pack: Task = { id: "pack", kind: "translation", state: "running", progress: bytes };
+  const text: Task = { id: "sentence", kind: "translation", state: "running" };
+  const titles = taskTitles([later, text, pack, first], false);
+  assert.equal(titles.get(first), "知识库索引 · 1");
+  assert.equal(titles.get(later), "知识库索引 · 2");
+  assert.equal(titles.get(pack), "安装离线翻译包");
+  assert.equal(titles.get(text), "翻译");
+  assert.equal(taskTitles([pack], true).get(pack), "Installing translation pack");
+  assert.doesNotMatch([...titles.values()].join(), /private/);
 });
 
 test("ring measures comparable work by volume and never invents progress when totals are missing", () => {

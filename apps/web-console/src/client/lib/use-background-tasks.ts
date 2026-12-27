@@ -160,10 +160,11 @@ export function useBackgroundTasks(enabled: boolean, open: boolean, source: Sour
     if (open && enabled) refresh.current();
   }, [open, enabled]);
 
-  const live = !enabled || status.error === "denied" ? undefined : updateTask;
-  const tasks = enabled ? status.snapshot?.tasks ?? [] : [];
   return {
-    ...status, tasks: live ? [...tasks, live] : tasks,
+    ...status,
+    // A missing task endpoint cannot make a native download stale. Its
+    // own updater (or the companion's mirror) controls its lifetime.
+    updateTask: enabled && status.error !== "denied" ? updateTask : undefined,
     retry: () => refresh.current(),
   };
 }

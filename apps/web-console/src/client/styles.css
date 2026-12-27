@@ -14104,6 +14104,14 @@ pre code.syntax-code { font-family: inherit; color: inherit; font-size: inherit;
   .v2-brand-name { display: none; }
   .v2-brand { padding-right: 0; }
 }
+@media (max-width: 359px) {
+  /* Keep the task ring and window controls separate from the sidebar toggle. */
+  .v2-topbar-desktop .v2-icon-btn { min-width: 30px; padding-inline: 0; }
+  .v2-topbar-desktop .v2-win-btn { width: 32px; }
+}
+@media (max-width: 319px) {
+  .v2-topbar-desktop .v2-brand { display: none; }
+}
 
 /* ---------- Context length continuous slider & direct numeric input ---------- */
 .v2-setting-row.v2-ctx-threshold-row {

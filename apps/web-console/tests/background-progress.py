@@ -80,6 +80,12 @@ def check_layout(page):
         if el.is_visible():
             b = el.bounding_box()
             assert b["x"] >= 0 and b["x"] + b["width"] <= page.viewport_size["width"] + 1, b
+    for el in page.locator(".v2-topbar button, .sv-mini-card > header button, .sv-task-popover > header button").all():
+        if el.is_visible():
+            assert el.evaluate("""e => {
+                const b = e.getBoundingClientRect();
+                return e.contains(document.elementFromPoint(b.x+b.width/2, b.y+b.height/2));
+            }"""), el.get_attribute("title")
 
 
 def exercise(browser, lang, theme, size, width, desktop, capture=False, live=False, guest=False):
@@ -280,6 +286,16 @@ def exercise(browser, lang, theme, size, width, desktop, capture=False, live=Fal
         current = snapshot([row("active", "migration", completed=2, total=8), row("queued", "import", "queued", 0, 2)])
         refresh.click()
         expect(trigger.locator(".sv-task-arc")).to_have_attribute("stroke-dasharray", "20 100")
+        current = snapshot([row("a", "indexing", "completed", 10, 10),
+                            row("b", "indexing", "queued", 0, 2)])
+        refresh.click()
+        expect(trigger).to_have_attribute("title", re.compile("Queued" if en else "排队中"))
+        expect(panel.locator("li strong").first).to_contain_text(" · 2")
+        expect(panel.locator("li strong").last).to_contain_text(" · 1")
+        current = snapshot([row("a", "translation"), row("b", "translation", "running", 4096, 65536, unit="bytes")])
+        refresh.click()
+        expect(panel).to_contain_text("Installing translation pack" if en else "安装离线翻译包")
+        expect(panel).to_contain_text("4 / 64 KiB")
         mode = "invalid"
         refresh.click()
         expect(panel).to_contain_text("last snapshot" if en else "上次读取")
@@ -305,6 +321,16 @@ def exercise(browser, lang, theme, size, width, desktop, capture=False, live=Fal
         refresh.click()
         expect(panel).to_contain_text("Update the local" if en else "请更新本地")
         mode = "data"
+        if desktop and en:
+            current = snapshot([row(str(i), "chat") for i in range(123)])
+            refresh.click()
+            expect(panel.locator(".sv-task-total")).to_have_text("123")
+            for narrow in (320, 280):
+                page.set_viewport_size(dict(width=narrow, height=360))
+                check_layout(page)
+                assert panel.locator(".sv-task-total").evaluate(
+                    "e => e.clientHeight <= parseFloat(getComputedStyle(e).lineHeight)+3")
+            page.set_viewport_size(dict(width=width, height=790))
         current = snapshot([row(str(i), "chat") for i in range(30)])
         refresh.click()
         expect(panel.locator("li")).to_have_count(30)
@@ -414,6 +440,32 @@ def exercise(browser, lang, theme, size, width, desktop, capture=False, live=Fal
             assert "PRIVATE_NOTES" not in mini_panel.inner_text()
             messages = mini.evaluate("received.filter(m => m.phase === 'downloading')")
             assert messages and all(set(m) == {"type", "phase", "received", "total"} for m in messages), messages
+            # Service snapshots and native downloads have independent health.
+            # A failed read cannot animate old jobs or hide the live download.
+            for failure in ("invalid", "404"):
+                mode = failure
+                if not panel.is_visible():
+                    trigger.click()
+                else:
+                    refresh.click()
+                mini_panel.locator(".sv-task-refresh").click()
+                for view, control in [(panel, trigger), (mini_panel, button)]:
+                    expect(view.locator(".sv-task-notice")).to_be_visible()
+                    expect(view.locator(".sv-task-total")).to_have_text("1")
+                    expect(view).to_contain_text("64 / 512 KiB")
+                    expect(control.locator(".sv-task-arc")).to_have_attribute("stroke-dasharray", "12.5 100")
+                    if failure == "404":
+                        expect(view.locator("li")).to_have_count(1)
+            mode = "403"
+            refresh.click()
+            mini_panel.locator(".sv-task-refresh").click()
+            for view in [panel, mini_panel]:
+                expect(view.locator("li")).to_have_count(0)
+            mode = "data"
+            refresh.click()
+            mini_panel.locator(".sv-task-refresh").click()
+            expect(mini_panel).to_contain_text("64 / 512 KiB")
+            expect(panel).to_contain_text("64 / 512 KiB")
             updater.update(phase="idle", received=0, total=None, next=None)
             expect(mini_panel).not_to_contain_text("64 / 512 KiB")
             assert update_calls and all(p == page for p in update_calls)

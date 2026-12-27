@@ -106,6 +106,33 @@ export function desktopUpdateTask(value: unknown): Task | undefined {
 export const active = (task: Task) => task.state === "running" || task.state === "queued";
 export const taskLabel = (kind: Task["kind"], en: boolean) =>
   (member(labels, kind) ? labels[kind] : updateLabels[kind])[en ? 1 : 0];
+
+export function taskTitle(task: Task, en: boolean) {
+  // Offline pack installs report bytes. Text translation never does.
+  return task.kind === "translation" && task.progress?.unit === "bytes"
+    ? en ? "Installing translation pack" : "安装离线翻译包"
+    : taskLabel(task.kind, en);
+}
+
+// Keep duplicates distinct when one moves from running to recent. A
+// snapshot may interleave both groups. Never surface raw job IDs.
+export function taskTitles(tasks: readonly Task[], en: boolean) {
+  const groups = new Map<string, Task[]>();
+  for (const task of tasks) {
+    const title = taskTitle(task, en);
+    const group = groups.get(title);
+    if (group) group.push(task);
+    else groups.set(title, [task]);
+  }
+  const titles = new Map<Task, string>();
+  for (const [title, group] of groups) {
+    group.sort((a, b) => (a.started_at ? Date.parse(a.started_at) : 0) - (b.started_at ? Date.parse(b.started_at) : 0)
+      || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    group.forEach((task, index) => titles.set(task, group.length > 1 ? title + " · " + (index + 1) : title));
+  }
+  return titles;
+}
+
 // A file counts as processed even if indexing failed. Do not infer a
 // successful count from files_done or turn a partial result into a full one.
 export function displayState(task: Task) {

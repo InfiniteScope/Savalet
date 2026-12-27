@@ -33,6 +33,7 @@
 .sv-task-popover header { border-bottom: 1px solid var(--line-subtle); }
 .sv-task-popover h2 { margin: 0; font-size: .9375rem; font-weight: 610; }
 .sv-task-total {
+  flex: none; white-space: nowrap;
   background: color-mix(in srgb, var(--task-green) 9%, transparent); color: var(--task-green);
   padding: 1px 6px; font-size: .75rem; font-weight: 600; min-width: 20px; text-align: center; border-radius: 6px;
 }
@@ -87,6 +88,10 @@
 .sv-mini.is-dropping .sv-task-toggle.is-pill { pointer-events: none; }
 @keyframes sv-task-turn { from { transform: rotate(-90deg); } to { transform: rotate(270deg); } }
 @keyframes sv-task-appear { from { opacity: .3; transform: translateY(-3px); } }
+@media (max-width: 359px) {
+  .sv-task-popover header { padding-inline: 10px; gap: 4px; }
+  .sv-task-popover h2 { font-size: .85rem; }
+}
 @media (prefers-reduced-motion: reduce) {
   .sv-task-popover, .sv-task-ring.is-moving .sv-task-arc { animation: none; }
   .sv-task-ring.is-active .sv-task-arc { transition: none; }

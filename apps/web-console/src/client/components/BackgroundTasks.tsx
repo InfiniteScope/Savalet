@@ -1,7 +1,7 @@
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { UpdateState } from "../lib/api.ts";
-import { active, displayState, progressLabel, ringFraction, stateLabel, taskLabel, type Task } from "../lib/background-tasks.ts";
+import { active, displayState, progressLabel, ringFraction, stateLabel, taskLabel, taskTitle, taskTitles, type Task } from "../lib/background-tasks.ts";
 import { useBackgroundTasks } from "../lib/use-background-tasks.ts";
 import { CheckIcon, CloseIcon, RefreshIcon } from "./icons.tsx";
 import "./BackgroundTasks.css";
@@ -31,13 +31,10 @@ function timeLabel(value: string | undefined, en: boolean) {
   return value && new Date(value).toLocaleTimeString(en ? "en-GB" : "zh-CN", { hour12: false });
 }
 
-function TaskList({ tasks, en, stale }: { tasks: Task[]; en: boolean; stale: boolean }) {
-  const repeats = new Map<Task["kind"], number>();
-  for (const task of tasks) repeats.set(task.kind, (repeats.get(task.kind) ?? 0) + 1);
-  const ordinals = new Map<Task["kind"], number>();
+function TaskList({ tasks, en, stale, titles }: {
+  tasks: Task[]; en: boolean; stale?: boolean; titles?: ReadonlyMap<Task, string>;
+}) {
   return <ul className="sv-task-list">{tasks.map(task => {
-    const ordinal = (ordinals.get(task.kind) ?? 0) + 1;
-    ordinals.set(task.kind, ordinal);
     const time = task.finished_at ?? task.started_at;
     const stamp = task.finished_at ? en ? "Finished" : "结束时间" : en ? "Started" : "开始时间";
     const state = displayState(task);
@@ -50,7 +47,7 @@ function TaskList({ tasks, en, stale }: { tasks: Task[]; en: boolean; stale: boo
       </div>
       <div className="sv-task-body">
         <div className="sv-task-title">
-          <strong>{taskLabel(task.kind, en)}{repeats.get(task.kind)! > 1 ? " · " + ordinal : ""}</strong>
+          <strong>{titles?.get(task) ?? taskTitle(task, en)}</strong>
           <span className={problem}>{stateLabel(task, en)}</span>
         </div>
         {(task.progress || time) && <div className="sv-task-amount">
@@ -92,24 +89,32 @@ export function TaskControl({ status, en, placement, open, onOpen, onDismiss, sh
   const dismiss = useRef(onDismiss);
   dismiss.current = onDismiss;
   const title = en ? "Background tasks" : "后台任务";
-  const { snapshot, tasks, error, retry, refreshing } = status;
+  const { snapshot, updateTask, error, retry, refreshing } = status;
   const warning = problemText(status, en);
-  const pending = tasks.filter(active);
-  const recent = tasks.filter(row => !active(row));
   const stale = !!error;
+  const tasks = snapshot?.tasks ?? [];
+  const pending = stale ? [] : tasks.filter(active);
+  if (updateTask) pending.push(updateTask);
+  const recent = tasks.filter(row => !active(row));
   const count = pending.length;
   const failure = recent.some(task => displayState(task) !== "completed");
   const single = count === 1 ? pending[0] : undefined;
+  const activity = single ? [
+    taskTitle(single, en), (single.state === "queued" || !single.progress) && stateLabel(single, en),
+    single.progress && progressLabel(single.progress, en),
+  ].filter(Boolean).join(" · ") : en ? count + " in progress" : count + " 项进行中";
+  const partial = en ? "Partial status" : "状态不完整";
   const tip = title + " · " + (shellOffline ? en ? "Connection interrupted · Retry" : "桌面服务连接中断 · 重试"
+    : count ? activity + (warning ? " · " + partial : "")
     : stale ? en ? "Status unavailable" : "状态不可用"
-    : warning ? en ? "Partial status" : "状态不完整"
-    : single ? taskLabel(single.kind, en) + " · " + (single.progress ? progressLabel(single.progress, en) : stateLabel(single, en))
-    : count ? en ? count + " in progress" : count + " 项进行中"
+    : warning ? partial
     : !snapshot ? en ? "Checking…" : "正在读取…"
     : failure ? en ? "Recent task incomplete" : "最近有任务未完成"
     : en ? "Idle" : "空闲");
   const alert = !!warning || shellOffline || (!count && failure);
   const visible = open && placement !== "pill";
+  const titles = visible ? taskTitles(tasks, en) : undefined;
+  const previous = visible && stale ? tasks.filter(active) : [];
 
   useLayoutEffect(() => {
     if (!visible) return;
@@ -143,7 +148,7 @@ export function TaskControl({ status, en, placement, open, onOpen, onDismiss, sh
       aria-haspopup="dialog" aria-controls={visible ? id : undefined}
       className={"sv-task-toggle is-" + placement + (placement === "main" ? " v2-icon-btn" : "") + (visible ? " active" : "")}
       aria-busy={open && !visible} onClick={visible ? back : open ? undefined : onOpen}>
-      <Ring running={!!count && !stale} fraction={warning ? undefined : ringFraction(pending)} count={count} alert={alert}/>
+      <Ring running={!!count} fraction={ringFraction(pending)} count={count} alert={alert}/>
     </button>
     {visible && createPortal(<div className={"sv-task-popover is-" + placement} role="dialog" aria-label={title}
       ref={panel} id={id} onKeyDown={event => {
@@ -155,13 +160,14 @@ export function TaskControl({ status, en, placement, open, onOpen, onDismiss, sh
       }}>
       <header>
         <h2>{title}</h2>
-        {!!count && !stale && <span className="sv-task-total">{count}</span>}
+        {!!count && <span className="sv-task-total">{count}</span>}
         <button type="button" className="sv-task-refresh" ref={refresh} title={refreshLabel} aria-label={refreshLabel}
           aria-disabled={!!refreshing} onClick={refreshing ? undefined : retry}><RefreshIcon width={15} height={15}/></button>
         <button type="button" ref={close} title={closeLabel} aria-label={closeLabel}
           onClick={back}><CloseIcon width={15} height={15}/></button>
       </header>
       <div className="sv-task-scroll" tabIndex={0} aria-label={title} role="region">
+        {stale && !!pending.length && <TaskList tasks={pending} en={en}/>}
         {warning && <div className="sv-task-notice">
           <span role="status">{warning}</span>
           <button type="button" aria-disabled={!!refreshing} onClick={refreshing ? undefined : () => {
@@ -170,13 +176,14 @@ export function TaskControl({ status, en, placement, open, onOpen, onDismiss, sh
             retry();
           }}>{en ? "Retry" : "重试"}</button>
         </div>}
-        {pending.length > 0 && <TaskList tasks={pending} en={en} stale={stale}/>}
+        {!stale && !!pending.length && <TaskList tasks={pending} en={en} titles={titles}/>}
+        {!!previous.length && <TaskList tasks={previous} en={en} titles={titles} stale/>}
         {!count && !warning && <p className="sv-task-idle" role="status">
           {!snapshot ? en ? "Checking…" : "正在读取…" : en ? "No tasks running" : "暂无进行中的任务"}
         </p>}
         {recent.length > 0 && <>
           <h3>{en ? "Recent" : "最近结束"}</h3>
-          <TaskList tasks={recent} en={en} stale={stale}/>
+          <TaskList tasks={recent} en={en} titles={titles} stale={stale}/>
         </>}
       </div>
       {!!snapshot && <footer>{refreshing ? en ? "Refreshing…" : "正在刷新…" :
