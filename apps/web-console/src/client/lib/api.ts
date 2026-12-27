@@ -1423,6 +1423,7 @@ export function rollbackWorkTask({ session_id, id }: WorkTask) {
 
 export interface ChatRequestBody {
   work_task_id?: string;
+  work_task_revision?: string;
   message: string;
   session_id: string;
   page_url: string;

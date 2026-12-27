@@ -1,5 +1,5 @@
 import { proposal } from "./approval.ts";
-import { corrupt, invalid, list, message, scopeId, sessionId, translator } from "./guard.ts";
+import { corrupt, Failure, invalid, list, message, scopeId, sessionId, translator } from "./guard.ts";
 import { answerText, declinedCheckpoint, externalReceipt, localReceipt, resumeBlocker } from "./messages.ts";
 import { excerpt, line, quoted } from "./screen.ts";
 import { resumeScope, savedScope } from "./scope.ts";
@@ -184,6 +184,17 @@ export class Session {
     }
   }
 
+  private async refreshTask(conn: Connection, id: string) {
+    if (!this.id) return;
+    try {
+      const fresh = (await tasks(conn, this.id)).find(entry => entry.summary.id === id);
+      if (!fresh) throw corrupt();
+      this.showTasks([fresh]);
+    } catch {
+      this.append(line("warning", this.t("任务状态未核实。请用 /status 重查。", "Could not verify the task. Check again with /status.")));
+    }
+  }
+
   private async resume(conn: Connection, value: string): Promise<Turn> {
     const t = this.t;
     if (!this.id) throw invalid(t("请先用 /session ID 打开原会话。", "Open the original session with /session ID."));
@@ -297,24 +308,18 @@ export class Session {
         this.pending.shift();
         if (item.approve) this.transcript = this.transcript.filter(row => !row.text.includes(item.approve!));
         if (item.external) this.append(line("warning", t("外部来源 · 不可信数据", "External · untrusted data")));
-        const detail = this.lang !== "en" ? receipt.text :
-          item.external ? externalReceipt(receipt.text) : localReceipt(receipt.text, receipt.status);
+        const detail = item.external
+          ? (this.lang === "en" ? externalReceipt(receipt.text) : receipt.text)
+          : localReceipt(receipt.text, receipt.status, this.lang === "en");
         this.append(line(receipt.status === "success" ? "success" : "warning", this.label(receipt.status)), quoted(detail));
         if (text === "reject" && receipt.status === "cancelled" && !item.external && this.pendingTask && !this.pending.length) {
           this.append(line("warning", declinedCheckpoint(t)));
         }
-        if (text === "reject" || receipt.status !== "success") this.pendingTask = undefined;
+        if (text === "reject" || (receipt.status !== "success" && !receipt.checkUnavailable)) this.pendingTask = undefined;
         if (this.pending.length) return this.review();
         const id = this.pendingTask;
         this.pendingTask = undefined;
-        if (!id || !this.id) return;
-        try {
-          const fresh = (await tasks(conn, this.id)).find(entry => entry.summary.id === id);
-          if (!fresh) throw corrupt();
-          this.showTasks([fresh]);
-        } catch {
-          this.append(line("warning", t("已收到操作回执，任务状态未核实。请用 /status 重查。", "Action receipt received. Check the task again with /status.")));
-        }
+        if (id) await this.refreshTask(conn, id);
       });
       return;
     }
@@ -334,11 +339,18 @@ export class Session {
         restored = saved.entries;
       }
       if (cmd === "/status") return this.status(conn, health, restored);
-      const input = cmd === "/resume" ? await this.resume(conn, value) : {
+      const input: Turn = cmd === "/resume" ? await this.resume(conn, value) : {
         ...this.scope, session_id: this.id, prompt: message(cmd ? value : text),
         propose: cmd === "/edit", delegate: cmd === "/delegate",
       };
-      await this.run(conn, input);
+      try {
+        await this.run(conn, input);
+      } catch (error) {
+        if (input.checkpoint && error instanceof Failure && error.code === "WORK_CHECK_UNAVAILABLE") {
+          await this.refreshTask(conn, input.checkpoint.id);
+        }
+        throw error;
+      }
     });
   }
 }

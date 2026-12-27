@@ -81,7 +81,10 @@ export function proposal(item: Data, display: Display, workspace?: string, deleg
           !["success", "failed", "cancelled"].includes(code(receipt.status))) throw corrupt();
       if (confirm && receipt.status === "success" && (result.status !== "success" ||
           (request.verifier && (result.exit_code !== 0 || result.timed_out !== false)))) throw corrupt();
-      return { status: code(receipt.status), text: display.text(receipt.text) };
+      return {
+        status: code(receipt.status), text: display.text(receipt.text),
+        checkUnavailable: !!confirm && !external && receipt.status === "failed" && result.error === "WORK_CHECK_UNAVAILABLE",
+      };
     },
   };
 }

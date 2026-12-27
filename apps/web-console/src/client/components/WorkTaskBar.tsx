@@ -1,13 +1,15 @@
 import { useEffect, useState } from "react";
 import { listWorkTasks, rollbackWorkTask } from "../lib/api.ts";
 import type { WorkTask } from "../lib/types.ts";
-import { workCompleted } from "../lib/work-status.ts";
+import { workCheckUnavailable, workCompleted } from "../lib/work-status.ts";
+import type { WorkCheckFailure } from "../lib/work-status.ts";
 
 interface Props {
   session: string;
   partition: string | null;
   workspace?: string;
   latest?: string;
+  checkFailure?: WorkCheckFailure;
   busy: boolean;
   streamingWork: boolean;
   permission: string;
@@ -16,22 +18,22 @@ interface Props {
   resume: (task: WorkTask) => void;
 }
 
-export function WorkTaskBar({ session, partition, workspace, latest, busy, streamingWork, permission, strict, english, resume }: Props) {
+export function WorkTaskBar({ session, partition, workspace, latest, checkFailure, busy, streamingWork, permission, strict, english, resume }: Props) {
   const [tasks, setTasks] = useState<WorkTask[]>([]);
   const [selected, setSelected] = useState("");
   const [confirm, setConfirm] = useState("");
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState(false);
+  const [error, setError] = useState<WorkCheckFailure["operation"] | "rollback" | "failed">();
   const [offline, setOffline] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [retry, setRetry] = useState(0);
   useEffect(() => {
-    if (latest) {
-      setSelected(latest);
+    if (checkFailure || latest) {
+      setSelected(checkFailure?.id ?? latest ?? "");
       setConfirm("");
-      setError(false);
+      setError(checkFailure?.operation);
     }
-  }, [latest]);
+  }, [latest, checkFailure]);
   useEffect(() => {
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -57,7 +59,7 @@ export function WorkTaskBar({ session, partition, workspace, latest, busy, strea
     };
     if (!saving) void update();
     return () => { disposed = true; clearTimeout(timer); };
-  }, [session, latest, busy, streamingWork, saving, retry]);
+  }, [session, latest, checkFailure, busy, streamingWork, saving, retry]);
 
   const task = tasks.find(item => item.id === selected) ?? tasks[0];
   const tr = (zh: string, en: string) => english ? en : zh;
@@ -101,18 +103,31 @@ export function WorkTaskBar({ session, partition, workspace, latest, busy, strea
     ? tr("待核对", "Review needed") : status[item.stage];
   const disabled = offline || busy || saving || refreshing;
   const undo = async () => {
+    if (disabled || confirm !== task.id) return;
+    setSelected(task.id);
     setSaving(true);
-    setError(false);
+    setError(undefined);
     try {
       const result = await rollbackWorkTask(task);
       setTasks(old => old.map(item => item.id === task.id ? result.task : item));
     }
-    catch { setError(true); }
+    catch (e) { setError(workCheckUnavailable(e) ? "rollback" : "failed"); }
     finally { setConfirm(""); setSaving(false); }
   };
+  const checkMessage = error === "rollback"
+    ? tr("本地数据服务暂时不可用，未开始回滚。恢复后请重新核对并确认回滚。",
+      "Local data service unavailable. Rollback did not start. Review and confirm it again after recovery.")
+    : error === "approval"
+    ? tr("提案已失效。服务恢复后请从「任务」续做并重新确认。",
+      "The proposal expired. Resume from Task after recovery for a new review.")
+    : error === "resume"
+    ? tr("本地数据服务暂时不可用，未开始续做。恢复后请核对进度，再从「任务」重试。",
+      "Local data service unavailable. Work did not resume. Check progress and retry from Task after recovery.")
+    : "";
   return (
     <div className="work-tasks">
       {failure}
+      {checkMessage && selected === task.id && <div role="alert" className="work-task-notice">{checkMessage}</div>}
       <details onToggle={event => { if (!event.currentTarget.open) setConfirm(""); }}
         onKeyDown={event => {
           if (event.key === "Escape" && confirm && !saving) {
@@ -126,27 +141,29 @@ export function WorkTaskBar({ session, partition, workspace, latest, busy, strea
           <span>{task.files.length} {tr("个文件", task.files.length === 1 ? "file" : "files")} · {checks[task.verification]}</span>
         </summary>
         <div className="work-task-detail">
-          {tasks.length > 1 ? (
-            <div className="work-task-list" aria-label={tr("本次对话的任务", "Session tasks")}>
-              {tasks.map(item => (
-                <button type="button" key={item.id} aria-pressed={task.id === item.id}
-                  disabled={saving} onClick={() => { setSelected(item.id); setConfirm(""); setError(false); }}>
-                  {stageLabel(item)} · {item.goal}
-                </button>
+          <div className="work-task-overview">
+            {tasks.length > 1 ? (
+              <div className="work-task-list" aria-label={tr("本次对话的任务", "Session tasks")}>
+                {tasks.map(item => (
+                  <button type="button" key={item.id} aria-pressed={task.id === item.id}
+                    disabled={saving} onClick={() => { setSelected(item.id); setConfirm(""); setError(undefined); }}>
+                    {stageLabel(item)} · {item.goal}
+                  </button>
+                ))}
+              </div>
+            ) : <p>{task.goal}</p>}
+            <ol>
+              {task.plan.map((step, i) => (
+                <li key={step} aria-current={phase === i ? "step" : undefined}>
+                  {i + 1} {steps[step]} {i === 0 && task.read_count > 0 ? "(" + task.read_count + ")" : ""}
+                </li>
               ))}
-            </div>
-          ) : <p>{task.goal}</p>}
-          <ol>
-            {task.plan.map((step, i) => (
-              <li key={step} aria-current={phase === i ? "step" : undefined}>
-                {i + 1} {steps[step]} {i === 0 && task.read_count > 0 ? "(" + task.read_count + ")" : ""}
-              </li>
-            ))}
-          </ol>
-          {!!task.inspected.length && <p className="work-task-files">{tr("已读", "Read")} · {task.inspected.join(" · ")}</p>}
-          {!!task.files.length && <p className="work-task-files">{tr("改动", "Changes")} · {task.files.join(" · ")}</p>}
+            </ol>
+            {!!task.inspected.length && <p className="work-task-files">{tr("已读", "Read")} · {task.inspected.join(" · ")}</p>}
+            {!!task.files.length && <p className="work-task-files">{tr("改动", "Changes")} · {task.files.join(" · ")}</p>}
+          </div>
           {task.conflict && <p>{tr("请先核对", "Check")} {task.conflict}</p>}
-          {task.can_resume && task.reason === "CONTINUE" && <p>
+          {task.can_resume && !checkMessage && task.reason === "CONTINUE" && <p>
             {tr("已保留确认过的修改。请断点续做，核对剩余要求。", "Approved changes are saved. Resume to check the remaining requirements.")}
           </p>}
           {task.can_resume && task.reason === "CANCELLED" && <p>
@@ -157,18 +174,18 @@ export function WorkTaskBar({ session, partition, workspace, latest, busy, strea
           </p>}
           {task.can_resume && blocked && <p>{blocked}</p>}
           {task.requires_auto && !blocked && <p>{tr("续做会恢复这批文件，再继续原任务。", "Resuming will first restore the saved edits.")}</p>}
-          {error && <p role="alert">{tr("未能完成回滚，请核对文件和权限。", "Rollback incomplete. Check files and permissions.")}</p>}
+          {error === "failed" && <p role="alert">{tr("未能完成回滚，请核对文件和权限。", "Rollback incomplete. Check files and permissions.")}</p>}
           {confirm === task.id && <p>{tr("恢复到任务开始前的内容，新建文件将改名保留。", "Restore original contents and keep new files as backups.")}</p>}
           <div className="work-task-actions">
             {task.can_resume && !confirm && (
-              <button type="button" disabled={disabled || !!blocked} onClick={() => { setError(false); resume(task); }}>
+              <button type="button" disabled={disabled || !!blocked} onClick={() => { setError(undefined); resume(task); }}>
                 {task.requires_auto ? tr("恢复并续做", "Restore and resume") : tr("断点续做", "Resume")}
               </button>
             )}
             {task.can_rollback && (confirm === task.id ? <>
               <button type="button" disabled={disabled} onClick={() => void undo()}>{tr("确认回滚", "Confirm rollback")}</button>
               <button type="button" disabled={saving} onClick={() => setConfirm("")}>{tr("取消", "Cancel")}</button>
-            </> : <button type="button" disabled={disabled} onClick={() => setConfirm(task.id)}>{tr("回滚", "Roll back")}</button>)}
+            </> : <button type="button" disabled={disabled} onClick={() => { setError(undefined); setConfirm(task.id); }}>{tr("回滚", "Roll back")}</button>)}
           </div>
         </div>
       </details>

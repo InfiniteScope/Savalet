@@ -14,6 +14,8 @@ import { handleRequest } from "@savalet/orchestrator";
 import { ToolRuntime } from "@savalet/tool-runtime";
 import { createSavaletServer, normalizeAppConfig, parseConfigYaml, type SavaletServerOptions } from "./index.ts";
 import { createWorkspaceTools } from "./workspace-tools.ts";
+import { createApprovalRegistry } from "./approvals.ts";
+import { createSessionStore } from "./sessions.ts";
 
 const OWNER_TOKEN = "workspace-policy-test-owner-token";
 const WORKSPACES = "/api/admin/workspaces";
@@ -3464,6 +3466,27 @@ test("multi-root Work checkpoints stop on changed roots, permissions or versions
   }
 });
 
+test("verifier receipt distinguishes a blocked preflight from an executed verification failure", async () => {
+  const approvals = createApprovalRegistry({
+    now: Date.now, workspaceRoot: () => undefined, onHistoryError: () => assert.fail(),
+    sessions: createSessionStore({ persist:false, compaction:normalizeAppConfig({}).context_compaction }),
+  });
+  for (const blocked of [true,false]) {
+    const tool = "verifier.run_script";
+    const args = { workspace_id:MOUNTED_ID, rel_path:"verify.mjs" };
+    const [proposal] = approvals.register("owner","session",undefined,[{call_id:"v",tool_name:tool,arguments:args}]);
+    const { entry } = await approvals.begin("owner",tool,{...args,approval_id:proposal!.approval_id});
+    assert.ok(entry);
+    const response = blocked
+      ? await approvals.finish(entry,503,{error:"WORK_CHECK_UNAVAILABLE"})
+      : await approvals.finish(entry,200,{status:"failed",exit_code:1});
+    const receipt = response.body.approval_receipt as {summary:string;text:string};
+    assert.equal(receipt.summary,blocked ? "未执行" : "未完成");
+    assert.match(receipt.text,blocked ? /未执行。未能核对断点，原提案已失效/ : /未通过.*退出码 1/);
+    assert.doesNotMatch(receipt.text,blocked ? /未通过/ : /未执行/);
+  }
+});
+
 test("a transient checkpoint preflight pauses safely across model changes and consumes a failed approval", async t => {
   const tiers: string[] = [];
   const llm = new MockLlmGateway({ handler: ({budget}) => {
@@ -3510,7 +3533,8 @@ test("a transient checkpoint preflight pauses safely across model changes and co
   assert.equal(failed.body.error,"WORK_CHECK_UNAVAILABLE");
   assert.equal(failed.body.cause_code,"IPC_TIMEOUT");
   assert.equal(failed.body.approval_receipt.status,"failed");
-  assert.match(failed.body.approval_receipt.text,/提案未执行且已失效/);
+  assert.equal(failed.body.approval_receipt.summary,"未执行");
+  assert.match(failed.body.approval_receipt.text,/未执行。未能核对断点，原提案已失效/);
   assert.doesNotMatch(JSON.stringify(failed.body),/private fixture/);
   assert.deepEqual((await confirm(pending)).body,failed.body);
   const next = await state();

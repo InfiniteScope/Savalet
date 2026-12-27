@@ -26,6 +26,11 @@ const approval = "操作需要人工确认后才能继续：";
 const resume = "本次确认只适用于这项操作。批准后请在工作台继续任务，或在终端输入 /resume。";
 const verify = "最后一次文件确认后仍需继续一次，核对全部修改并汇报结果。";
 
+function writtenFiles(prefix: string) {
+  return prefix.replace(/^已写入 (`[^`\n]+`(?:、`[^`\n]+`)*)。(?=\n\n|$)/,
+    (_, files: string) => "Already written " + files.replaceAll("`、`", "`, `") + ".");
+}
+
 function approvalNotice(text: string) {
   const at = text.lastIndexOf(approval);
   if (at < 0 || at && !text.slice(0, at).endsWith("\n\n")) return text;
@@ -59,7 +64,7 @@ function approvalNotice(text: string) {
   }
   if (next) english += "\n\nApproval covers one action. Continue in the workbench or use /resume.";
   if (next === resume + verify) english += " Resume after the last file to verify all changes and report the result.";
-  return text.slice(0, at) + "Approval required. " + english;
+  return writtenFiles(text.slice(0, at)) + "Approval required. " + english;
 }
 
 export function answerText(text: string, warnings: readonly string[], lang?: string, pending = false) {
@@ -93,7 +98,11 @@ const externalNotices = new Map([
   ["外部 Agent 未返回可用答案。请核对本机版本、模型和独立凭据。", "No usable external answer. Check the installed version, model and separate credentials."],
 ]);
 
+const checkpointExpired = "未能核对断点，原提案已失效。请在本地数据服务恢复后重新续做。";
+const legacyExpired = "未能核对断点。本次提案未执行且已失效，请在本地数据服务恢复后重新续做。";
 const localFailures = new Map([
+  [checkpointExpired,
+    "Checkpoint not checked. This proposal expired without running. Once the local data service returns, check /status and resume for a new review."],
   ["同名文件已存在，未覆盖。请换个文件名，或确认是否要追加内容。", "An existing file was left unchanged. Choose another name or check whether to append."],
   ["原文已变动，请重新读取后核对。", "The original text changed. Read it again before retrying."],
   ["多处文字相同，请提供更长的原文片段。", "Multiple matches found. Provide a longer excerpt."],
@@ -111,22 +120,27 @@ const localFailures = new Map([
 
 // Receipts can follow earlier answers. Restrict formatting to the final
 // workbench paragraph and keep quoted paths and any preceding text intact.
-export function localReceipt(text: string, status: string) {
+export function localReceipt(text: string, status: string, english = true) {
+  if (!english && !text.endsWith(legacyExpired)) return text;
   const paragraphs = text.split("\n\n");
   const backup = /^原文件备份 (`[^`]*`)$/.exec(paragraphs.at(-1)!)?.[1];
   if (backup) paragraphs.pop();
   const last = paragraphs.pop() ?? "";
-  const action = /^(已取消|已)?(新建|追加|修订|验证)( `[^`]*`)?( 未完成| 未通过| 通过| 超时)?(?:（退出码 (-?\d+)）)?。(.*)$/.exec(last);
+  const action = /^(已取消|已)?(新建|追加|修订|验证)( `[^`]*`)?( 未完成| 未通过| 未执行| 通过| 超时)?(?:（退出码 (-?\d+)）)?。(.*)$/.exec(last);
   if (!action) return text;
   const [, prefix, kind, path = "", outcome, exit, detail] = action;
   if ((!prefix && !outcome) || (prefix && outcome)) return text;
   const expected = prefix === "已取消" ? "cancelled" : prefix === "已" || outcome === " 通过" ? "success" : "failed";
   if (expected !== status) return text;
+  const expired = status === "failed" && (detail === checkpointExpired || detail === legacyExpired);
+  if (!english) return expired ? [...paragraphs, kind + path + " 未执行。" + checkpointExpired].join("\n\n") : text;
+  const reason = expired ? checkpointExpired : detail;
+  if (paragraphs.length === 1) paragraphs[0] = writtenFiles(paragraphs[0]!);
   const name = kind === "新建" ? "Create" : kind === "追加" ? "Append" : kind === "修订" ? "Edit" : "Verification";
-  const result = prefix === "已取消" ? "Cancelled" : prefix === "已" ? "Completed"
+  const result = expired || outcome === " 未执行" ? "Not run" : prefix === "已取消" ? "Cancelled" : prefix === "已" ? "Completed"
     : outcome === " 通过" ? "Passed" : outcome === " 超时" ? "Timed out" : "Failed";
   paragraphs.push(name + path + " · " + result + (exit ? " (exit code " + exit + ")" : "") +
-    (detail ? ". " + (localFailures.get(detail) ?? detail) : ""));
+    (reason ? ". " + (localFailures.get(reason) ?? reason) : ""));
   if (backup) paragraphs.push("Original backup " + backup);
   return paragraphs.join("\n\n");
 }

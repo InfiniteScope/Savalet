@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { createSavaletServer, normalizeAppConfig } from "../../server/src/index.ts";
-import { createMockSavaletdClient } from "../../../packages/contracts/src/index.ts";
+import { createMockSavaletdClient, IpcClientError } from "../../../packages/contracts/src/index.ts";
 import { MockLlmGateway } from "../../../packages/llm-gateway/src/index.ts";
 import { createUserProfileService } from "../../../packages/profile-user/src/index.ts";
 
@@ -17,6 +17,15 @@ const atlas = existsSync(fixture) ? JSON.parse(readFileSync(fixture, "utf8")) : 
 const work = existsSync(join(root, "work-fixture"));
 const verifier = work && existsSync(join(root, "work-fixture", "verify.mjs"));
 const ipc = createMockSavaletdClient(atlas?.ipc);
+if (work) {
+  const check = ipc.checkPath.bind(ipc);
+  ipc.checkPath = async params => {
+    if (params.op === "write_note" && params.rel_path === "alpha.md" && existsSync(join(root, "check-offline"))) {
+      throw new IpcClientError("IPC_NETWORK_ERROR", "private fixture message");
+    }
+    return check(params);
+  };
+}
 if (atlas) {
   // The in-memory mock checks scope but otherwise returns the whole fixture.
   // Respect the requested line window for reader navigation and pagination.

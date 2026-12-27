@@ -62,9 +62,10 @@ def settings(page, origin, t, restarted):
 
 
 def check(browser, home, lang, theme, restarted):
-    errors, calls, writes = [], [], []
+    errors, calls, writes, tickets = [], [], [], []
     t = lambda zh, en: zh if lang == "zh" else en
     folder = Path(home, "work-fixture")
+    offline = Path(home, "check-offline")
     with isolated_server(home) as origin, browser.new_context(
         color_scheme=theme, viewport={"width": 1360, "height": 890}, service_workers="block"
     ) as ctx:
@@ -80,6 +81,7 @@ def check(browser, home, lang, theme, restarted):
                 assert req.post_data_json["workspace_id"] == "ws_review" and "partition_id" not in req.post_data_json
                 assert req.post_data_json["approval_id"]
                 writes.append(req.post_data_json["rel_path"])
+                tickets.append(req.post_data_json["approval_id"])
             if path in ("/api/admin/agents/confirm", "/api/admin/agents/cancel"):
                 errors.append("Unexpected terminal action")
                 return route.abort()
@@ -88,7 +90,8 @@ def check(browser, home, lang, theme, restarted):
         page = ctx.new_page()
         page.set_default_timeout(5000)
         page.on("pageerror", lambda err: errors.append(str(err)))
-        page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" and "500" not in msg.text else None)
+        page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" and
+                not any(s in msg.text for s in ("500", "503")) else None)
         page.add_init_script(f"""
           localStorage.setItem('savalet.theme', '{theme}');
           localStorage.setItem('savalet.lang', '{lang}');
@@ -125,6 +128,20 @@ def check(browser, home, lang, theme, restarted):
             page.get_by_role("option").filter(has_text=label).click()
         def tasks():
             return page.request.get(origin + "/api/admin/work-tasks?session_id=" + calls[-1]["session_id"]).json()["tasks"]
+        def interrupted(path, button):
+            offline.touch()
+            try:
+                with page.expect_response(origin + path) as reply:
+                    button.press("Enter")
+                assert reply.value.status == 503
+                result = reply.value.json()
+                assert result["error"] == "WORK_CHECK_UNAVAILABLE" and result["cause_code"] == "IPC_NETWORK_ERROR"
+                assert "private fixture message" not in str(result)
+                expect(bar.locator(".work-task-notice")).to_be_visible()
+                assert bar.evaluate("e => e.scrollWidth <= e.clientWidth + 1")
+                return result
+            finally:
+                offline.unlink()
         if not restarted:
             switch("Review")
             page.locator(".v2-mode-seg-btn.work").press("Space")
@@ -164,14 +181,42 @@ def check(browser, home, lang, theme, restarted):
             permissions(t("逐次确认", "Ask before writing"))
             expect(resume).to_be_enabled()
             page.set_viewport_size({"width": 420, "height": 820})
+            composer.fill("Keep this draft")
+            paused, previous = tasks()[0], len(calls)
+            user_turns = page.locator(".v2-msg-user").count()
+            interrupted("/api/chat/stream", resume)
+            expect(bar).to_contain_text(t("未开始续做", "Work did not resume"))
+            expect(composer).to_have_value("Keep this draft")
+            expect(page.locator(".v2-msg-user")).to_have_count(user_turns)
+            expect(resume).to_be_enabled()
+            assert tasks()[0] == paused and len(calls) == previous + 1
+            assert calls[-1]["work_task_revision"] == paused["resume_revision"]
+            assert not page.evaluate("alerts")
             resume.press("Enter")
             expect(dialog).to_contain_text("beta.md")
+            expect(bar.locator(".work-task-notice")).to_have_count(0)
+            old = tasks()[0]["resume_revision"]
+            failed = interrupted("/api/admin/notes/confirm", confirm)
+            assert failed["approval_receipt"]["status"] == "failed"
+            expect(dialog).not_to_be_visible()
+            expect(bar).to_contain_text(t("提案已失效", "proposal expired"))
+            expect(page.locator(".v2-prose").last).to_contain_text(t("未执行。未能核对断点，原提案已失效", "proposal expired"))
+            if lang == "en":
+                expect(page.locator(".v2-prose").last).not_to_contain_text("已写入")
+            expect(resume).to_be_enabled()
+            fresh = tasks()[0]
+            assert fresh["stage"] == "paused" and fresh["resume_revision"] != old
+            assert not (folder / "beta.md").exists() and writes == ["alpha.md", "beta.md"]
+            resume.press("Enter")
+            expect(dialog).to_contain_text("beta.md")
+            assert calls[-1]["work_task_revision"] == fresh["resume_revision"]
             assert dialog.evaluate("e => e.getBoundingClientRect().right <= innerWidth")
             confirm.click()
             expect(dialog).not_to_be_visible()
             expect(summary).to_contain_text(t("2 个文件", "2 files"))
             expect(summary).to_contain_text(t("已暂停", "Paused"))
-            assert writes == ["alpha.md", "beta.md"] and tasks()[0]["reason"] == "CONTINUE"
+            assert writes == ["alpha.md", "beta.md", "beta.md"] and tasks()[0]["reason"] == "CONTINUE"
+            assert tickets[1] != tickets[2]
             assert calls[1]["work_task_id"] == calls[2]["work_task_id"] == tasks()[0]["id"]
             assert not page.evaluate("alerts")
         else:
@@ -219,8 +264,14 @@ def check(browser, home, lang, theme, restarted):
             rollback.click()
             bar.get_by_role("button", name=t("取消", "Cancel"), exact=True).click()
             assert tasks()[0]["stage"] == "completed"
+            before = tasks()[0]
+            rollback.click()
+            interrupted("/api/admin/work-tasks/rollback", confirm_rollback)
+            expect(bar).to_contain_text(t("未开始回滚", "Rollback did not start"))
+            expect(confirm_rollback).to_have_count(0)
+            assert tasks()[0] == before and (folder / "alpha.md").read_text().strip() == "ready"
             page.route(origin + "/api/admin/work-tasks/rollback",
-                       lambda r: r.fulfill(status=500, json={"error": "TEST_FAILURE"}), times=1)
+                       lambda r: r.fulfill(status=503, json={"error": "IPC_TIMEOUT"}), times=1)
             rollback.click()
             confirm_rollback.click()
             expect(bar.get_by_role("alert")).to_contain_text(t("未能完成回滚", "Rollback incomplete"))
@@ -231,6 +282,12 @@ def check(browser, home, lang, theme, restarted):
             restore = bar.get_by_role("button", name=t("恢复并续做", "Restore and resume"))
             expect(restore).to_be_disabled()
             permissions(t("自动写入", "Automatic writes"))
+            rolled_back = tasks()[0]
+            interrupted("/api/chat/stream", restore)
+            expect(bar).to_contain_text(t("未开始续做", "Work did not resume"))
+            expect(restore).to_be_enabled()
+            assert tasks()[0] == rolled_back and not (folder / "alpha.md").exists()
+            expect(composer).to_have_value("Keep this draft")
             restore.click()
             expect(summary).to_contain_text(t("已完成", "Done"))
             assert calls[-1]["permission_mode"] == "auto_write" and not writes

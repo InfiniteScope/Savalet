@@ -758,6 +758,77 @@ test("TUI resizes the help and key hints in both languages without submitting th
   assert.equal(calls.filter(call => call.path === "/api/chat/stream").length, 0);
 });
 
+test("only a failed checkpoint preflight offers manual recovery, using a new state and a fresh approval", async t => {
+  for (const lang of ["zh", "en"]) {
+    const revision = (n: number) => String(n).repeat(64);
+    let state = { ...task, resume_revision: revision(1) };
+    let mode = "offline";
+    const failure = "未能核对断点。本次提案未执行且已失效，请在本地数据服务恢复后重新续做。";
+    const { workbench, calls } = await fixture(t, (call, res, send) => {
+      if (call.path.startsWith("/api/admin/work-tasks")) {
+        send({ tasks: [state] });
+        return true;
+      }
+      if (call.path === "/api/chat/stream") {
+        if (mode === "offline" || mode === "other") {
+          res.statusCode = 503;
+          send({ error: mode === "offline" ? "WORK_CHECK_UNAVAILABLE" : "IPC_TIMEOUT", cause_code: "IPC_TIMEOUT" });
+        } else {
+          res.setHeader("Content-Type", "text/event-stream");
+          const renewed = { ...approval, approval_id: "apr_" + "b".repeat(20) };
+          res.end(start + finish([mode === "new" ? renewed : approval], [], "review", { ...state, stage: "approval" }));
+        }
+        return true;
+      }
+      if (call.path === "/api/admin/notes/confirm") {
+        state = { ...state, resume_revision: revision(2) };
+        res.statusCode = 503;
+        send({ error: "WORK_CHECK_UNAVAILABLE", cause_code: "IPC_NETWORK_ERROR", approval_receipt: {
+          status: "failed", call_id: approval.call_id, tool_name: approval.tool_name, text: "新建 `a.md` 未完成。" + failure,
+        } });
+        return true;
+      }
+      return false;
+    });
+    const ui = new Session(workbench, { workspace_id: "notes", session_id: session, lang }, () => {});
+    const submit = (text: string) => ui.submit(text, AbortSignal.timeout(3000));
+    const sent = () => calls.filter(row => row.path === "/api/chat/stream");
+    await assert.rejects(submit("/resume"), e => {
+      assert.match(userMessage(e, lang), lang === "en" ? /did not resume.*\/status.*\/resume ID/ : /未开始续做.*\/status.*\/resume ID/);
+      return true;
+    });
+    assert.equal(sent().length, 1);
+    assert.match(calls.at(-1).path, /work-tasks/);
+    assert.equal(ui.transcript.at(-1).text, "/resume " + checkpoint);
+    mode = "ready";
+    await submit("/resume " + checkpoint);
+    assert.equal(sent().at(-1).body.work_task_revision, revision(1));
+    const first = ui.pending[0].approve;
+    await submit(first);
+    assert.equal(ui.pending.length, 0);
+    assert.equal(sent().length, 2);
+    assert.equal(ui.transcript.at(-1).text, "/resume " + checkpoint);
+    assert.ok(ui.transcript.some(row => row.text.includes(lang === "en" ? "expired without running" : "未执行。未能核对断点，原提案已失效")));
+    assert.ok(!ui.transcript.some(row => row.text.includes(first)));
+    mode = "other";
+    await assert.rejects(submit("/resume"), e => {
+      assert.doesNotMatch(userMessage(e, lang), /未开始续做|did not resume/);
+      return true;
+    });
+    assert.equal(calls.at(-1).path, "/api/chat/stream");
+    mode = "new";
+    await submit("/resume");
+    assert.equal(sent().at(-1).body.work_task_revision, revision(2));
+    assert.equal(calls.filter(row => row.path.endsWith("/confirm")).length, 1);
+    assert.equal(ui.pending.length, 1);
+    assert.ok(ui.pending[0].approve);
+    assert.match(localReceipt("验证 `a.mjs` 未通过。" + failure, "failed"), /Verification .*Not run.*expired without running/);
+    assert.match(localReceipt("验证 `a.mjs` 未通过。" + failure, "failed", false), /验证 .*未执行。/);
+    assert.match(localReceipt("验证 `a.mjs` 未执行。未能核对断点，原提案已失效。请在本地数据服务恢复后重新续做。", "failed"),
+      /Verification .*Not run.*expired without running/);
+  }
+});
+
 test("a receipt is not task completion; the next action follows fresh state only after the last explicit approval", async t => {
   let checkpointState = { ...task, reason: "CONTINUE" };
   let failReceipt = false;

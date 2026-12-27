@@ -134,6 +134,11 @@ export class Connection {
     }
     if (status !== 200 && mode !== "review") {
       const body = await json(res).catch((): Data => ({}));
+      if (path === "/api/chat/stream" && payload?.work_task_id && status === 503 && body.error === "WORK_CHECK_UNAVAILABLE") {
+        throw new Failure("WORK_CHECK_UNAVAILABLE",
+          "本地数据服务暂时不可用，未能核对断点，未开始续做。恢复后用 /status 查看进度，再用 /resume ID 重试。",
+          "Local data service unavailable. The checkpoint could not be checked and work did not resume. Once restored, check /status and retry with /resume ID.");
+      }
       throw remoteFailure(this.display.text(body.error), status);
     }
     return res;

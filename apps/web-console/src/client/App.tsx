@@ -169,7 +169,8 @@ import { WorkTaskBar } from "./components/WorkTaskBar.tsx";
 import { ComposerBar } from "./components/ComposerBar.tsx";
 import { TerminalDock } from "./components/TerminalDock.tsx";
 import { chatWarnings } from "./lib/chatWarnings.ts";
-import { canReviewInWorkbench, replyCompleted } from "./lib/work-status.ts";
+import { canReviewInWorkbench, replyCompleted, workCheckUnavailable, workReceiptText } from "./lib/work-status.ts";
+import type { WorkCheckFailure } from "./lib/work-status.ts";
 import { ChatFeedback } from "./components/ChatFeedback.tsx";
 import {
   ApprovalDialog,
@@ -668,6 +669,7 @@ export function App() {
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
   const approval = approvals[0] ?? null;
   const [approvalBusy, setApprovalBusy] = useState(false);
+  const [workCheckFailure, setWorkCheckFailure] = useState<WorkCheckFailure>();
   const [approvalStatus, setApprovalStatus] = useState("");
   const [pendingImport, setPendingImport] = useState<{
     inspection: WorkspaceInspectPayload;
@@ -1024,6 +1026,7 @@ export function App() {
           showToast(current.en ? "Draft restored. Choose a new folder before sending." : "草稿已恢复，原目录不可用。发送前请重新选择范围。");
         }
         setApprovals([]);
+        setWorkCheckFailure(undefined);
         setApprovalStatus("");
         setSelectedEvidenceId(null);
         setCenterView("chat");
@@ -1357,6 +1360,7 @@ export function App() {
     setActiveCheckpoints([]);
     setExpandedCheckpointId(null);
     setApprovals([]);
+    setWorkCheckFailure(undefined);
     setApprovalStatus("");
     setSelectedEvidenceId(null);
     setServerRole(null);
@@ -1938,6 +1942,7 @@ export function App() {
       promptHistoryDraftRef.current = "";
 
       const attachedSnapshot = ownerView && !task ? [...attachments] : [];
+      setWorkCheckFailure(undefined);
       const nowIso = new Date().toISOString();
       const userMessage: ChatMessage = {
         id: newMessageId("u"),
@@ -1983,7 +1988,11 @@ export function App() {
         ...(ownerView ? { partition_id: activePartitionId.length > 0 ? activePartitionId : null } : {}),
         ...(ownerView && modelOverride !== "auto" ? { model_override: modelOverride } : {}),
         ...(ownerView ? { interaction_mode: interactionMode } : {}),
-        ...(task ? { interaction_mode: "work" as const, work_task_id: task.id, attachment_ids: task.attachment_ids } : {}),
+        ...(task ? {
+          interaction_mode: "work" as const, work_task_id: task.id, attachment_ids: task.attachment_ids,
+          // A cancelled proposal can only be restarted via explicit workbench review.
+          work_task_revision: task.reason === "CANCELLED" ? undefined : task.resume_revision,
+        } : {}),
         ...(ownerView ? { permission_mode: permissionMode } : {}),
         ...(ownerView ? { strict_grounding: strictGrounding } : {}),
         ...(attachedSnapshot.length > 0
@@ -2194,6 +2203,13 @@ export function App() {
         } else {
           // A rejected request did not consume its input. Never overwrite a new draft or replay a tool call.
           const latest = currentComposer.current;
+          if (!started && task && workCheckUnavailable(error)) {
+            if (latest.sessionId === sessionId && latest.ownerView) {
+              setMessages(previous => previous.filter(msg => msg.id !== assistantId && msg.id !== userMessage.id));
+              setWorkCheckFailure({ id: task.id, operation: "resume" });
+            }
+            return;
+          }
           if (!started && !task && !raw && latest.sessionId === sessionId && !latest.input && !latest.attachments.length) {
             setInput(input);
             setAttachments(attachedSnapshot);
@@ -2907,6 +2923,9 @@ export function App() {
       return;
     }
     setApprovalBusy(true);
+    const ownerEpoch = ownerLoadEpochRef.current;
+    const currentApproval = () => ownerEpoch === ownerLoadEpochRef.current &&
+      currentComposer.current.ownerView && currentComposer.current.sessionId === sessionId;
     const isVerifier = approval.tool_name === "verifier.run_script";
     setApprovalStatus(language === "en" ? "Processing…" : isVerifier ? "正在运行验证…" : "正在写入…");
     try {
@@ -2930,6 +2949,7 @@ export function App() {
             : {}),
         };
         const res = await confirmDesktopVerification(verifierPayload);
+        if (!currentApproval()) return;
         const cmdLabel =
           res.command_preview ||
           String(approval.command_preview ?? args.command_preview ?? args.runner ?? "verifier");
@@ -2957,13 +2977,20 @@ export function App() {
             ? { ...args, ...boundApprovalId, mode: "patch" }
             : { ...args, ...boundApprovalId },
         );
+        if (!currentApproval()) return;
         const receipt = result.approval_receipt;
         const backup = receipt?.status === "success" && result.backup_path && !receipt.text?.includes(result.backup_path)
           ? (language === "en" ? `Original backup · ${result.backup_path}` : `原文件备份：${result.backup_path}`) : undefined;
         settleApproval(receipt, backup);
       }
     } catch (error) {
+      if (!currentApproval()) return;
       if (error instanceof ApiError && error.receipt) {
+        if (workCheckUnavailable(error) && error.receipt.status === "failed" && error.receipt.text &&
+            error.receipt.call_id === approval.call_id && error.receipt.tool_name === approval.tool_name) {
+          const id = messages.at(-1)?.workTaskId;
+          if (id) setWorkCheckFailure({ id, operation: "approval" });
+        }
         settleApproval(error.receipt);
         return;
       }
@@ -2971,7 +2998,7 @@ export function App() {
     } finally {
       setApprovalBusy(false);
     }
-  }, [approval, approvalBusy, isOwner, language, settleApproval]);
+  }, [approval, approvalBusy, isOwner, language, messages, sessionId, settleApproval]);
 
   const handleCancelApproval = useCallback(async () => {
     if (!approval || approvalBusy) return;
@@ -3968,7 +3995,7 @@ export function App() {
                                   {message.text.length > 0 ? (
                                     <div className="v2-prose">
                                       <Markdown
-                                        source={message.text}
+                                        source={workReceiptText(message, language === "en")}
                                         en={language === "en"}
                                         onCitation={handleCitationClick}
                                         selectedEvidenceId={selectedEvidenceId}
@@ -4183,6 +4210,7 @@ export function App() {
                     partition={activePartitionId || null}
                     workspace={activePartition?.roots.length === 1 ? activePartition.roots[0]?.workspace_id : undefined}
                     latest={messages.at(-1)?.workTaskId}
+                    checkFailure={workCheckFailure}
                     busy={busy || approvalBusy || !!approval || savingPartition || uploadingAttachment || savingModel || compacting || attachingWorkspace}
                     streamingWork={busy && interactionMode === "work"}
                     permission={permissionMode}

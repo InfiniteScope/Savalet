@@ -348,6 +348,7 @@ export interface ChatStreamStart {
 
 export interface WorkTask {
   id: string;
+  resume_revision?: string;
   session_id: string;
   goal: string;
   partition_id: string | null;

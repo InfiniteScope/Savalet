@@ -32,6 +32,11 @@ const STATUS_LABEL: Record<TraceStepStatus, string> = {
   cancelled: "已取消",
 };
 
+const workLabels = new Map([
+  ["local_notes.write", "Write file"], ["local_notes.patch", "Edit file"],
+  ["research.patch_note", "Edit note"], ["verifier.run_script", "Run verification"],
+]);
+
 const STATUS_LABEL_EN: Record<TraceStepStatus, string> = {
   running: "Running", success: "Done", denied: "Denied", failed: "Failed",
   pending_approval: "Needs approval", cancelled: "Cancelled",
@@ -174,12 +179,15 @@ function ToolStepRow({
   const duration =
     typeof step.duration_ms === "number" ? `${Math.round(step.duration_ms)}ms` : "";
   const localTool = step.tool_name === "plugin.run";
+  const workLabel = en && workLabels.get(step.tool_name);
   const dshSearch = step.tool_name === "dsh.search";
   const profile = step.tool_name === "userProfile" && en;
   const label = profile ? "Read relevant preferences" : dshSearch ? (en ? "Search DSH knowledge" : "检索 DSH 知识库") :
-    localTool ? (en ? "Run plugin tool" : "运行插件工具") : step.label || step.tool_name;
+    localTool ? (en ? "Run plugin tool" : "运行插件工具") : workLabel || step.label || step.tool_name;
   const status = (en ? STATUS_LABEL_EN : STATUS_LABEL)[step.status];
   const rightText = dshSearch && en ? dshSearchSummary(step.result_summary ?? "") :
+    workLabel && step.result_summary === "未执行" ? "Not run" :
+    workLabel && /^(未完成|已取消|已新建|已追加|已修订并备份|验证通过)$/.test(step.result_summary ?? "") ? status :
     profile ? (step.result_summary ?? "").replace(/^本轮选用 (\d+) 条偏好$/, (_, count) =>
       count === "1" ? "1 preference selected" : count + " preferences selected") :
     localTool && en && step.result_summary ?

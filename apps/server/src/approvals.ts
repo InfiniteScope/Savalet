@@ -57,7 +57,6 @@ function failure(status: number, error: string): Reply {
 
 function detailOf(body: Payload): string {
   switch (body.error ?? body.reason_code) {
-    case "WORK_CHECK_UNAVAILABLE": return "未能核对断点。本次提案未执行且已失效，请在本地数据服务恢复后重新续做。";
     case "TARGET_EXISTS": return "同名文件已存在，未覆盖。请换个文件名，或确认是否要追加内容。";
     case "TARGET_CHANGED": return "原文已变动，请重新读取后核对。";
     case "TARGET_AMBIGUOUS": return "多处文字相同，请提供更长的原文片段。";
@@ -82,6 +81,9 @@ function detailOf(body: Payload): string {
 function describe(entry: Approval, status: "success" | "failed" | "cancelled", body: Payload): string {
   const target = entry.target ? " `" + entry.target + "`" : "";
   if (status === "cancelled") return `已取消${entry.action}${target}。`;
+  if (status === "failed" && body.error === "WORK_CHECK_UNAVAILABLE") {
+    return `${entry.action}${target} 未执行。未能核对断点，原提案已失效。请在本地数据服务恢复后重新续做。`;
+  }
   if (entry.tool === VERIFIER_RUN_TOOL) {
     const outcome = body.timed_out ? "超时" : status === "success" ? "通过" : "未通过";
     const code = typeof body.exit_code === "number" ? `（退出码 ${body.exit_code}）` : "";
@@ -156,7 +158,8 @@ export function createApprovalRegistry(options: {
     const result = body.status === "cancelled" ? "cancelled"
       : status === 200 && body.status === "success" ? "success" : "failed";
     const text = describe(entry, result, body);
-    const summary = result === "cancelled" ? "已取消" : result === "failed" ? "未完成" :
+    const summary = result === "cancelled" ? "已取消" :
+      result === "failed" ? (body.error === "WORK_CHECK_UNAVAILABLE" ? "未执行" : "未完成") :
       entry.tool === VERIFIER_RUN_TOOL ? "验证通过" : isPatch(entry.tool) ? "已修订并备份" : "已" + entry.action;
     // Never turn a successful filesystem operation into a retry on a history write error.
     const receipt = { status: result, text, message_id: entry.message };

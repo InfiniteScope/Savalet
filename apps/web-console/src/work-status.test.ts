@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { chatWarnings } from "./client/lib/chatWarnings.ts";
-import { canReviewInWorkbench, replyCompleted, workCompleted } from "./client/lib/work-status.ts";
-import type { TraceStep, WorkTask } from "./client/lib/types.ts";
+import { ApiError } from "./client/lib/api.ts";
+import { canReviewInWorkbench, replyCompleted, workCheckUnavailable, workCompleted, workReceiptText } from "./client/lib/work-status.ts";
+import type { ChatMessage, TraceStep, WorkTask } from "./client/lib/types.ts";
 
 const task: WorkTask = {
   id: "work_1", session_id: "session", goal: "Change a.md", partition_id: "docs", strict_grounding: false,
@@ -14,6 +15,28 @@ const answer = { text: "All done" };
 const pending: TraceStep = {
   tool_name: "agent.delegate", call_id: "1", label: "", status: "pending_approval", summary: "",
 };
+
+test("checkpoint preflight is distinct from generic IPC loss and user messages", () => {
+  assert.ok(workCheckUnavailable(new ApiError(503, "WORK_CHECK_UNAVAILABLE")));
+  for (const code of ["IPC_TIMEOUT", "IPC_NETWORK_ERROR", "WORK_TASK_CONFLICT", "WORK_TASK_FORBIDDEN"]) {
+    assert.equal(workCheckUnavailable(new ApiError(503, code)), false);
+  }
+  assert.equal(workCheckUnavailable(new ApiError(409, "WORK_CHECK_UNAVAILABLE")), false);
+  const message: ChatMessage = {
+    id: "a1", role: "assistant", warnings: [], evidences: [], evidenceIds: [],
+    text: "已写入 `a.md`。\n\n验证 `test.js` 未通过。未能核对断点。本次提案未执行且已失效，请在本地数据服务恢复后重新续做。",
+    trace: [{ ...pending, tool_name: "verifier.run_script", status: "failed" }],
+  };
+  const en = workReceiptText(message, true);
+  assert.match(en, /^Already written `a.md`\.\n\nVerification `test.js` · Not run\./);
+  assert.match(en, /proposal expired/);
+  const zh = workReceiptText(message, false);
+  assert.match(zh, /验证 `test.js` 未执行。/);
+  assert.equal(workReceiptText({ ...message, text: zh }, true), en);
+  assert.equal(workReceiptText({ ...message, role: "user" }, true), message.text);
+  assert.equal(workReceiptText({ ...message, trace: [{ ...pending, status: "failed" }] }, true), message.text);
+  assert.equal(workReceiptText({ ...message, trace: [] }, true), message.text);
+});
 
 test("only completed work can send a completion alert, even if the model claims success", () => {
   assert.ok(replyCompleted({ answer }));

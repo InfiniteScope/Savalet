@@ -14737,9 +14737,17 @@ pre code.syntax-code { font-family: inherit; color: inherit; font-size: inherit;
   font-variant-numeric: tabular-nums;
 }
 
-.work-tasks details {
+.work-tasks details,
+.work-task-notice {
   margin-inline: auto;
   max-width: 784px;
+}
+
+.work-task-notice {
+  padding: 4px 8px;
+  color: var(--ink-primary);
+  overflow-wrap: anywhere;
+  line-height: 1.5;
 }
 
 .work-tasks summary {
@@ -14755,7 +14763,8 @@ pre code.syntax-code { font-family: inherit; color: inherit; font-size: inherit;
   max-height: min(240px, 28vh);
   overflow: auto;
   overscroll-behavior: contain;
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: 8px;
   padding: 8px 16px;
   border-radius: 16px;
@@ -14763,6 +14772,13 @@ pre code.syntax-code { font-family: inherit; color: inherit; font-size: inherit;
   overflow-wrap: anywhere;
 }
 
+.work-task-overview {
+  display: grid;
+  gap: 8px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.work-task-detail > :not(.work-task-overview) { flex: none; }
 .work-task-detail p { margin: 0; }
 .work-task-files { font-family: var(--font-mono, monospace); }
 .work-task-list { display: flex; gap: 8px; overflow-x: auto; }
