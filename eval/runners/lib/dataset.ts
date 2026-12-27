@@ -384,7 +384,7 @@ export function chunkDoc(doc: FixtureDoc): FixtureChunk[] {
 }
 
 function buildFileRecords(docs: FixtureDoc[]): FileRecord[] {
-  return docs.map((doc, index) => ({
+  return docs.map(doc => ({
     file_id: `fl_${hashText(doc.rel_path)}`,
     doc_id: doc.meta.doc_id,
     workspace_id: doc.meta.workspace_id,

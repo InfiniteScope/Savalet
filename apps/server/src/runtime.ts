@@ -361,7 +361,6 @@ export function createAnnotationLookup(store: AnnotationStore, sqlitePath: strin
  * 把可选服务适配成 orchestrator 的窄接口；具体服务按请求上下文检查权限。
  */
 export function createOrchestratorDeps(
-  config: SavaletAppConfig,
   ipc: SavaletdClient,
   runtime: PluginRuntime,
   services: AppServices = {},

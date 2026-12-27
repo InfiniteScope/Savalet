@@ -166,7 +166,7 @@ async function makeRuntime(
   const config = makeConfig(options.notesRoot);
   const ipc = options.ipc ?? createMockSavaletdClient();
   const pluginRuntime = await createPluginRuntime(config, ipc, {});
-  const deps = createOrchestratorDeps(config, ipc, pluginRuntime);
+  const deps = createOrchestratorDeps(ipc, pluginRuntime);
   return {
     config,
     ipc,

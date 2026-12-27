@@ -1793,7 +1793,7 @@ export async function createSavaletServer(
     now,
     onLog: (level, event, message, meta) => emitLog(level, event, message, meta),
   });
-  const baseDeps = createOrchestratorDeps(config, options.ipc, runtime, services, llm);
+  const baseDeps = createOrchestratorDeps(options.ipc, runtime, services, llm);
   const handler = options.handler ?? handleRequest;
   const ownerToken = readOwnerToken(config, env);
   let pendingWorkspaceMutation = Promise.resolve();

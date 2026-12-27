@@ -317,7 +317,7 @@ export async function createDefaultCliRuntime(
   });
   const services = await createDefaultAppServices(config, ipc, llm, cwd, env);
   const deps = {
-    ...createOrchestratorDeps(config, ipc, pluginRuntime, services, llm), ragConfig,
+    ...createOrchestratorDeps(ipc, pluginRuntime, services, llm), ragConfig,
     get profile_embedding() {
       return ragConfig.preference_embedding_enabled
         ? readProfileEmbeddingEndpoint(settingsPaths.models_path, config.embedding) : null;
