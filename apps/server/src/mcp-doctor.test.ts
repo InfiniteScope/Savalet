@@ -73,4 +73,16 @@ test("doctor probes evidence search after a valid empty brief without changing t
   assert.equal(queries[0]?.query, queries[1]?.query);
   assert.notEqual(queries[0]?.query, queries[2]?.query);
   assert.ok(queries.every(q => q.mode === "lexical" && /^[0-9a-f]{32}$/.test(q.query)));
+  const check = (scopes: string) => checkMcp({ ...env, SAVALET_MCP_ALLOWED_SCOPES: scopes });
+  assert.equal((await check("global, global")).warning, undefined);
+  const partial = await check("global,ws:retired");
+  assert.equal(partial.ok, true);
+  assert.equal(partial.warning, "SCOPE_REDUCED");
+  assert.doesNotMatch(JSON.stringify(partial), /global|retired/);
+  const config = join(root, "grant.yaml");
+  writeFileSync(config, 'mcp:\n  allowed_scopes: ["blog-public", "ws:retired"]\n');
+  const narrowed = await checkMcp({ ...env, SAVALET_CONFIG: config });
+  assert.equal(narrowed.warning, "SCOPE_REDUCED");
+  assert.equal(narrowed.stage, "ready");
+  assert.ok(!JSON.stringify(queries).includes("retired"));
 });

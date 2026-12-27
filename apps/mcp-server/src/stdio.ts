@@ -42,7 +42,7 @@ export async function main(
     // contents. Never replace a completed write acknowledgement this way.
     if ((MCP_READ_ONLY_TOOL_NAMES as readonly string[]).includes(name) && !current()) return reconnect();
     return result;
-  });
+  }, { current, reportReducedScope: checkAccess && !!config.scope_reduced });
   try {
     await serveStdio(endpoint, io);
   } finally {

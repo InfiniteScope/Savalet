@@ -13,6 +13,9 @@ test("doctor distinguishes a new process from existing clients and advises recon
     formatMcpCheck({ ...ready, ok: false, stage: "search", code }, en);
   assert.match(formatMcpCheck(ready, false), /150 ms.*仅检查新进程.*已有连接.*重新连接.*完全退出/);
   assert.match(formatMcpCheck(ready, true), /150 ms.*new MCP process.*Existing connections.*reconnect.*fully quit/);
+  const reduced = { ...ready, warning: "SCOPE_REDUCED" as const };
+  assert.match(formatMcpCheck(reduced, true), /SCOPE_REDUCED.*unavailable.*reconnect/);
+  assert.match(formatMcpCheck(reduced, false), /检索可用.*核对工作区授权.*仅检查新进程/);
   assert.match(advice("MCP_RESTART_REQUIRED"), /重新连接 Savalet MCP/);
   assert.match(advice("MCP_RESTART_REQUIRED", true), /Reconnect Savalet MCP/);
   assert.match(advice("SQLITE_BUSY"), /稍后重试/);

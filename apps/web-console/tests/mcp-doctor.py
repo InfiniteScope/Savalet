@@ -102,6 +102,13 @@ def check(browser, lang, theme, width):
         requests[-1].fulfill(status=403, json=dict(error="private"))
         expect(status).to_contain_text(t("本机主人", "local owner"))
         assert "private" not in status.inner_text()
+        start(3)
+        requests[-1].fulfill(json=dict(ok=True, stage="ready", code="OK", warning="SCOPE_REDUCED", duration_ms=97))
+        expect(status).to_have_attribute("data-state", "partial")
+        expect(status).to_contain_text(t("部分配置的范围不可用", "some configured scopes are unavailable"))
+        expect(status).to_contain_text(t("重新连接", "reconnect"))
+        assert status.evaluate("e => e.scrollWidth <= e.clientWidth + 1")
+        expect(button).to_be_enabled()
         with page.expect_request(doctor):
             button.click()
         requests[-1].fulfill(json=dict(ok=True, stage="ready", code="OK", duration_ms=154))
@@ -109,7 +116,8 @@ def check(browser, lang, theme, width):
         expect(status).to_contain_text("154 ms")
         expect(status).to_contain_text(t("仅检查新进程", "Only a new process"))
         expect(status).to_contain_text(t("重新连接", "reconnect"))
-        start(4)
+        expect(status).to_have_attribute("data-state", "passed")
+        start(5)
         page.keyboard.press("Escape")
         expect(button).to_have_count(0)
         show()
@@ -154,7 +162,7 @@ def check(browser, lang, theme, width):
         assert config.read_text(encoding="utf8") == "# changed\n"
         preview.click()
         expect(connect).to_be_enabled()
-        start(5)
+        start(6)
         connect.click()
         expect(result).to_contain_text(t("重新连接 Savalet MCP", "Reconnect Savalet MCP"))
         assert "--feedback-client=" in config.read_text(encoding="utf8")
@@ -182,7 +190,7 @@ def check(browser, lang, theme, width):
         load()
         expect(button).to_have_count(0)
         expect(scan).to_have_count(0)
-        assert len(requests) == 5
+        assert len(requests) == 6
         assert not page.evaluate("violations") and not errors, errors
         print("PASS", lang, theme, width, flush=True)
 

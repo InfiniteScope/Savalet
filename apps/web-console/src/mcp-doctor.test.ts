@@ -39,7 +39,12 @@ test("MCP checks send no client settings and distinguish denied, failed, and suc
 
 test("unknown MCP replies cannot inject diagnostics or claim success", () => {
   const valid = { ok: true, stage: "ready", code: "OK", duration_ms: 100 };
+  const partial = readMcpCheck({ ...valid, warning: "SCOPE_REDUCED", detail: "private" });
+  assert.match(mcpCheckText(partial, false), /新进程检索可用.*部分.*核对工作区授权/);
+  assert.match(mcpCheckText(partial, true), /New process.*unavailable.*reconnect/);
+  assert.doesNotMatch(JSON.stringify(partial), /private/);
   for (const reply of [
+    { ...valid, warning: "private" },
     null, {}, { ...valid, stage: "startup" }, { ...valid, duration_ms: -1 }, { ...valid, code: "TIMEOUT" },
     { ok: false, stage: "brief", code: "private" }, { ok: false, stage: "private", code: "TIMEOUT" },
     { ok: false, stage: "__proto__", code: "constructor" },

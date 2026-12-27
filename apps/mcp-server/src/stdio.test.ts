@@ -70,11 +70,25 @@ test("an existing stdio connection notices a replaced launcher or changed access
   };
   try {
     assert.equal(errorPayload(await ask(call(1))).error, "SQLITE_UNAVAILABLE");
+    const _meta = { "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientCapabilities": {} };
+    const list = { jsonrpc: "2.0", id: 5, method: "tools/list", params: { _meta } };
+    const advertised = (await ask(list)).result;
+    assert.ok(advertised.tools.length);
+    assert.equal(advertised.ttlMs, undefined);
     writeFileSync(config, yaml + "# unrelated comment\n");
     assert.equal(errorPayload(await ask(call(2))).error, "SQLITE_UNAVAILABLE");
     writeFileSync(config, yaml.replace("blog-public", "global"));
+    for (const request of [list, { ...list, method: "server/discover" },
+      { ...list, method: "initialize", params: {} }, { ...list, params: {} }]) {
+      const response = await ask(request);
+      assert.equal(response.error?.data.code, "MCP_RESTART_REQUIRED");
+      assert.equal(response.result, undefined);
+      assert.doesNotMatch(JSON.stringify(response), /savalet_brief|settings.yaml|blog-public/);
+    }
     assert.equal(errorPayload(await ask(call(3))).error, "MCP_RESTART_REQUIRED");
     writeFileSync(config, yaml);
+    assert.equal(errorPayload(await ask(call(6))).error, "MCP_RESTART_REQUIRED");
     writeFileSync(launcher, "updated release");
     const stale = errorPayload(await ask({ ...call(4), params: { name: "savalet_search_evidence", arguments: { query: "a" }}}));
     assert.equal(stale.error, "MCP_RESTART_REQUIRED");
@@ -83,6 +97,23 @@ test("an existing stdio connection notices a replaced launcher or changed access
   } finally {
     input.end();
     await running;
+  }
+});
+
+test("a replaced entry invalidates discovery on its own, but a fresh process can list tools", async t => {
+  const { config, home } = fixture(t);
+  const path = join(home, "installed.mjs");
+  writeFileSync(path, "original");
+  for (const replace of [true, false]) {
+    const input = new PassThrough(), output = new PassThrough();
+    const running = main({ SAVALET_CONFIG: config }, false, undefined, { input, output }, pathToFileURL(path));
+    if (replace) writeFileSync(path, "updated release");
+    const reply = once(output, "data");
+    input.end(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) + "\n");
+    const response = JSON.parse((await reply)[0].toString());
+    await running;
+    if (replace) assert.equal(response.error?.data.code, "MCP_RESTART_REQUIRED");
+    else assert.ok(response.result.tools.length);
   }
 });
 

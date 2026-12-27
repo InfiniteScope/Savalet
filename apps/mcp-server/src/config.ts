@@ -19,6 +19,8 @@ export interface McpEnvOptions {
   embedding: SqliteEmbeddingEndpoint | null;
   profile_embedding?: SqliteEmbeddingEndpoint | null;
   allowed_scopes: string[];
+  /** Diagnostic only. Never use this to infer or restore a permission. */
+  scope_reduced?: true;
   user_id: string;
   profile_storage_path: string | null;
 }
@@ -85,14 +87,15 @@ export class McpScopeError extends ConfigError {
   }
 }
 
-function restrictScopes(scopes: Set<string>, requested: unknown): Set<string> {
-  if (requested === undefined) return scopes;
+function restrictScopes(scopes: Set<string>, requested: unknown) {
+  if (requested === undefined) return { scopes, reduced: false };
   if (!Array.isArray(requested) || requested.some(s => typeof s !== "string" || !SCOPE_PATTERN.test(s.trim()))) {
     throw new ConfigError("MCP 允许范围配置无效");
   }
-  const subset = new Set(requested.map(s => s.trim()).filter(s => scopes.has(s)));
+  const requestedScopes = new Set(requested.map(s => s.trim()));
+  const subset = new Set([...requestedScopes].filter(s => scopes.has(s)));
   if (!subset.size) throw new McpScopeError();
-  return subset;
+  return { scopes: subset, reduced: subset.size < requestedScopes.size };
 }
 
 function configSource(env: Record<string, string | undefined>, root: string) {
@@ -136,7 +139,7 @@ function parseOptions(root: string, raw: Record<string, unknown>, env: Record<st
 
   // 进程环境只能收窄安装时已授权的范围。任何一层没有交集时都不得补回公开或全局范围。
   const configured = restrictScopes(scopesOf(raw.workspaces), section(raw.mcp, "mcp").allowed_scopes);
-  const scopes = restrictScopes(configured, env.SAVALET_MCP_ALLOWED_SCOPES?.split(","));
+  const effective = restrictScopes(configured.scopes, env.SAVALET_MCP_ALLOWED_SCOPES?.split(","));
   const storage = section(raw.storage, "storage");
   const dataDir = resolve(root, setting(storage.data_dir, ".savalet/data", "storage.data_dir"));
   const paths = embeddingSettingsPaths(root, dataDir, env);
@@ -155,7 +158,8 @@ function parseOptions(root: string, raw: Record<string, unknown>, env: Record<st
     get embedding() { return discoverLoopbackEmbeddingEndpoint(dataDir, paths.models_path); },
     get profile_embedding() { return embedding && readProfileEmbeddingEndpoint(paths.models_path, embedding); },
     get retrieval() { return readRetrievalPreferences(dataDir, paths.rag_settings_path); },
-    allowed_scopes: [...scopes],
+    allowed_scopes: [...effective.scopes],
+    ...(configured.reduced || effective.reduced ? { scope_reduced: true as const } : {}),
     user_id: env.SAVALET_MCP_USER_ID ?? "owner",
     profile_storage_path: env.SAVALET_PROFILE_USER_PATH ?? resolve(dataDir, "user-profile.json"),
   };
@@ -182,13 +186,23 @@ export function stdioBinding(env: Record<string, string | undefined>, entry?: UR
     input.deployment, input.storage, input.ipc, input.mcp, input.workspaces,
   ]);
   const initial = binding(raw);
+  let invalidated = false;
   function current() {
+    // Once a different binding was observed, a rollback cannot silently
+    // reactivate the old runtime or its open database handles.
+    if (invalidated) return false;
     try {
-      if (files.some((file, i) => stamp(file) !== versions[i]) || source !== configSource(env, root)) return false;
+      if (files.some((file, i) => stamp(file) !== versions[i]) || source !== configSource(env, root)) {
+        invalidated = true;
+        return false;
+      }
       if (!source) return true;
       const latest = stamp(source);
       if (latest === revision) return true;
-      if (binding(readConfig(source)) !== initial) return false;
+      if (binding(readConfig(source)) !== initial) {
+        invalidated = true;
+        return false;
+      }
       revision = latest;
       return true;
     } catch {

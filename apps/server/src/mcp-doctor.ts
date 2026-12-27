@@ -9,6 +9,7 @@ export interface McpCheck {
   stage: Stage;
   code: string;
   duration_ms: number;
+  warning?: "SCOPE_REDUCED";
 }
 
 const failures = new Set([
@@ -48,6 +49,7 @@ export async function checkMcp(env: NodeJS.ProcessEnv = process.env): Promise<Mc
         env: childEnvironment(env), stdio: ["pipe", "pipe", "ignore"], windowsHide: true,
       });
       let failure: McpCheck | undefined;
+      let reducedScope = false;
       function stop(code: string) {
         failure ??= result(code);
         child.stdin.destroy();
@@ -68,7 +70,7 @@ export async function checkMcp(env: NodeJS.ProcessEnv = process.env): Promise<Mc
         if (stage !== "shutdown") return done(result("EARLY_EXIT"));
         if (code !== 0) return done(result("SHUTDOWN_FAILED"));
         stage = "ready";
-        done(result("OK"));
+        done(reducedScope ? { ...result("OK"), warning: "SCOPE_REDUCED" } : result("OK"));
       });
       const query = randomUUID().replaceAll("-", "");
       let id = 0;
@@ -90,8 +92,10 @@ export async function checkMcp(env: NodeJS.ProcessEnv = process.env): Promise<Mc
       function receive(line: string) {
         const frame = JSON.parse(line);
         const data = frame?.result;
-        if (frame?.jsonrpc !== "2.0" || frame.id !== id || frame.error ||
-            !data || typeof data !== "object" || Array.isArray(data)) return stop("PROTOCOL_ERROR");
+        if (frame?.jsonrpc !== "2.0" || frame.id !== id) return stop("PROTOCOL_ERROR");
+        if (frame.error && data === undefined && frame.error.code === -32001 &&
+            frame.error.data?.code === "MCP_RESTART_REQUIRED") return stop("MCP_RESTART_REQUIRED");
+        if (frame.error || !data || typeof data !== "object" || Array.isArray(data)) return stop("PROTOCOL_ERROR");
         if (stage !== "initialize" && stage !== "ping" && stage !== "search" && data.resultType !== "complete") return stop("PROTOCOL_ERROR");
         switch (stage) {
           case "initialize":
@@ -111,6 +115,7 @@ export async function checkMcp(env: NodeJS.ProcessEnv = process.env): Promise<Mc
               name => data.tools.some((t: { name?: string }) => t?.name === name))) {
               return stop("MISSING_TOOL");
             }
+            reducedScope = data._meta?.["savalet.infinitescope.site/scopeReduced"] === true;
             return request("brief", "tools/call", {
               name: "savalet_brief",
               arguments: { query, mode: "lexical",

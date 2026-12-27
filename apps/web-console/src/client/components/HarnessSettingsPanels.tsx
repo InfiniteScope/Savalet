@@ -1175,7 +1175,7 @@ function LocalMcpCheck({ en }: { en: boolean }) {
         : (en ? "Check MCP" : "MCP 自检")}
     </button>
     <span id="local-mcp-status" className="v2-setting-desc" role="status" aria-live="polite"
-      data-state={failed ? "failed" : result && !running ? "passed" : undefined}>
+      data-state={!result || running ? undefined : !result.ok ? "failed" : result.reduced ? "partial" : "passed"}>
       {running ? (en ? "Checking startup and retrieval in a new process…" : "正在检查新进程的启动和检索…")
         : result ? mcpCheckText(result, en) : (en ? "Local MCP not checked · New process only" : "本机 MCP 尚未检查 · 仅检查新进程")}
     </span>

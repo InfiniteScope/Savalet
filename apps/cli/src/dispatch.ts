@@ -9,6 +9,9 @@ export const CLI_VERSION = manifest.version;
 export function formatMcpCheck(result: McpCheck, en: boolean) {
   const scope = en ? "Only a new MCP process is checked. Existing connections are unchanged."
     : "自检仅检查新进程，不会更新已有连接。";
+  if (result.ok && result.warning === "SCOPE_REDUCED") return en
+    ? `MCP · SCOPE_REDUCED · ${result.duration_ms} ms. Retrieval works, but some configured scopes are unavailable. Check workspace access and reconnect Savalet MCP. ${scope}`
+    : `MCP · SCOPE_REDUCED · ${result.duration_ms} ms。检索可用，部分配置的范围已不可用。请核对工作区授权，再重新连接 Savalet MCP。${scope}`;
   if (result.ok) return en
     ? `Local MCP check passed · ${result.duration_ms} ms. ${scope} After an upgrade or permission change, reconnect Savalet MCP in each affected client. If needed, save your work and fully quit and reopen the client.`
     : `本机 MCP 自检通过 · ${result.duration_ms} ms。${scope}升级或更改授权后，请在各相关客户端重新连接 Savalet MCP。没有重连入口时，请保存工作，完全退出并重开客户端。`;

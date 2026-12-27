@@ -107,6 +107,7 @@ export function unsupportedVersion(id: string | number | null, requested: string
 
 export function createMcpEndpoint(
   catalog: McpToolCatalog, callTool: ToolExecutor,
+  binding?: { current: () => boolean; reportReducedScope?: boolean },
 ): McpServer {
   const { instructions, listTools } = catalog;
   // Match the advertised fields. An unrecognized filter must never be
@@ -133,12 +134,21 @@ export function createMcpEndpoint(
       }
       if (version !== MCP_CURRENT_PROTOCOL_VERSION) return unsupportedVersion(id, version);
     }
+    const describing = method === "server/discover" || method === "tools/list";
+    if ((describing || (method === "initialize" && !modern)) && binding && !binding.current()) {
+      return errorResponse(id, -32001, "Savalet access or installation changed. Reconnect Savalet MCP.",
+        { code: "MCP_RESTART_REQUIRED" });
+    }
     const serverInfo = { name: "savalet", version: MCP_SERVER_VERSION };
     const complete = (result: object) => resultResponse(id, modern
       ? {
-        ...result, resultType: "complete", _meta: { [SERVER_INFO]: serverInfo },
-        // 只有发现和工具说明可按当前身份短时缓存。工具调用不返回缓存指令。
-        ...(method === "server/discover" || method === "tools/list"
+        ...result, resultType: "complete", _meta: {
+          [SERVER_INFO]: serverInfo,
+          ...(method === "tools/list" && binding?.reportReducedScope ? { "savalet.infinitescope.site/scopeReduced": true } : {}),
+        },
+        // Long-lived stdio bindings can be revoked in place. Never invite a
+        // client to cache their old catalog across a permission change.
+        ...(describing && !binding
           ? { ttlMs: 60_000, cacheScope: "private" } : {}),
       } : result);
     if (method === "server/discover") {

@@ -13301,6 +13301,7 @@ select:disabled { opacity: .6; cursor: not-allowed; }
 .v2-wizard-card .v2-st-section-head { gap: 8px; }
 .v2-wizard-card #local-mcp-status { flex: 1 1 150px; min-width: 0; font-size: 12.5px; }
 .v2-wizard-card #local-mcp-status[data-state="passed"] { color: var(--accent-teal); }
+.v2-wizard-card #local-mcp-status[data-state="partial"] { color: var(--accent-amber); }
 .v2-wizard-card #local-mcp-status[data-state="failed"] { color: var(--accent-red); }
 .v2-wizard-card .v2-wizard-preview { margin-top: 8px; }
 .v2-wizard-preview > button { align-self: flex-end; }

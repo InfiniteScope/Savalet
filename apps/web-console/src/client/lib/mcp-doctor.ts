@@ -40,14 +40,15 @@ const codes = {
 } as const;
 
 type Failure = { ok: false; stage: keyof typeof stages; code: string; hint: keyof typeof advice };
-export type McpCheck = { ok: true; duration: number } | Failure;
+export type McpCheck = { ok: true; duration: number; reduced?: true } | Failure;
 
 export function readMcpCheck(value: unknown): McpCheck {
   if (value && typeof value === "object") {
-    const { ok, stage, code, duration_ms } = value as Record<string, unknown>;
+    const { ok, stage, code, duration_ms, warning } = value as Record<string, unknown>;
     if (ok === true && stage === "ready" && code === "OK" &&
+        (warning === undefined || warning === "SCOPE_REDUCED") &&
         typeof duration_ms === "number" && Number.isFinite(duration_ms) && duration_ms >= 0) {
-      return { ok, duration: Math.round(duration_ms) };
+      return { ok, duration: Math.round(duration_ms), ...(warning ? { reduced: true } : {}) };
     }
     if (ok === false && typeof stage === "string" && stage !== "request" && Object.hasOwn(stages, stage) &&
         typeof code === "string" && Object.hasOwn(codes, code)) {
@@ -69,6 +70,9 @@ export function mcpCheckUnavailable(status: number): Failure {
 }
 
 export function mcpCheckText(result: McpCheck, en: boolean) {
+  if (result.ok && result.reduced) return en
+    ? `New process · ${result.duration} ms. Retrieval works, but some configured scopes are unavailable. Check workspace access and reconnect Savalet MCP.`
+    : `新进程检索可用 · ${result.duration} ms。部分配置的范围不可用。请核对工作区授权，再重新连接 Savalet MCP。`;
   if (result.ok) return en
     ? `Local MCP check passed · ${result.duration} ms. Only a new process was tested. After updates, permission changes or persistent errors, reconnect Savalet MCP in the affected clients.`
     : `本机 MCP 自检通过 · ${result.duration} ms。仅检查新进程。升级、更改授权后或仍有报错时，请在相关客户端重新连接 Savalet MCP。`;
