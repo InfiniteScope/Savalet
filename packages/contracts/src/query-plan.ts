@@ -110,10 +110,19 @@ export function containsTerm(text: string, token: string) {
   return false;
 }
 
+/** Collapse scanner artefacts only for ordinary words. Exact references,
+ * versions, named constraints and the text ultimately cited stay literal. */
+function readingText(s: string) {
+  return normalize(s.replace(/\u00ad/g, "").replace(/([a-z])-\r?\n(?=[a-z])/giu, "$1"))
+    .replace(/(\p{Script=Han}) (?=\p{Script=Han})/gu, "$1");
+}
+
 export function querySupport(plan: SearchPlan, hit: Evidence) {
-  const body = normalize(hit.text.slice(0, 8192));
+  const raw = hit.text.slice(0, 8192);
+  const literal = normalize(raw);
+  const body = readingText(raw);
   const heading = normalize([hit.heading, hit.title, hit.locator?.path].join("\n"));
-  const inBody = plan.terms.filter(key => containsTerm(body, key));
+  const inBody = plan.terms.filter(key => containsTerm(plan.pins.includes(key) ? literal : body, key));
   const matched = new Set(plan.terms.filter(k => inBody.includes(k) || containsTerm(heading, k)));
   const pins = plan.pins.filter(k => matched.has(k)).length;
   let together = 0;
@@ -126,10 +135,36 @@ export function querySupport(plan: SearchPlan, hit: Evidence) {
       if (together === inBody.length) break;
     }
   }
-  return { hit, pins, matched: matched.size, body: inBody.length, together };
+  return { hit, pins, matched: matched.size, body: inBody.length, together, inBody };
 }
 
 type Support = ReturnType<typeof querySupport>;
+
+/** A second, purely lexical reading for one OCR-like word inside a longer
+ * question. Preserve exact identifiers, quotations, model/version syntax,
+ * and any spelling the first authorized page actually supports. */
+export function scanAlternative(query: string, plan: SearchPlan, rows: readonly Support[]) {
+  if (plan.terms.length < 2 || plan.pins.length > 4 || plan.corrected ||
+      /[\\/@]|https?:/iu.test(query)) return;
+  const quoted = [...query.matchAll(quotes)].map(m => normalize(m[1]!));
+  const doubtful = plan.pins.filter(t => /^[a-z]+[0158][a-z]+$/.test(t) && t.length >= 5 && t.length <= 32);
+  if (doubtful.length !== 1) return;
+  const token = doubtful[0]!;
+  if (quoted.includes(token) || rows.some(({hit,inBody}) => inBody.includes(token) ||
+      containsTerm(normalize([hit.title, hit.heading, hit.locator?.path].join("\n")), token))) return;
+  const digit = token.match(/[0158]/)![0]!;
+  const choices = digit === "1" ? ["l","i"] : [digit === "0" ? "o" : digit === "5" ? "s" : "b"];
+  const alternatives = choices.map(c => token.replace(digit,c)).filter(t => !plan.terms.includes(t));
+  if (!alternatives.length) return;
+  const rest = plan.terms.filter(t => t !== token);
+  const probe = [...alternatives, ...rest].join(" ");
+  if (probe.length > 500) return;
+  const variants = alternatives.map(t => ({
+    ...plan, pins: plan.pins.map(k => k === token ? t : k), terms: [t, ...rest], probe,
+  }));
+  return { probe, variants };
+}
+
 export function corroborated(plan: SearchPlan, row: Support) {
   // A second probe is a precision fallback. Include weak matches only from
   // the original search, never from a short reformulation.
@@ -152,10 +187,19 @@ export function orderBySupport(plan: SearchPlan, rows: Support[]) {
   if (plan.terms.length < 2) return rows.map(r => r.hit);
   if (!rows.some(r => corroborated(plan, r))) return rows.map(r => r.hit);
   const n = plan.terms.length;
-  const score = (row: Support) => 4 * row.pins + 6 * row.matched / n + 3 * row.body / n +
-    (row.together >= 2 ? 4 * row.together / n : 0);
+  // Estimate specificity within this authorized page only. A rare body
+  // match can disambiguate a common title shared by every passage.
+  const counts = new Map<string, number>();
+  for (const row of rows) for (const term of row.inBody) counts.set(term, (counts.get(term) ?? 0) + 1);
+  const score = (row: Support) => {
+    const sparse = row.inBody.reduce((sum, term) => sum + Math.log2((rows.length + 1) / (counts.get(term)! + 1)), 0);
+    return 4 * row.pins + 6 * row.matched / n + 3 * row.body / n +
+      (row.together >= 2 ? 4 * row.together / n : 0) + Math.min(2, sparse / n);
+  };
+  // Rank is a prior, not a linear penalty. A fully supported result found
+  // during the follow-up must still be able to beat a page of partial hits.
   const ranked = rows.map((row, rank) => ({
-    hit: row.hit, weight: score(row) + Number(corroborated(plan, row)) - rank,
+    hit: row.hit, weight: score(row) + Number(corroborated(plan, row)) - Math.log2(1 + rank),
   }));
   return ranked.sort((a, b) => b.weight - a.weight).map(r => r.hit);
 }

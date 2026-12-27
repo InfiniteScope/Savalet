@@ -353,6 +353,32 @@ test("FTS query builders tokenize CJK and progressive relaxed queries safely", (
   assert.ok(relaxed.fts_expr.includes("OR"));
 });
 
+test("wide FTS ranking and narrow BM25 agree on ties and apply authorization before LIMIT", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "savalet-wide-fts-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const sqlite_path = createFixtureDb(dir);
+  const client = createSqliteReadonlySavaletdClient({ sqlite_path });
+  const db = new DatabaseSync(sqlite_path);
+  try {
+    db.exec("UPDATE chunk_fts SET text='cargo escort'; UPDATE chunks SET text='cargo escort'");
+    const query = "cargo missing";
+    const search = async (visible_scopes: string[], top_k = 4) => (await client.searchIndex({
+      query, mode: "lexical", visible_scopes, top_k,
+    })).hits.map(h => h.evidence_id);
+    const narrow = await search(["blog-public"]);
+    const wide = ["blog-public", "ws:unused"];
+    assert.equal(narrow.length, 2);
+    assert.deepEqual(await search(wide), narrow);
+    assert.deepEqual(await search(wide, 1), narrow.slice(0, 1));
+    const privateOnly = await search(["ws:notes"]);
+    assert.equal(privateOnly.length, 1);
+    assert.deepEqual(await search(["ws:notes", "ws:unused"], 1), privateOnly);
+    db.exec("UPDATE files SET content_hash='replaced' WHERE file_id='f_pub'");
+    assert.deepEqual(await search(wide), []);
+    assert.deepEqual(await search(["blog-public", "ws:notes"], 1), privateOnly);
+  } finally { db.close(); }
+});
+
 test("spelling and singular forms use only complete, unambiguous, caller-visible vocabulary", async t => {
   const dir = mkdtempSync(join(tmpdir(), "savalet-spelling-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

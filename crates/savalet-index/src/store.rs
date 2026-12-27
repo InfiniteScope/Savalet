@@ -1066,9 +1066,16 @@ impl SqliteIndex {
         }
         let conn = self.catalog.read_conn()?;
         let snapshot = conn.unchecked_transaction()?;
+        // Match sqlite-client.ts. Let FTS5 supply BM25 order for broad
+        // disjunctions. Never pre-limit before grants and freshness checks.
+        let order = if workspace_id.is_none() && visible_scopes.len() > 1 && fts_query.contains(" OR ") {
+            " AND chunk_fts.rank MATCH 'bm25()' ORDER BY chunk_fts.rank LIMIT ?"
+        } else {
+            " ORDER BY bm25(chunk_fts), c.id LIMIT ?"
+        };
         let page = |sql: &str, mut values: Vec<Value>| -> Result<Vec<ChunkRow>, IndexError> {
             values.push(Value::Integer(i64::from(limit)));
-            let mut stmt = snapshot.prepare(&format!("{sql} ORDER BY bm25(chunk_fts), c.id LIMIT ?"))?;
+            let mut stmt = snapshot.prepare(&format!("{sql}{order}"))?;
             let rows = stmt.query_map(params_from_iter(values.iter()), row_to_chunk)?;
             Ok(rows.collect::<Result<Vec<_>, _>>()?)
         };
@@ -2542,6 +2549,22 @@ mod tests {
             SearchMode::Lexical, 4, &SearchOptions { max_chunks_per_doc: 1, ..Default::default() }).unwrap();
         assert_eq!(all.hits.len(), 2);
         assert!(all.hits.iter().any(|h| h.locator.path.as_deref() == Some("revision.md")));
+    }
+
+    #[test]
+    fn broad_lexical_order_respects_visibility_before_limiting() {
+        let fixture = Fixture::new(None, DEFAULT_MAX_SLICE_LINES);
+        let scopes = ["owner-private".to_owned(), "ws:another".to_owned()];
+        let query = r#""tarjan" OR "秘 密""#;
+        let rows = fixture.index.search_lexical(&scopes, None, query, 1, 0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].visibility, "owner-private");
+        let restricted = fixture.index.search_lexical(&scopes, Some("ws_private"), query, 1, 0).unwrap();
+        assert_eq!(rows[0].chunk_id, restricted[0].chunk_id);
+        let public = ["blog-public".to_owned(), "ws:another".to_owned()];
+        let rows = fixture.index.search_lexical(&public, None, query, 5, 1).unwrap();
+        assert!(!rows.is_empty());
+        assert!(rows.iter().all(|row| row.visibility == "blog-public"));
     }
 
     #[test]

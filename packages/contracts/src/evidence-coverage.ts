@@ -1,7 +1,7 @@
 import type { Evidence, IndexSearchParams, IndexSearchResult, SavaletdClient } from "./types.ts";
 import { exactReference, orderEvidence, searchWithReference } from "./evidence-order.ts";
 import { ipcDenialCode } from "./http-client.ts";
-import { planSearch, querySupport, orderBySupport, corroborated, weakCoverage, containsTerm } from "./query-plan.ts";
+import { planSearch, querySupport, orderBySupport, corroborated, weakCoverage, containsTerm, scanAlternative } from "./query-plan.ts";
 
 const broad = /各自|分别|对比|比较|共同|之间|区别|历年|往年|多[份篇个]|跨[年章节文]|汇总|综合|[、与及].{1,24}[？?]|\b(?:compare|contrast|across|both|versus|vs)\b/iu;
 const normalize = (s: string) => s.normalize("NFKC").toLowerCase().replace(/\s+/gu, " ").trim();
@@ -119,25 +119,38 @@ export async function searchForCoverage(ipc: Pick<SavaletdClient, "searchIndex">
   const parallel = broad.test(params.query) || /(?:[、与和]|\band\b)/iu.test(params.query);
   const required = missing ? [...new Set([missing, ...plan.pins.filter(p =>
     !parallel || year(p) !== year(missing) || !names.includes(p))])] : [];
-  const probe = missing ? required.join(" ") : plan.probe;
+  const scan = scanAlternative(params.query, plan, rows);
+  const probe = scan?.probe ?? (missing ? required.join(" ") : plan.probe);
   if (probe.length > 500) return baseline;
-  if (!probe || (!missing && !weakCoverage(plan, rows)) || !allowRepair()) return baseline;
+  if (!probe || (!scan && !missing && !weakCoverage(plan, rows)) || !allowRepair()) return baseline;
 
   try {
     const repair = await ipc.searchIndex({ ...params, mode: "lexical", query: probe,
-      top_k: missing ? Math.min(params.top_k ?? 3, 3) : Math.min(24, Math.max(params.top_k, 8)) });
+      top_k: missing && !scan ? Math.min(params.top_k ?? 3, 3) : Math.min(24, Math.max(params.top_k, 8)) });
+    const extra = repair.hits.filter(visible);
+    let ranking = plan;
+    if (scan) {
+      const credible = scan.variants.filter(option => [...pool, ...extra].some(hit => {
+        const row = querySupport(option, hit);
+        return row.inBody.includes(option.terms[0]!) && row.body >= 2 && corroborated(option, row);
+      }));
+      if (credible.length !== 1) return baseline;
+      ranking = credible[0]!;
+      rows.splice(0, rows.length, ...pool.map(hit => querySupport(ranking, hit)));
+    }
     const seen = new Set(pool.map(h => h.evidence_id));
-    for (const hit of repair.hits) {
-      if (!visible(hit) || seen.has(hit.evidence_id)) continue;
-      const row = querySupport(plan, hit);
-      if (missing ? !required.every(k => containsTerm(content(hit), k)) : !corroborated(plan, row)) continue;
+    for (const hit of extra) {
+      if (seen.has(hit.evidence_id)) continue;
+      const row = querySupport(ranking, hit);
+      if (scan && (!row.inBody.includes(ranking.terms[0]!) || row.body < 2)) continue;
+      if (!scan && missing ? !required.every(k => containsTerm(content(hit), k)) : !corroborated(ranking, row)) continue;
       seen.add(hit.evidence_id);
       rows.push(row);
     }
-    if (rows.length === pool.length) return baseline;
+    if (rows.length === pool.length && !scan) return baseline;
     const cap = params.max_chunks_per_doc ?? 0;
     const counts = new Map<string, number>();
-    const merged = orderEvidence(params.query, orderBySupport(plan, rows)).filter(hit => {
+    const merged = orderEvidence(params.query, orderBySupport(ranking, rows)).filter(hit => {
       if (!cap) return true;
       const key = source(hit);
       const n = counts.get(key) ?? 0;

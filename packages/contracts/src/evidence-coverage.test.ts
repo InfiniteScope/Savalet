@@ -142,6 +142,59 @@ test("strong and vector-only hits, rejected pages and cancelled requests trigger
   }}, { ...params, query }), denial);
 });
 
+test("an authorized late passage can outrank repeated title-only matches without changing the delivered limit", async () => {
+  const query = "cobalt winter transport safety";
+  const partial = Array.from({ length: 18 }, (_, i) =>
+    hit("cobalt winter transport " + i, "winter transport rules of thumb"));
+  const complete = hit("guide", "Cobalt winter transport safety tests");
+  const result = await searchForCoverage({ async searchIndex() { return {hits: [...partial, complete]}; } },
+    { ...params, query, top_k: 20 });
+  assert.equal(result.hits[0], complete);
+  assert.equal(selectCoverage(query, result.hits, 4).length, 4);
+});
+
+test("ordinary scanner breaks can be matched without rewriting the evidence or the query", async () => {
+  const query = "回收手册 photovoltaic silicon";
+  const body = "回 收 手 册 photo-\nvoltaic silicon";
+  const input = [hit("partial", "silicon price"), hit("article", body)];
+  const result = await searchForCoverage({ async searchIndex(p) {
+    assert.equal(p.query, query);
+    return {hits: input};
+  } }, { ...params, query });
+  assert.equal(result.hits[0]!.text, body);
+});
+
+test("a possible OCR word must have unambiguous independent support in the same scope", async () => {
+  const calls: IndexSearchParams[] = [];
+  const eligible = hit("book", "Transit platform inspection");
+  const other = hit("alternate", "Translt platform inspection");
+  const search = (query: string, first: Evidence[], second: Evidence[]) => searchForCoverage({async searchIndex(p) {
+    calls.push(p);
+    return { hits: p.mode === "lexical" ? second : first };
+  }}, { ...params, query });
+  const fallback = hit("source","platform status report");
+  const query = "trans1t platform inspection";
+  const result = await search(query, [fallback], [hit("alone","transit"),
+    {...other,visibility:"ws:other"}, {...other,locator:{workspace_id:"unrelated"}}, eligible]);
+  assert.equal(calls.length,2);
+  assert.equal(calls[1]?.mode,"lexical");
+  assert.deepEqual(calls[1]?.visible_scopes,params.visible_scopes);
+  assert.equal(calls[1]?.workspace_id, "team");
+  assert.deepEqual(result.hits, [eligible, fallback]);
+  assert.deepEqual((await search(query, [], [eligible,other])).hits, []);
+  assert.deepEqual((await search(query, [], [hit("a","transit")])).hits, []);
+  assert.deepEqual((await search("m0tor control",[],[hit("b","motor control")])).hits.map(h=>h.doc_id), ["b"]);
+  for (const literal of ['"m0tor" control', "M-017 control", "m010r control", "m0tor/v3 control"]) {
+    const from = calls.length;
+    assert.deepEqual((await search(literal, [], [hit("wrong","motor control")])).hits, [], literal);
+    assert.ok(calls.slice(from).every(p => !p.query.includes("motor")), literal);
+  }
+  calls.length = 0;
+  const exact = hit("exact","trans1t platform inspection");
+  assert.deepEqual((await search(query, [exact], [eligible])).hits, [exact]);
+  assert.equal(calls.length, 1);
+});
+
 test("local correction and external literal suggestions are separate", () => {
   const input = "请在《Harbor Ledger》查 NX-7 的 cooling temperatuer 和《不允许》";
   const literals = querySuggestions(input, s => !s.includes("不允许"), "NX-7");

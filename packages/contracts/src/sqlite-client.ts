@@ -828,8 +828,14 @@ export function createSqliteReadonlySavaletdClient(
       sql += " AND f.workspace_id = ?";
       params.push(workspaceId);
     }
+    // FTS5 can return scored matches in order without reading the content
+    // of every row. On narrow grants, filtering first is usually faster.
+    // Leave LIMIT after the joins, freshness and permission predicates.
+    const order = !workspaceId && scopes.length > 1 && ftsQuery.includes(" OR ")
+      ? " AND chunk_fts.rank MATCH 'bm25()' ORDER BY chunk_fts.rank LIMIT ?"
+      : " ORDER BY bm25(chunk_fts), c.id LIMIT ?";
     const page = (where: string, args: Array<string | number>) => {
-      const rows = db.prepare(where + " ORDER BY bm25(chunk_fts), c.id LIMIT ?")
+      const rows = db.prepare(where + order)
         .all(...args, limit) as Array<Record<string, unknown>>;
       return rows.map(asChunkRow);
     };
