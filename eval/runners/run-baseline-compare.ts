@@ -953,13 +953,6 @@ async function main(): Promise<void> {
       capability_gaps: capabilityGaps,
     };
 
-    const reportsDir = join(EVAL_ROOT, "runners", "reports");
-    mkdirSync(reportsDir, { recursive: true });
-    const jsonPath = join(reportsDir, "baseline-latest.json");
-    const markdownPath = join(reportsDir, "baseline-latest.md");
-    writeFileSync(jsonPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
-    writeFileSync(markdownPath, renderMarkdown(report), "utf8");
-
     console.log("Savalet 对照评测报告（benchmark-v1，已接入第二波次生产服务）");
     console.log(`用例数（不含安全金丝雀）：${m.cases}`);
     console.log(
@@ -981,8 +974,16 @@ async function main(): Promise<void> {
     console.log(
       `质量门禁：${qualityGatesPassed ? "ALL PASSED" : "FAILED"}（${qualityGates.filter((g) => g.passed).length}/${qualityGates.length}）`,
     );
-    console.log(`JSON 报告：${jsonPath}`);
-    console.log(`Markdown 报告：${markdownPath}`);
+    if (!process.argv.includes("--check-only")) {
+      const reportsDir = join(EVAL_ROOT, "runners", "reports");
+      mkdirSync(reportsDir, { recursive: true });
+      const jsonPath = join(reportsDir, "baseline-latest.json");
+      const markdownPath = join(reportsDir, "baseline-latest.md");
+      writeFileSync(jsonPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
+      writeFileSync(markdownPath, renderMarkdown(report), "utf8");
+      console.log(`JSON 报告：${jsonPath}`);
+      console.log(`Markdown 报告：${markdownPath}`);
+    }
 
     if (!qualityGatesPassed) {
       for (const gate of qualityGates.filter((g) => !g.passed)) {

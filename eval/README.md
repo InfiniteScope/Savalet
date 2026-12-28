@@ -193,6 +193,7 @@ pnpm --filter @savalet/eval baseline
 
 - `runners/reports/baseline-latest.json` 包含完整指标、逐用例结果、能力缺口；
 - `runners/reports/baseline-latest.md` 是可直接阅读的对照报告。两份自动生成的报告都只保存在本机。
+- 用 `pnpm eval:baseline --check-only` 运行相同的质量门禁并保留已有报告。结果显示在终端中，未达标时仍会以非零状态退出。
 
 ## 4. 指标口径
 
