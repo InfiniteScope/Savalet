@@ -35,6 +35,27 @@ function loaded(t: TestContext, data: (Skill | Connection)[], message: string) {
   return { runtime, ctx, invoke, store, audit, controller, tool_name };
 }
 
+test("a repeated filter gives a fresh authorized cursor without replacing the explicit page", async t => {
+  const data = Array.from({length: 16}, (_, i) => skill("part-" + i, i >= 10 ? "primary" : "a leaflet"));
+  const { invoke, tool_name } = loaded(t, data, "primary and leaflet, instructions");
+  const query = "leaflet";
+  const first = await invoke({ discover: true, query });
+  assert.equal(first.content.unseen_offset, undefined);
+  const same = await invoke({ discover: true, query });
+  assert.deepEqual(first.content.candidates, same.content.candidates);
+  assert.equal(same.content.next_offset, 6);
+  assert.equal(same.content.unseen_offset, 0);
+  const describe = (r: typeof same) => formatToolObservation({tool_name,arguments:{discover:true},call_id:"a"}, r);
+  assert.match(describe(same), /省略 query/);
+  const next = await invoke({ discover: true, offset: same.content.unseen_offset });
+  assert.equal((next.content.candidates as {label: string}[])[0]!.label, "part-10");
+  for (const offset of [6, 12]) await invoke({ discover: true, offset });
+  const end = await invoke({ discover: true, query });
+  assert.equal(end.content.unseen_offset, null);
+  assert.match(describe(end), /已看过全部候选/);
+  assert.doesNotMatch(describe(end), /private/);
+});
+
 test("skills can use a warmed ranking without invalidating an outstanding next_offset", async t => {
   const data = Array.from({length: 20}, (_,i) => skill("source-" + i, "unrelated topic"));
   const current = loaded(t, data, "随手录下的话转成文字");

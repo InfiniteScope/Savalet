@@ -99,7 +99,9 @@ export function formatToolObservation(call: ToolCall, rawResult: ToolResult, com
       ? "没有匹配依据，不要默认选首项。"
       : content.ambiguous ? "有多个相近候选，按用户意图核对用途，无法区分时请先询问。" : "") +
       (call.tool_name === "skill.read" ? "选定后传 name 阅读。" : "选定后传 service 和 tool，仅 needs_query 时附用户原词 query。") +
-      (content.next_offset === undefined ? "" : "翻页保留 discover 和原 query，offset 取 next_offset。");
+      (content.unseen_offset === null ? "已看过全部候选。缺少匹配时说明缺口。" :
+        Number.isSafeInteger(content.unseen_offset) ? "本页没有新候选。要看未浏览的条目，传 discover=true 和 offset=unseen_offset，省略 query。" :
+        content.next_offset === undefined ? "" : "翻页保留 discover 和原 query，offset 取 next_offset。");
   }
   const limit = MAX_AGENT_OBSERVATION_CHARS;
   const label = `工具 ${meta.tool_name} 返回：`;

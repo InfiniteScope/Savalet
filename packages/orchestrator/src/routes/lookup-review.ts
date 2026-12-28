@@ -61,6 +61,7 @@ export class LookupReview {
   private readonly enumerate: boolean;
   private readonly factual: boolean;
   private readonly handles = new Set<string>();
+  private readonly summaries = new Set<string>();
   private readonly unavailable = new Set<string>();
   // All state is local to this turn. Only a wire name from an actual offer
   // and a controller-assigned status may cross into the assistant summary.
@@ -186,7 +187,12 @@ export class LookupReview {
         const id = row.tool ?? row.name;
         if (typeof id === "string" && id) this.handles.add(key(name,row.service ?? args.service,id));
       }
-      this.browse(this.candidates > before || (args.summary === true && result.status === "success"));
+      const summaries = this.summaries.size;
+      if (args.summary === true && result.status === "success" && typeof result.content.text === "string" &&
+          result.content.text.trim()) {
+        this.summaries.add(key(name, result.content.alias ?? args.name, result.content.text));
+      }
+      this.browse(this.candidates > before || this.summaries.size > summaries);
       return;
     }
     this.lastWasPage = false;

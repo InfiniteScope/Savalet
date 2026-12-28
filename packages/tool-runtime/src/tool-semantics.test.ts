@@ -133,6 +133,27 @@ test("a local provider changing its native width can rebuild without mixing labe
   await cache.close();
 });
 
+test("independent query views can corroborate an outlier without turning it into a trusted match", async () => {
+  const items = Array.from({length: 96}, (_,i) => ({ name: "svc." + i, description: "card " + i }));
+  const d = new ToolDiscovery({ owner:"tester", endpoint, fetchImpl: async (_url, options) => {
+    const input = JSON.parse(String(options?.body)).input as string[];
+    return Response.json({ embeddings: input.map(text => {
+      if (text.startsWith("General")) return [0.7,0.7,0];
+      if (text.includes("card 88 ")) return [0.46,0.46,0.76];
+      if (text.includes("card 89 ")) return [0.55,0,0.835];
+      if (text.includes("card 90 ")) return [0,0.55,0.835];
+      if (text.includes("card ")) return [0,0,1];
+      return text.includes("camper") ? [1,0,0] : [0,1,0];
+    }) });
+  } });
+  let reserve: string[] = [];
+  const scored = await d.score("Find my camper, then check the gas bill", items, () => true, {
+    alternatives: (related, rest) => { assert.equal(related.length, 0); reserve = rest; },
+  });
+  assert.equal(scored?.size, 0);
+  assert.equal(reserve[0], "svc.88");
+});
+
 test("one strong subgoal is not drowned by high absolute scores in a different query space", async () => {
   const d = new ToolDiscovery({ owner: "a", endpoint, fetchImpl: async (_url, cfg) => {
     const input: string[] = JSON.parse(String(cfg!.body)).input;

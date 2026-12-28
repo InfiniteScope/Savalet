@@ -248,6 +248,57 @@ test("a near semantic lead is available only after browsing, cannot expand the s
   assert.ok(menu.select(tools).tools.includes(extras[8]!));
 });
 
+test("weak cross-language leads stay out of the first offer and surface separately on a stalled page", async () => {
+  const target = tool("field.late", "过去的风速和降水读数");
+  const items = [...extras, target];
+  const message = "Compare outdoor conditions on both days";
+  const menu = new ToolMenu(message, items);
+  const sent: string[] = [];
+  const discovery = new ToolDiscovery({ owner:"owner", endpoint:{url:"http://localhost/api/embed",model:"test"},
+    fetchImpl: async (_url, options) => {
+      const input = JSON.parse(String(options?.body)).input as string[];
+      sent.push(...input);
+      return Response.json({ embeddings: input.map(s => s === message ? [1,0,0] :
+        s.startsWith("过去") ? [0.44,0,0.90] : s.startsWith("General") ? [0.54,0,0.84] : [0,1,0]) });
+    } });
+  await menu.prepare(discovery, () => items);
+  assert.ok(!menu.select(items).tools.includes(target));
+  const a = { query:"air temperature" }, b = { query:"rain forecast" };
+  assert.equal((await menu.lookup(a, items)).advanced, true);
+  assert.ok(!menu.select(items).tools.includes(target));
+  assert.equal((await menu.lookup(b, items)).advanced, false);
+  const fallback = menu.select(items);
+  assert.ok(fallback.tools.includes(target));
+  assert.match(fallback.hint, /未核实用途/);
+  assert.match(fallback.hint, /省略 query.*offset=8/);
+  assert.ok(!sent.includes(a.query) && !sent.includes(b.query));
+  assert.doesNotMatch(JSON.stringify(menu.select(extras)), /field.late|降水/);
+  assert.equal((await menu.lookup(b, items)).advanced, false);
+  assert.doesNotMatch(menu.select(items).hint, /未核实用途/);
+  assert.equal(menu.expand({ offset: 8 }, items).advanced, true);
+  assert.ok(menu.select(items).tools.includes(items[8]!));
+  menu.expand({query: target.name}, items);
+  assert.ok(menu.select(items).tools.includes(target));
+  assert.doesNotMatch(menu.select(items).hint, /未核实用途/);
+});
+
+test("stalled filtered pages return a cursor into the original order, including offset zero", () => {
+  const promoted = tool("garden.water", "irrigation schedule");
+  const extra = [...extras, promoted];
+  const menu = new ToolMenu("irrigation", extra);
+  menu.expand({query: "movie"}, extra);
+  const page = menu.expand({query: "movie"}, extra);
+  assert.equal(page.advanced, false);
+  const offered = menu.select(extra);
+  assert.match(offered.hint, /省略 query.*offset=0/);
+  // Once the first group and the implicitly offered entry are all seen,
+  // the original order, not the filtered one, puts the next item at 9.
+  menu.expand({query: "movie"}, extra);
+  assert.match(menu.select(extra).hint, /省略 query.*offset=9/);
+  menu.expand({offset:9}, extra);
+  assert.ok(menu.select(extra).tools.includes(extras[8]!));
+});
+
 test("crowded lexical matches can expose a different family on a stalled search, never on an exact ID", () => {
   const alternate = tool("archive.lookup","archived local movie reviews");
   const entries = Array.from({length:64},(_,i)=>tool("unrelated.item_"+i,"sunrise and tide forecasts"));

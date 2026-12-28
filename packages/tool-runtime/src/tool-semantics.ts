@@ -187,14 +187,36 @@ function probes(text: string, model: string) {
   return [...new Set([...selected.map(s => prefix + s), clean])].map(s => s.replace(/[\uD800-\uDBFF]$/, ""));
 }
 
+type Leads = (related: string[], exploratory: string[]) => void;
+
+// Below the normal match threshold, a cross-language label can still stand
+// apart from the rest of the catalog. Accumulate ranks across *user* views,
+// not raw cosines or votes from the model's repeated paraphrases. Never
+// break a large tie by installation order. Used only for explicit browsing.
+function addExploratoryRanks(pool: Map<string, number>, scores: number[], names: string[],
+    mean: number, dev: number) {
+  const threshold = Math.max(0.05, mean + Math.max(0.035, 1.5 * dev));
+  const order = scores.flatMap((s, i) => s >= threshold ? [i] : []).sort((a, b) => scores[b]! - scores[a]!);
+  const cutoff = order.length > 12 ? scores[order[12]!]! : -Infinity;
+  let rank = 1;
+  for (let k = 0; k < order.length && k < 12; k++) {
+    const i = order[k]!;
+    if (scores[i]! <= cutoff) break;
+    if (k && scores[order[k - 1]!] !== scores[i]) rank = k + 1;
+    const name = names[i]!;
+    pool.set(name, (pool.get(name) ?? 0) + 1 / (8 + rank));
+  }
+}
+
 // Raw cosine alone often picks the nearest tool for a greeting. Compare with
 // neutral labels in the same space and require contrast within large catalogs.
 // Do not threshold away the lexical path, even for a high confidence match.
 function affinity(queries: Float32Array[], docs: Float32Array[], names: string[],
-    alternatives?: (names: string[]) => void) {
+    alternatives?: Leads) {
   const best = new Map<string, number>();
   const count = names.length;
   const nearby: string[][] = [];
+  const reserve = new Map<string, number>();
   for (const query of queries) {
     const scores = docs.map(v => unitDot(query, v));
     const neutral = Math.max(...scores.splice(count));
@@ -206,6 +228,7 @@ function affinity(queries: Float32Array[], docs: Float32Array[], names: string[]
     // stand out in a single subgoal. They are not evidence of a match and
     // never change the first-page scores. No additional embedding request.
     if (alternatives && count >= 16) {
+      if (count >= 32) addExploratoryRanks(reserve, scores, names, mean, dev);
       const threshold = Math.max(neutral + 0.025, mean + Math.max(0.035, 1.5 * dev));
       if (top >= threshold) {
         const order = scores.flatMap((s, i) => s >= threshold ? [i] : [])
@@ -229,7 +252,8 @@ function affinity(queries: Float32Array[], docs: Float32Array[], names: string[]
   if (alternatives) {
     const leads = new Set<string>();
     for (let i = 0; i < 8; i++) for (const group of nearby) if (group[i]) leads.add(group[i]!);
-    alternatives([...leads]);
+    const exploratory = [...reserve].sort((a, b) => b[1] - a[1]).map(([name]) => name);
+    alternatives([...leads], exploratory);
   }
   return best;
 }
@@ -256,7 +280,7 @@ export class ToolDiscovery {
 
   async score(text: string, entries: readonly ToolLabel[], active: () => boolean = () => true,
       options?: { descriptionOnly?: boolean; defer?: (read: () => ReadonlyMap<string, number> | undefined) => void;
-        alternatives?: (names: string[]) => void }) {
+        alternatives?: Leads }) {
     const { owner, endpoint, isCurrent, fetchImpl = fetch, startIndex } = this.options;
     const signal = this.options.signal ? AbortSignal.any([this.options.signal, this.cache.signal]) : this.cache.signal;
     const allowed = () => !signal?.aborted && (!isCurrent || isCurrent()) && active();

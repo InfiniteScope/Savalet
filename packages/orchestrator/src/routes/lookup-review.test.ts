@@ -487,6 +487,10 @@ test("a skill description or sample ID cannot answer a private factual question"
   const review=new LookupReview("查一下我的订单编号。",runtime.listTools());
   review.note(issue("skill.read",{name:"buyer",summary:true}),result({summary:true,text:"示例 EX-45"}));
   assert.equal(review.count,0);
+  review.note(issue("skill.read",{name:"buyer",summary:true}),result({summary:true,text:"示例 EX-45"}));
+  assert.match(review.hint(), /没有带来新内容/);
+  assert.doesNotMatch(review.hint(), /buyer|EX-45/);
+  assert.equal(review.count,0);
   assert.equal(review.gap("已查到编号 EX-45。",false),"description");
   review.note(issue("skill.read",{name:"buyer"}),result({text:"示例 EX-45"}));
   assert.equal(review.gap("原编号是 EX-45。",false),"empty");

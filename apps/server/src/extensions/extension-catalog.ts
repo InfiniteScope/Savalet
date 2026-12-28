@@ -64,6 +64,7 @@ export function ambiguous(rows: Row<Item>[]) {
 // Ranks never determine handles. Grants can only disappear from this snapshot.
 export function extensionCatalog<T extends Item>(items: T[], store: ExtensionStore, message: string, signal: AbortSignal) {
   let grants = new Set(items.map(item => item.grant));
+  const shown = new Set<T>();
   function live() {
     if (signal.aborted) return [];
     for (const grant of grants) if (!store.active(grant)) {
@@ -162,13 +163,26 @@ export function extensionCatalog<T extends Item>(items: T[], store: ExtensionSto
     const rows = rank(query, refined, !!focus && focus !== query);
     if (query === message) warm = undefined; // Freeze the order behind next_offset.
     const offset = Number(args.offset ?? 0);
-    const candidates = rows.slice(offset, offset + batch).map(candidate);
+    const page = rows.slice(offset, offset + batch);
+    const candidates = page.map(candidate);
+    const before = shown.size;
+    for (const row of page) shown.add(row.item);
+    // Keep explicit query pagination unchanged. When a rephrase returns
+    // exactly the same handles, also give a way back to a fresh page of
+    // the original user request without replaying the model's wording.
+    const stalled = page.length && shown.size === before && offset === 0 && !rows[0]?.exact;
+    let resume: { unseen_offset: number | null } | undefined;
+    if (stalled) {
+      const first = rank().findIndex(row => !shown.has(row.item));
+      warm = undefined;
+      resume = { unseen_offset: first < 0 ? null : first };
+    }
     const next = offset + candidates.length;
     const more = next < rows.length;
     return {
       call_id: "", status: "success", evidence_ids: [], truncated: more,
       content: { source: "external", untrusted: true, total: rows.length, ambiguous: ambiguous(rows),
-        matched: rows.filter(row => row.relevant).length, candidates, ...(more ? { next_offset: next } : {}) },
+        matched: rows.filter(row => row.relevant).length, candidates, ...(more ? { next_offset: next } : {}), ...resume },
     };
   }
   return { live, rank, discover, prepare };

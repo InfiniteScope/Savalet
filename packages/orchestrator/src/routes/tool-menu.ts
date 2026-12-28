@@ -36,6 +36,7 @@ interface Page {
   rows: string[];
   issue: string;
   alternatives?: string[];
+  exploratory?: string[];
 }
 
 /** A per-turn view over an already permission/phase-filtered catalog. No
@@ -50,10 +51,12 @@ export class ToolMenu {
   private readonly recent = new Set<string>();
   private readonly peripheral = new Set<string>();
   private nearby: string[] = [];
+  private reserve: string[] = [];
   private warm?: () => ReadonlyMap<string, number> | undefined;
   private clues: string[] = [];
   private readonly seen = new Set<string>();
   private readonly explored = new Set<string>();
+  private readonly sampled = new Set<string>();
   private readonly wire = new Map<string, string>();
   private pages: Page[] = [];
 
@@ -88,7 +91,9 @@ export class ToolMenu {
     };
     const scores = await discovery.score(this.message, this.extra, active, {
       defer: read => { this.warm = read; },
-      alternatives: names => { if (active()) this.nearby = names; },
+      alternatives: (names, reserve) => {
+        if (active()) { this.nearby = names; this.reserve = reserve; }
+      },
     });
     if (scores && active()) this.rerank(scores);
   }
@@ -121,11 +126,12 @@ export class ToolMenu {
       const focus = discovery.focus(this.message, query);
       if (!focus) return this.expand(args, eligible, undefined, append);
       const extra = eligible.filter(t => this.isOptional(t.name));
+      let focused: string[] = [];
       const scores = await discovery.score(focus, extra, () => {
         const visible = new Map(current().map(t => [t.name, t.description]));
         return extra.every(t => visible.get(t.name) === t.description);
-      });
-      return this.expand(args, eligible, scores, append, focus !== query);
+      }, { alternatives: (_, reserve) => { focused = reserve; } });
+      return this.expand(args, eligible, scores, append, focus !== query, focused);
     }
     return this.expand(args, eligible, undefined, append);
   }
@@ -162,6 +168,7 @@ export class ToolMenu {
     for (const page of this.pages) {
       for (const name of page.rows) keep.add(name);
       for (const name of page.alternatives ?? []) keep.add(name);
+      for (const name of page.exploratory ?? []) keep.add(name);
     }
     // Match more than one intent before filling the rest of the first page
     // with sibling methods from the same namespace.
@@ -205,9 +212,11 @@ export class ToolMenu {
       ...this.pages.map((page, i) => {
         const visible = page.rows.filter(n => allowed.has(n));
         const related = page.alternatives?.filter(n => allowed.has(n));
+        const exploratory = page.exploratory?.filter(n => allowed.has(n));
         return (this.pages.length > 1 ? "第 " + (i + 1) + " 项 " : "") +
           (visible.length ? "本页已展开 " + visible.join(", ") + "。" : "") + page.issue +
-          (related?.length ? "另有与原问题相关的备选 " + related.join(", ") + "，仅供核对用途。" : "");
+          (related?.length ? "另有与原问题相关的备选 " + related.join(", ") + "，仅供核对用途。" : "") +
+          (exploratory?.length ? "另列未核实用途的工具 " + exploratory.join(", ") + "。先核对说明，不能靠试读私人资料来选择。" : "");
       }),
     ].filter(Boolean).join("\n");
     return { tools: [...tools, control], hint, deferred };
@@ -215,7 +224,8 @@ export class ToolMenu {
 
   /** Resolve only against this step's subset. The next step intersects again
    * so expiry, revoked entries and focused edit phases cannot gain tools. */
-  expand(args: Record<string, unknown>, eligible: readonly GatewayToolSpec[], scores?: ReadonlyMap<string, number>, append = false, projected = false) {
+  expand(args: Record<string, unknown>, eligible: readonly GatewayToolSpec[], scores?: ReadonlyMap<string, number>,
+      append = false, projected = false, focused: string[] = []) {
     if (!append) this.pages = [];
     const { query = "", offset = 0 } = args;
     if (!this.index || Object.keys(args).some(k => k !== "query" && k !== "offset") ||
@@ -240,9 +250,9 @@ export class ToolMenu {
     // page and cursor stable. Offer unseen leads from the original request
     // separately. This never changes what is callable in the current step.
     const alternatives: string[] = [];
-    const pageId = page.join("\0");
-    if (query.trim() && offset === 0 && !rows[0]?.exact && !this.wire.has(query) &&
-        !this.explored.has(pageId)) {
+    const pageId = [...page].sort().join("\0");
+    const browsing = query.trim() && offset === 0 && !rows[0]?.exact && !this.wire.has(query);
+    if (browsing && !this.explored.has(pageId)) {
       const candidates = [...this.nearby];
       if (!advanced && rows[0]?.score) {
         // Strong lexical ties are common with many copies of one integration.
@@ -261,18 +271,41 @@ export class ToolMenu {
       }
       if (alternatives.length) this.explored.add(pageId);
     }
-    const unseen = rows.findIndex(row => !this.seen.has(row.name));
+    // An explicit page and its order never change. Only when the page
+    // stalls, expose a separate pair of previously unseen descriptions.
+    // A tentative lead cannot by itself extend the automatic step budget.
+    const exploratory: string[] = [];
+    if (browsing && !advanced && !alternatives.length && !this.sampled.has(pageId)) {
+      for (const name of [...focused, ...this.reserve]) {
+        if (!allowed.has(name) || this.seen.has(name)) continue;
+        exploratory.push(name);
+        this.seen.add(name);
+        if (exploratory.length === 2) break;
+      }
+      if (exploratory.length) this.sampled.add(pageId);
+    }
+    // tools.discover is a control operation, not a stored tool receipt.
+    // The next model request may not contain the previous search string.
+    // Give it a reproducible cursor that does not depend on that string.
+    const restart = !!query.trim() && offset === 0 && !advanced;
+    if (restart) {
+      this.rerank(this.warm?.());
+      this.warm = undefined;
+    }
+    const cursorRows = restart ? this.ranked.filter(row => allowed.has(row.name)) : rows;
+    const unseen = cursorRows.findIndex(row => !this.seen.has(row.name));
     const noMatch = query.trim() && !rows[0]?.exact && !rows[0]?.score;
     const next = offset + page.length;
     const issue = [
       !page.length && "此页为空。",
       noMatch && "本轮授权目录中无直接匹配。本页按目录顺序展示，勿推断用途。",
       unseen < 0 ? "已展示所有可用工具。使用合适工具，缺少能力时如实说明，不重复查找。" :
-        !advanced && alternatives.length ? "本页与之前重复，请核对备选。需要继续浏览时，同一查询传 offset=" + unseen + "。" :
+        restart ? (alternatives.length ? "本页与之前重复，请核对备选。" : "本页没有新工具。不要重复改写。") +
+          "若还缺能力，省略 query，传 offset=" + unseen + " 查看未浏览条目。" :
         !advanced ? "本页没有新工具。勿反复改写同一用途。需浏览未看过的条目时，同一查询传 offset=" + unseen + "。" :
         next < rows.length ? "同一查询下一页 offset=" + next + "。" : "已到末页。",
     ].filter(Boolean).join("");
-    this.pages.push({ rows: page, issue, alternatives });
+    this.pages.push({ rows: page, issue, alternatives, exploratory });
     return { count: page.length, advanced: advanced || !!alternatives.length, valid: true };
   }
 }
