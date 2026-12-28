@@ -97,7 +97,7 @@ function reader(raw: unknown, identity: string): Reader | undefined {
       Object.keys(props).some(key => unsuitable.test(key.replace(/([a-z])([A-Z])/g, "$1_$2")))) return;
   const field = Object.keys(props).find(key => searchFields.has(key) && object(props[key]) && props[key].type === "string") ?? null;
   if (required.length && (!field || field !== required[0])) return;
-  const description = typeof raw.description === "string" ? redactText(raw.description).slice(0, 512) : "";
+  const description = typeof raw.description === "string" ? redactText(raw.description).slice(0, 512).replace(/[\uD800-\uDBFF]$/, "") : "";
   return {
     name: raw.name, description, field,
     fingerprint: createHash("sha256").update(identity + JSON.stringify(raw)).digest("hex"),

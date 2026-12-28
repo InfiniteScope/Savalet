@@ -26,7 +26,7 @@ function temp(t: TestContext) {
   t.after(() => rmSync(dir, { force: true, recursive: true }));
   return dir;
 }
-async function fixture(t: TestContext, legacy = false, pause?: (method: string) => Promise<void>) {
+async function fixture(t: TestContext, legacy = false, pause?: (method: string) => Promise<void>, body = "Only Book text.") {
   const tools = ["search_books", "delete_books", "lookup", "search_secret", "run_get", "list_books",
     "search_files", "getApiToken", "search_remote", "listDirectories", "read_environment"].map(name => ({
     name, description: "Look up books",
@@ -68,7 +68,7 @@ async function fixture(t: TestContext, legacy = false, pause?: (method: string) 
     const data = method === "server/discover" ? { capabilities: info.capabilities } :
       method === "initialize" ? { ...info, protocolVersion: "2025-06-18" } :
       method === "tools/list" ? (params.cursor ? { tools: tools.slice(1) } : { tools: tools.slice(0, 1), nextCursor: "rest" }) :
-      { content: [{ type: "text", text: "Only Book text." }, { type: "resource_link", uri: "file:///ignored" }] };
+      { content: [{ type: "text", text: body }, { type: "resource_link", uri: "file:///ignored" }] };
     const result = legacy ? data : { ...data, resultType: "complete", _meta: { "io.modelcontextprotocol/serverInfo": serverInfo } };
     const response = JSON.stringify({ jsonrpc: "2.0", id, result });
     if (method === "tools/call") {
@@ -135,6 +135,51 @@ test("legacy initialization, negotiated sessions and SSE text; reject URL ambigu
   });
   assert.equal(text, "Only Book text.");
   assert.deepEqual(received, ["server/discover", "initialize", "notifications/initialized", "tools/list", "tools/list", "tools/call", "end"]);
+});
+
+test("skill pagination preserves full characters and resumable offsets even when JSON expands", async t => {
+  const body = "文".repeat(2999) + "🌱" + '"'.repeat(3800) + "结束";
+  const store = new ExtensionStore(temp(t));
+  const { preview } = await store.manage({ action: "preview_skill", markdown: markdown.replace("Only Skill text.", body) });
+  await store.manage({ action: "grant", id: preview!.id, confirm: true });
+  const tools = withExtensions(new ToolRuntime(), store, owner, new AuditTrail(), owner.message, new AbortController().signal);
+  const read = (offset: number) => tools.invoke(owner, { call_id: "read", tool_name: "skill.read", arguments: { name: "study-lab", offset } });
+  assert.equal((await read(3000)).status, "failed");
+  let result = "";
+  for (let i = 0; i < 5; i++) {
+    const row = await read(result.length);
+    assert.equal(row.status, "success");
+    assert.ok(JSON.stringify(row).length < 6000);
+    result += row.content.text;
+    assert.doesNotMatch(result, /[\uD800-\uDFFF]/u);
+    if (i === 0) assert.equal(row.content.next_offset, 2999);
+    if (!row.truncated) break;
+    assert.equal(row.content.next_offset, result.length);
+  }
+  assert.equal(result, body);
+});
+
+test("MCP keeps a late query hit in a single bounded redacted observation, with no second request", async t => {
+  const synthetic = "sk-" + "x".repeat(36);
+  const body = "文".repeat(2999) + "🍃" + '"'.repeat(5400) + " 电池 72 Wh " + synthetic + " " + '"'.repeat(3456);
+  const { url, calls } = await fixture(t, false, undefined, body);
+  const store = new ExtensionStore(temp(t));
+  const { preview } = await store.manage({ action: "discover", url, name: "Library" });
+  await store.manage({ action: "grant", id: preview!.id, confirm: true, tools: ["search_books", "list_books"] });
+  const runtime = withExtensions(new ToolRuntime(), store, owner, new AuditTrail(), owner.message, new AbortController().signal);
+  const call = (tool: string, query?: string) => runtime.invoke(owner, { call_id: "read", tool_name: "mcp.read",
+    arguments: { service: "Library", tool, ...(query ? { query } : {}) } });
+  const row = await call("search_books", "电池");
+  assert.equal(row.status, "success");
+  assert.equal(row.truncated, true);
+  assert.equal(row.content.untrusted, true);
+  assert.match(String(row.content.text), /电池 72 Wh <redacted-secret>/);
+  assert.ok(JSON.stringify(row).length < 6000 && !JSON.stringify(row).includes(synthetic));
+  assert.deepEqual(calls.map(r => r.arguments), [{ query: "电池" }]);
+  const list = await call("list_books");
+  assert.equal(list.content.text, "文".repeat(2999));
+  assert.equal(list.truncated, true);
+  assert.equal(calls.length, 2);
 });
 
 test("MCP grant pins selected tools and rechecks schema, query provenance and revocation", async t => {

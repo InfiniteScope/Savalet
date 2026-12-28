@@ -43,7 +43,7 @@ function label(item: Item) {
 // snippet inside an audited, untrusted observation. Never use the server URL.
 export function snippet(value: string) {
   return redactText(value).replace(/(?:https?|file):\/\/\S+|[\w.+-]+@[\w.-]+\.\w+/gi, "<redacted>")
-    .replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim().slice(0, 120);
+    .replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim().slice(0, 120).replace(/[\uD800-\uDBFF]$/, "");
 }
 
 function candidate({ item, exact, relevant }: Row<Item>) {

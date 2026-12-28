@@ -1,6 +1,6 @@
 import type { RequestContext, ToolCall, ToolResult } from "@savalet/contracts";
 import { querySuggestions } from "@savalet/contracts";
-import { evaluatePolicy, redactText, type AuditTrail } from "@savalet/policy-core";
+import { evaluatePolicy, focusExcerpt, redactText, type AuditTrail } from "@savalet/policy-core";
 import { ToolRuntime, type RegisteredTool } from "@savalet/tool-runtime";
 import { ExtensionError, object, withMcp } from "./mcp.ts";
 import { acceptsInput, maxPluginResultChars } from "./compat.ts";
@@ -17,12 +17,29 @@ const invalid = [{ field: "arguments", message: "确认参数来自已授权的�
 const failure = (reason_code: string, status: "denied" | "failed" = "denied"): ToolResult => ({
   call_id: "", status, content: { reason_code }, evidence_ids: [], truncated: false,
 });
+// Keep escaped JSON inside the observation budget, including reference names.
+// Otherwise the model gets a clipped preview and can lose the real next_offset.
+function readWindow(text: string, meta: Record<string, unknown>, query?: string) {
+  const budget = 5400 - JSON.stringify(meta).length;
+  let portion = text;
+  for (let size = pageChars; size > 0; size = Math.floor(size * 0.75)) {
+    portion = query ? focusExcerpt(portion, query, size).text
+      : portion.slice(0, size).replace(/[\uD800-\uDBFF]$/, "");
+    if (JSON.stringify(portion).length <= budget) return portion;
+  }
+  return "";
+}
 function page(text: string, offset: number, meta: Record<string, unknown>): ToolResult {
-  const next = offset + pageChars;
+  if (offset > 0 && /[\uDC00-\uDFFF]/.test(text.charAt(offset)) && /[\uD800-\uDBFF]/.test(text.charAt(offset - 1))) {
+    return failure("INVALID_ARGUMENTS", "failed");
+  }
+  const body = readWindow(text.slice(offset), meta);
+  const next = offset + body.length;
   const more = next < text.length;
+  if (more && !body) return failure("INVALID_ARGUMENTS", "failed");
   return {
     call_id: "", status: "success", evidence_ids: [], truncated: more,
-    content: { source: "external", untrusted: true, ...meta, text: text.slice(offset, next),
+    content: { source: "external", untrusted: true, ...meta, text: body,
       ...(more ? { next_offset: next } : {}) },
   };
 }
@@ -163,8 +180,10 @@ function mcpTool(store: ExtensionStore, catalog: McpCatalog, allowsQuery: Allows
           return client.call(live, typeof query === "string" ? query : undefined);
         });
         if (!store.active(item) || abort.aborted) return failure("EXTENSION_REVOKED");
-        return { call_id: "", status: "success", evidence_ids: [], truncated: result.length > pageChars,
-          content: { service, tool, source: "external", untrusted: true, text: result.slice(0, pageChars) } };
+        // Only use the approved literal query, after redacting the entire reply.
+        const text = readWindow(result, { service, tool }, typeof query === "string" ? query : undefined);
+        return { call_id: "", status: "success", evidence_ids: [], truncated: text.length < result.length,
+          content: { service, tool, source: "external", untrusted: true, text } };
       } catch (error) {
         return failure(abort.aborted ? "EXTENSION_REVOKED" : error instanceof ExtensionError ? error.message : "MCP_UNAVAILABLE", "failed");
       }
