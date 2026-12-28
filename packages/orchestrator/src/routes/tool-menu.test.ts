@@ -180,6 +180,33 @@ test("unmatched or repeated pages have one clear cursor, without closing later b
   assert.doesNotMatch(new ToolMenu("查找多个来源", extras).select(extras).hint, /限定的来源/);
 });
 
+test("strong semantic alternatives survive a crowded lexical menu without replacing literal candidates", async () => {
+  const group = Array.from({ length: 14 }, (_, i) => tool("account" + i + ".lookup", "daily weekly cost summaries audit log"));
+  const first = tool("ledger.entries", "账簿明细"), second = tool("receipt.claims", "报销单据");
+  const third = tool("receipt.history", "往来记录");
+  const catalog = [...group, first, second, third, ...extras];
+  const message = "daily weekly cost summaries audit log";
+  const original = new ToolMenu(message, catalog).select(catalog).tools;
+  assert.ok(!original.includes(first) && !original.includes(second));
+  const discovery = new ToolDiscovery({ endpoint: { url: "http://localhost/api/embed", model: "fake" }, owner: "owner" });
+  const prepare = async (input: string, tied = false) => {
+    const menu = new ToolMenu(input, catalog);
+    discovery.score = async () => new Map([[first.name, 0.92], [second.name, 0.87], [third.name, tied ? 0.87 : 0.6]]);
+    await menu.prepare(discovery, () => catalog);
+    return menu;
+  };
+  const menu = await prepare(message);
+  const visible = menu.select(catalog).tools;
+  assert.ok(original.every(row => visible.includes(row)));
+  assert.ok(visible.includes(first) && visible.includes(second) && !visible.includes(third));
+  assert.ok(!menu.select(catalog.filter(t => t !== first)).tools.includes(first));
+  const tied = (await prepare(message, true)).select(catalog).tools;
+  assert.ok(tied.includes(first) && !tied.includes(second) && !tied.includes(third));
+  for (const text of [message + " account7.lookup", "only use this source " + message]) {
+    assert.ok(!(await prepare(text)).select(catalog).tools.includes(first));
+  }
+});
+
 test("semantic neighbors with little support still open by name, page or a later result", async () => {
   const extra = [...extras, tool("science.star", "meaningful astronomy")];
   const menu = new ToolMenu("signal astronomy", extra);

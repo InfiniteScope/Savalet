@@ -51,6 +51,7 @@ export class ToolMenu {
   private readonly recent = new Set<string>();
   private readonly peripheral = new Set<string>();
   private nearby: string[] = [];
+  private independent: string[] = [];
   private reserve: string[] = [];
   private warm?: () => ReadonlyMap<string, number> | undefined;
   private clues: string[] = [];
@@ -111,6 +112,14 @@ export class ToolMenu {
         if (weight && weight < 0.5 && !row.exact && row.score === 0) this.peripheral.add(row.name);
       }
       this.ranked = this.index.rank(this.message, "request", scores);
+      // A crowd of lexical matches can bury both of the best independent
+      // meaning matches. Keep strong, unambiguous leaders without dropping
+      // any literal candidate or breaking ties by registration order.
+      if (this.extra.length >= 32 && !limitedSource.test(this.message) && !this.ranked.some(row => row.exact)) {
+        const leaders = [...scores].filter(([, weight]) => weight >= 0.5).sort((a, b) => b[1] - a[1]);
+        const cutoff = leaders[2]?.[1] ?? 0;
+        this.independent = leaders.slice(0, 2).filter(([, weight]) => weight > cutoff).map(([name]) => name);
+      }
     }
   }
 
@@ -186,6 +195,7 @@ export class ToolMenu {
       slots--;
     }
     for (const name of overflow.slice(0, slots)) keep.add(name);
+    for (const name of this.independent) if (allowed.has(name)) keep.add(name);
     for (const name of this.clues) keep.add(name);
     const tools = eligible.filter(t => essential.has(t.name) || keep.has(t.name));
     const deferred = new Map<string, string>();

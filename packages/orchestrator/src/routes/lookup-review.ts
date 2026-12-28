@@ -47,6 +47,7 @@ export class LookupReview {
   private readonly readers = new Set<string>();
   private readonly extensions = new Set<string>();
   private readonly required = new Set<string>();
+  private readonly attempted = new Set<string>();
   private readonly read = new Set<string>();
   private readonly responses = new Set<string>();
   private readonly identifiers = new Set<string>();
@@ -145,6 +146,16 @@ export class LookupReview {
       this.readers.has(c.tool_name) && this.fingerprint(c) !== failed);
   }
 
+  // A second source can be requested explicitly but not yet proposed by
+  // the model. Leave it a normal turn, never synthesize a follow-up call.
+  hasPendingSource(call: ToolCall, result: ToolResult, eligible: readonly {name: string}[]) {
+    if (!this.enumerate || this.required.size < 2 || !this.required.has(call.tool_name) ||
+        call.arguments_parse_error || this.directory(call, result) || result.status !== "failed" ||
+        !["IPC_TIMEOUT", "IPC_NETWORK_ERROR", "DSH_UNAVAILABLE", "DSH_BUSY", "MCP_UNAVAILABLE"].includes(String(result.content.reason_code))) return false;
+    if (/如果|若|只要|仅|只查|停止|结束|中止|终止|停下|就停|即停|别再|不再|才(?:用|查|读)|\b(?:if|unless|only|stop|halt|abort|until|then)\b/iu.test(this.request)) return false;
+    return eligible.some(({name}) => this.required.has(name) && !this.attempted.has(name));
+  }
+
   // A failing page cannot prevent a sibling lookup or its answer. Only
   // suppress the exact arguments that failed twice, until new progress.
   stopRetry(call: ToolCall) {
@@ -197,6 +208,7 @@ export class LookupReview {
     }
     this.lastWasPage = false;
     this.checked++;
+    this.attempted.add(name);
     const pos = name !== "skill.read" && !call.arguments_parse_error ? this.bindings.position(args) : undefined;
     if (pos) this.positions.set(call, pos);
     this.answerHint = "";

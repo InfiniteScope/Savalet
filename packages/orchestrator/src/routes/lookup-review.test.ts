@@ -304,6 +304,45 @@ test("two identical outages do not discard prior independent data or cancel a la
   }
 });
 
+test("repeated read outages leave a later turn for an independently requested source", async () => {
+  const { ask, log } = setup();
+  const bad = () => issue("dsh.search", { query: "outage" });
+  const llm = new MockLlmGateway({ handler: ({ call_index: i }) => {
+    if (i < 2) return { tool_calls: [bad()] };
+    if (i === 2) return { tool_calls: [issue("mcp.read", { service: "orders", tool: "query" })] };
+    return { text: "MCP 返回订单编号 FT-237，DSH 暂时无法核对。" };
+  } });
+  const answer = await ask(llm, "请分别从 DSH 与 MCP 查询我订购的家具，核对订单编号。", 6);
+  assert.ok(answer.warnings.includes("TOOL_FAILED_REPEATED"));
+  assert.deepEqual(log, ["dsh.search", "dsh.search", "mcp.read"]);
+  assert.match(answer.text, /FT-237/);
+});
+
+test("a pending source requires independent intent, live eligibility and a transport failure", () => {
+  const tools = setup().runtime.listTools();
+  const failed = issue("dsh.search", { query: "delay" });
+  const down = result({reason_code:"DSH_UNAVAILABLE"}, "failed");
+  const message = "请分别从 DSH 和 MCP 查询订单编号。";
+  const review = new LookupReview(message, tools);
+  review.note(failed, down);
+  assert.ok(review.hasPendingSource(failed, down, tools));
+  assert.ok(!review.hasPendingSource(failed, down, tools.filter(t => t.name !== "mcp.read")));
+  assert.ok(!review.hasPendingSource(failed, result(down.content, "denied"), tools));
+  for (const reason_code of ["DSH_DENIED", "INVALID_ARGUMENTS", "EXTENSION_REVOKED", "DSH_AUTH_FAILED"]) {
+    assert.ok(!review.hasPendingSource(failed, result({reason_code}, "failed"), tools));
+  }
+  for (const text of [message+"失败就停。", message+"不要重试。", "请分别从 DSH 查询订单和发票。",
+    "If successful, check DSH and MCP for both IDs.", "Check DSH and MCP for both IDs, stop on failure."]) {
+    const restricted = new LookupReview(text, tools);
+    restricted.note(failed, down);
+    assert.ok(!restricted.hasPendingSource(failed, down, tools));
+  }
+  review.note(issue("mcp.read", {discover:true}), result({tools:[]}));
+  assert.ok(review.hasPendingSource(failed, down, tools));
+  review.note(issue("mcp.read", {tool:"orders"}), result({hits:[]}));
+  assert.ok(!review.hasPendingSource(failed, down, tools));
+});
+
 test("separate services, pages and later changes never inherit a halted read",()=>{
   const {runtime}=setup();
   const review=new LookupReview(owner.message,runtime.listTools());

@@ -2084,7 +2084,8 @@ export async function handleAgentLoop(
         }
         warnings.push(`TOOL_FAILED:${safeLabel(call.tool_name)}`, "TOOL_FAILED_REPEATED");
         if (extension && !deniedCounts.size && !progress.attempted && !plan.change && !plan.requiresRun &&
-            (extension.count || otherSource() || extension.hasSibling(original, toolCalls))) {
+            (extension.count || otherSource() || extension.hasSibling(original, toolCalls) ||
+             (offer && extension.hasPendingSource(call, result, availableSpecs(runtime.listTools()))))) {
           extension.stopRetry(call);
           previousFailure = undefined;
           continue;
