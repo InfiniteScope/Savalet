@@ -10,6 +10,17 @@
 - [偏好学习](preference-learning.md)可结合跨会话选择和审核反馈生成待审建议。外部记录需逐个客户端授权。「发现」增加中文论文和技术社区来源。
 - 修复部分简报截断、取消和重连问题。升级后请重新启动已连接的客户端，详见 [MCP 故障排查](mcp-reliability.md)。
 
+### 0.3.0 发布验收
+
+- 五个安装包使用同一份源码 `19dabe4`。[Intel Mac](https://github.com/InfiniteScope/Savalet/actions/runs/52500122875/job/162419613588)、[Apple Silicon](https://github.com/InfiniteScope/Savalet/actions/runs/52501691358/job/162425019878)、[Ubuntu x64](https://github.com/InfiniteScope/Savalet/actions/runs/52500122875/job/162419613663) 和 [Ubuntu ARM64](https://github.com/InfiniteScope/Savalet/actions/runs/52500122875/job/162419613625) 在原生环境验证了安装包、WebView、IPC、偏好、SQLite、正常退出和独立 CLI、MCP 启动。首个 Apple Silicon 任务因没有可用运行器被取消，改用 macOS 26 通过。另核对两个 DMG 和两个 DEB 的实际版本与二进制架构。
+- Windows x64 用隔离的 0.2.5 打包程序创建会话、画像、索引、模型路由、只读目录及插件状态。在 0.3.0 打开副本并重启，原 ID 与设置保留，未恢复已禁用或卸载的插件。原件哈希不变。分别从两个安装包提取的 377 和 389 个运行时文件与测试文件逐项一致。模型上游使用模拟响应，未在日常账户覆盖安装。
+- 在含中文与空格的目录验证 CLI、TUI 和 MCP。覆盖运行、退出、重启、冻结和解冻，验证 28 次读取，包括用已知文档 ID 读取冻结资料时被拒绝。Edge 验证发现翻译取消、错误重试与重启后读取缓存。
+- 类型检查、工作台生产构建通过。TypeScript 测试 2,175 项通过，1 项因 Windows 文件符号链接权限跳过。Rust 数据面 140 项、桌面宿主 35 项通过，未触发 4 项系统桌面提醒。修正测试清理顺序后，同组压力复验 33 次均正常退出。
+- [Issue #1](https://github.com/InfiniteScope/Savalet/issues/1) 用合成对话复验分条撤回，区分未处理建议、已确认和手动修改的偏好。仅适用于测试覆盖的语义与场景，不能据此推算其他模型和语料的准确率。
+- Windows 更新器源码和公钥与 0.2.5 一致。用打包模式测试宿主模拟 0.2.5，从线上 Beta 通道下载并验证完整的 43,258,194 字节安装包，确认能拒绝截断文件和错误版本。模拟 0.3.0 正确显示已是最新版。主地址、备用地址和公开清单与发布附件的 JSON 一致，提交时仅将 10 处 CRLF 转为 LF。未实际安装或重启用户程序。
+- 官网在 Chrome 与 Edge 覆盖 320 至 2560 像素、系统深色、键盘、触屏、减少动效与禁用脚本。上线后用 Edge 在 1440 和 402 像素核验五个实际下载链接、版本说明和 Windows 校验提示。HTTPS 页面和存放在服务器上的主题样式、入口脚本及主图均与验收文件一致。
+- 核对 GitHub 预发布状态、更新说明及全部 12 个附件的长度和 SHA-256。未登录访问，五个安装包的范围请求均返回 206，五个完整安装包、签名和校验清单全部下载并比对通过。Ubuntu x64 首次下载超过测试脚本的 240 秒时限，第二次完整下载成功。
+
 ## 0.2.5 Beta
 
 [下载 Savalet 0.2.5 Beta 并查看完整更新日志](https://github.com/InfiniteScope/Savalet/releases/tag/v0.2.5)。升级前请在「设置 → 存储与数据」创建备份，另行保留资料原件。Windows 0.2.1 至 0.2.4 Beta 可在「设置 → 关于」检查更新，也可[手动下载](windows-release.md#手动下载或升级)。macOS 使用[临时签名](desktop-platforms.md#构建与分发)，尚未公证。
