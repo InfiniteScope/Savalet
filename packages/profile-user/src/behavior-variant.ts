@@ -4,6 +4,7 @@ import { condition, lastingChoice, personalPriority, practiceHistory, quotedVoic
 import { operation } from "./preference-action.ts";
 import { briefQuestion } from "./repeated-explanations.ts";
 import { activityFrame, frameBasis, personalEffect, situational } from "./preference-frame.ts";
+import { directedAtOthers, hasBoundTerms, limitedInput, procedure, restrictedScope } from "./behavior-identity.ts";
 
 // A request has an object and can separately choose how to present or
 // manipulate it. Neither possession of the object ("my …") nor asking a
@@ -53,6 +54,77 @@ function terms(choice: string) {
     words.add(word);
   }
   return [...words];
+}
+
+// Prefer the earliest independent instruction to a comma *inside* that
+// instruction. A contextual noun phrase is sufficient; the method itself
+// still has to express a concrete relation, not just name a topic.
+function splitMethod(clean: string) {
+  const boundary = /^([^，,；;。:：]{3,80}?)(?:[，,；;。:：]|\.\s+)\s*(.{4,112})$/iu.exec(clean);
+  const inner = /^([^，,；;。:：]{3,80}?)(?:\s+(?=(?:and |with |using |without |by |as |in |beside |next to |please |first )\b)|(?=请|记得|并且|同时|按|并在|单独|分别|每一?[个项条行页段次张份本]|(?:首先|先(?!前|生)).{2,36}(?:再|然后|接着)))\s*(.{4,112})$/iu.exec(clean);
+  if (!inner || boundary && boundary[1]!.length <= inner[1]!.length) return boundary;
+  return inner;
+}
+
+// A locative or a temporal frame can specify where an action belongs
+// without explicitly naming the speaker or the task verb. It is a vote
+// about a single choice, never a personal declaration in its own right.
+function framedMethod(clean: string) {
+  const frame = activityFrame(clean);
+  if (frame && explicitPhrase(frame.method)) return [frame.activity, frame.method] as const;
+}
+
+const ordering = /先.+(?:接着|再|然后)|(?:由|从).+(?:到|至)|(?:换|改|转)[成为]|\b(?:first\b.*\bthen|before|after|from .* to|replace|instead of)\b/iu;
+function explicitPhrase(choice: string) {
+  const clause = procedure(choice).replace(/^(?:我(?:自己)?(?:会|都|就)?|I\s+)(?=\S)/iu,"")
+    .replace(/^(?:把|将)(?=.{2,}(?:放|单独|分别|列|写在|排在|标|置于))/u, "");
+  if (!/[\p{Script=Han}]/u.test(clause) ? clause.split(/\s+/).length < 5 : clause.length < 8) return;
+  if (!ordering.test(clause) && !/(?:按|每|分别|逐|单独|独立|并列|放在|置于|列出|写在|附上|标注|注明|分开|排在|优先|开头|结尾|一并)|(?:前|后|旁|边|下|里)(?:面|边|都)?(?:加|附|标|列|给|写|放)|^让.{2,12}(?:能|可以).{2,24}(?:并|再|同时)|\b(?:each|separately|alongside|together|individually|beside|include|attach|next to|start with|end with|place|put|group|order|sort)\b/iu.test(clause)) return;
+  return clause;
+}
+
+// These uses of 一 describe distribution, manner or co-occurrence. Keep
+// them in the method and its embedding, but don't interpret them as the
+// quantity "one". Counts, ranks and bounds remain binding.
+function numericalContext(text: string) {
+  return text.replace(/每一(?=[个张项条份页本段行])/gu,"每")
+    .replace(/(?<![零〇一二两三四五六七八九十百千万亿])(?:一并|一同|一律|一起|一样|一直|一致|一一|统一|逐一|一下)(?![零〇一二两三四五六七八九十百千万亿])/gu," ");
+}
+
+// Require a relation inside the method itself: a grouping key, a
+// placement, or a per-item annotation. A complete extra deliverable
+// ("also write ...") or a pair of independent jobs is not such a relation.
+function dependentChoice(s: string) {
+  return /^(?:按(?:照)?.+(?:分组|排序|归类|排列)|(?:把|将).+(?:放在|置于|列在|写在|排在|标在).+|(?:每一?[个项条行页段张份本]|逐[个项条行页段张份本]).{0,24}(?:标出|标注|注明|附上|附带|并列|分栏|标明|放在|写在|列在|置于).+)$/u.test(s) ||
+    /^(?:(?:place|put) .{2,44} (?:next to|beside|alongside|at the (?:beginning|end) of) .+|(?:group|sort) by .+|for each .{2,22} (?:attach|label|include|mark|list) .+)$/iu.test(s);
+}
+
+function incidentalNote(s: string) {
+  if (/^(?:谢谢你?|辛苦了|麻烦了|多谢|thanks|thank you)$/iu.test(s)) return true;
+  return /^(?:(?:方便|便于|以便)(?:我|后续|日后)|这样(?:我(?:就)?(?:可以|能)|更方便|便于)|so (?:that )?I can |this lets me )/iu.test(s) &&
+    !hasBoundTerms(numericalContext(s)) && !/(?:先|再|然后|但|除|别|改|换|需要|要把|适用|若|时才|也请|还要|规定|希望|喜欢|给|他|她|客户|限定|\b(?:first|then|unless|but|instead|when|prefer|need|must|for|them|they)\b)/iu.test(s);
+}
+
+// A self-contained method can precede its task, or be followed by a
+// separate explanation. Only move whole clauses. Never take a common
+// prefix out of an order, a comparison, or a list of deliverables.
+// undefined means ordinary parsing; null means an ambiguous extra clause.
+export function isolatedInstruction(text: string) {
+  const parts = text.trim().replace(/[。！!.]+$/, "").split(/(?:[，,；;。！!](?!\d)|\.\s+)\s*/u).map(s => s.trim());
+  if (parts.length < 2 || parts.length > 5 || parts.some(s => !s)) return;
+  const clauses = parts.map(s => s.replace(/^(?:请你?|帮我|麻烦你?|记得|(?:please|could you|would you)\s+){1,2}/iu,"").trim());
+  const steps = clauses.filter(s => s.length <= 96 && dependentChoice(s) && explicitPhrase(s));
+  if (!steps.length || clauses.length === 2 && steps.length === 1 && steps[0] === clauses[1]) return;
+  if (steps.length !== 1) return null;
+  const choice = steps[0]!;
+  const remaining = clauses.filter(s => s !== choice && !incidentalNote(s));
+  if (remaining.length !== 1) return null;
+  const label = remaining[0]!;
+  const action = operation(label.toLowerCase());
+  if (!action?.object || action.index !== 0 || action.object.length < 2 || label.length > 54 ||
+      limitedInput(label) || /(?:只|仅|但|若|不|先|再|然后|换|别|限定|需|前提|例外|才能|改为|指定|其他|另外|顺便|还有|\b(?:and|but|not|only|also|then|before|after|instead|else|additionally)\b)/iu.test(label) ||
+      /[?？]|(?:\b(?:it|them|this|these|that|those|their|his|her)\b)|(?:它|这些|这里|那边|上述|此处|他的|她的|他们)/iu.test(choice+label)) return null;
+  return { label, choice, supportOnly:false };
 }
 
 // Episodic evidence is useful for finding a pattern, but the speaker
@@ -126,7 +198,7 @@ export function variant(row: Observation) {
   const text = row.sample.user.trim();
   if (!row.time || !row.datedTurn || !standalone(row) || row.qualifier || row.veto || row.fragment ||
       row.adopted || row.revision !== undefined || !reviewable(text, 240) ||
-      imposed.test(text) || notMyChoice(text) || condition(text) || situational(text) || temporaryChoice.test(text) ||
+      imposed.test(text) || directedAtOthers(text) || restrictedScope(text) || notMyChoice(text) || condition(text) || situational(text) || temporaryChoice.test(text) ||
       quotedVoice(text,text) || retractsChoice(text) ||
       /[?？]|\b(?:if|unless|depending|same|prior|previous|those)\b|如果|假如|除非|按上|只在|仅限|那个|这种|同样/i.test(text)) return;
   const clean = text.replace(/[。！!.]+$/, "");
@@ -134,30 +206,34 @@ export function variant(row: Observation) {
   // interpreting either. A first-person description, a noun phrase or a
   // previously unseen verb can introduce an activity. Do not require the
   // activity itself to be an imperative or a member of the task lexicon.
-  const cut = /^([^，,；;。:：]{3,80}?)(?:[，,；;。:：]|\.\s+)\s*(.{4,112})$/iu.exec(clean) ??
-    /^(.{3,80}?)(?:\s+(?=(?:and |with |using |without |by |as |in |beside |next to )\b)|(?=请|并且|同时|然后|按|并在|单独|分别))\s*(.{4,112})$/iu.exec(clean);
-  const report = reportedMethod(clean);
-  const tail = (report?.[1] ?? cut?.[2] ?? "").replace(/^(?:请你?|and\s+|please\s+)/i,"").trim();
-  const clear = report || cut && modifier.test(tail) && (assignment(text) || actionClause(tail) ||
-    /^(?:按|请|另|也|再|用|别|加|附|标|配|保留|单独|分别|每|只|同时|优先|不要|(?:without|with|using|each|omit|separate|place|leave|keep|include|avoid|start)\b)/iu.test(tail));
-  const span = clear && !/[。；;!]|\.\s+/u.test(tail)
+  const cut = splitMethod(clean);
+  const report = reportedMethod(clean) ?? framedMethod(clean);
+  const tail = (report?.[1] ?? cut?.[2] ?? "").replace(/^(?:请你?|记得|麻烦你?|并且|and\s+|please\s+){1,2}/i,"").trim();
+  const clear = report || cut && (!!explicitPhrase(tail) || modifier.test(tail) && (assignment(text) || actionClause(tail) ||
+    /^(?:按|请|另|也|再|用|别|加|附|标|配|保留|单独|分别|每|只|同时|优先|不要|(?:without|with|using|each|omit|separate|place|leave|keep|include|avoid|start)\b)/iu.test(tail)));
+  const isolated = isolatedInstruction(clean);
+  if (isolated === null) return;
+  const span = isolated ?? (clear && !/[。；;!]|\.\s+/u.test(tail)
     ? {label:(report?.[0] ?? cut![1]!).trim(),choice:tail,supportOnly:false}
-    : supportingSpan(clean);
+    : supportingSpan(clean));
   if (!span) return;
   const {label,choice,supportOnly} = span;
-  if (!reviewable(choice,112) || /[。；;!]|\.\s+|先.{1,40}(?:然后|再)|\bfirst\b.*\bthen\b/i.test(choice)) return;
+  if (!reviewable(choice,112) || limitedInput(label) || /[。；;!]|\.\s+/i.test(choice)) return;
   const words = terms(choice);
   if (!words.length) return;
+  const phrase = !supportOnly && words.length >= 2 ? explicitPhrase(choice) : undefined;
   const english = !/\p{Script=Han}/u.test(text);
   const directional = supportOnly ? text : choice;
-  const guards = directional.replace(/每一(?=[个张项条份页本段行])/gu, "每").match(/(?:不要|不|未(?!来)|无|避免|(?<![分特类个识差区])别|升序|降序|从高到低|从低到高|之前|之后|在前|在后|优先|最后|第一|第二|[一二三四五六七八九十百千万两]+(?=[\p{Script=Han}])|\d+(?:\.\d+)?%?|\b[A-Z]{2,}\b|\b(?:one|two|three|four|five|six|seven|eight|nine|ten|before|after|first|last|only|least|most|more|less|avoid|never|no|not|without|don't|ascending|descending)\b)/gu);
+  const guardText = numericalContext(directional);
+  const guards = guardText.match(/(?:不要|不|未(?!来)|无|避免|(?<![分特类个识差区])别|升序|降序|从高到低|从低到高|之前|之后|在前|在后|优先|最后|第一|第二|[一二三四五六七八九十百千万两]+(?=[\p{Script=Han}])|\d+(?:\.\d+)?%?|\b[A-Z]{2,}\b|\b(?:one|two|three|four|five|six|seven|eight|nine|ten|before|after|first|last|only|least|most|more|less|avoid|never|no|not|without|don't|ascending|descending)\b)/gu);
   // In "group by …" the key is a value. Matching the surrounding
   // operation provides no evidence about which column to use.
   const key = /(?:按(?:照)?|依照|根据)([^，,。；;]{1,28}?)(?:进行|来)?(?:排[序列好]|归类|分类|分组|汇总|统计|筛选|过滤|合并|聚合|划分)/u.exec(directional)?.[1] ??
     /\b(?:sort|order|group|classify|filter|rank|aggregate)(?:ed|ing|s)?\b[^.,;]{0,28}?\bby (?:the )?([^,.;]{2,48})$/iu.exec(directional)?.[1];
   // An unordered bag of shared words cannot establish which of two
   // actions comes first, or which direction to change a value.
-  if (/先.+(?:接着|再|然后)|(?:由|从).+(?:到|至)|(?:换|改|转)[成为]|\b(?:before|after|from .* to|replace|instead of)\b/iu.test(directional)) return;
+  const ordered = ordering.test(directional);
+  if (ordered && !phrase) return;
   // Embeddings of opposite transformations of the same object are often
   // near neighbours. Never let lexical overlap overrule a polarity change.
   // Distinguish preservation from omission, and abstain on mixed edits
@@ -165,9 +241,10 @@ export function variant(row: Observation) {
   const remove = /删(?:掉|去|除)?|去掉|去除|省(?:去|略)|移除|清除|排除|剔除|舍弃|抹去|隐藏|略去|跳过|\b(?:remove|omit|exclude|drop|strip|discard|delete|skip|hide|leave out|cut out|without)\b/iu.test(directional);
   const keep = /保留|留(?:下|着)|保存|维持|展示|显示|留下|\b(?:preserve|retain|keep|show|display|leave in)\b/iu.test(directional);
   if (remove && keep) return;
-  const signature = historyDigest(JSON.stringify([english,guards,remove,key?.trim().toLowerCase()])).slice(0,8) +
+  const bound = hasBoundTerms(guardText) || ordered ? [phrase ?? procedure(directional)] : [];
+  const signature = historyDigest(JSON.stringify([english,guards,remove,key?.trim().toLowerCase(),...bound])).slice(0,8) +
     words.slice(0,7).map(w=>historyDigest("method|"+w).slice(0,8)).join("").padEnd(56,"0");
-  return { label, choice, signature, english, supportOnly };
+  return { label, choice, signature, english, supportOnly, phrase };
 }
 
 export function sharedChoice(keys: string[]) {

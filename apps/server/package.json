@@ -6,6 +6,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./config": "./src/config.ts",
     "./mcp-doctor": "./src/mcp-doctor.ts"
   },
   "bin": {

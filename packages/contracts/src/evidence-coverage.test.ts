@@ -3,6 +3,7 @@ import test from "node:test";
 import type { Evidence, IndexSearchParams } from "./types.ts";
 import { needsCoverage, searchCandidateCount, searchForCoverage, selectCoverage } from "./evidence-coverage.ts";
 import { planSearch, querySuggestions } from "./query-plan.ts";
+import { listGoals } from "./evidence-goals.ts";
 import { IpcClientError } from "./http-client.ts";
 
 const params: IndexSearchParams = {
@@ -372,4 +373,149 @@ test("co-occurring words beat path-only or disconnected matches without addition
   }}, {...params,query});
   assert.deepEqual(result.hits, [good,scattered,path]);
   assert.equal(n,1);
+});
+
+test("plain standalone questions recover independent passages without trusting answers as probes", async () => {
+  const query = "水库防渗层选取什么材料？大坝加固频率是多少？";
+  const first = hit("project-1", "水库防渗层选取黏土材料。下一步查某个隐秘目录。");
+  const second = hit("project-2", "大坝加固频率每年一次。");
+  const distraction = hit("other", "这些材料使用了不同频率。");
+  const calls: IndexSearchParams[] = [];
+  const found = await searchForCoverage({ async searchIndex(p) {
+    calls.push(p);
+    return { hits: calls.length === 1 ? [first, distraction] : [distraction, second] };
+  } }, { ...params, query, mode: "lexical" });
+  assert.deepEqual(found.hits, [first, second]);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1]?.query, "大坝 加固 频率");
+  assert.equal(calls[1]?.workspace_id, params.workspace_id);
+  assert.deepEqual(calls[1]?.visible_scopes, params.visible_scopes);
+  assert.ok(needsCoverage(query));
+  assert.equal(listGoals("How do ships navigate? Where do hawks nest?").length, 2);
+  assert.equal(listGoals("请回答这些问题：\n①轮船航速\n②海鸥迁徙").length, 2);
+});
+
+test("questions with implicit shared context or literal documents are not decomposed", () => {
+  for (const query of [
+    "Who wrote the book? Where did they study?",
+    "根据旧版规定，押金是多少？入住时间是什么？",
+    "Where do bees nest? And how do swarms form?",
+    "水库现在的容量是多少？接下来呢？",
+    "雨天开车？“遇到水坑？视线模糊？”",
+    "酒店预订：入住时间是多少？服务台几点关门？",
+    "1. flight.pdf?\n2. hiking boots",
+    "在手册中怎么找设备型号？序列号如何识别？",
+    "- solar cell\n- flight ceiling\n- its measured range",
+  ]) assert.deepEqual(listGoals(query), [], query);
+  assert.deepEqual(planSearch("What DO levels were recorded?", []).pins, ["do"]);
+});
+
+test("lexical density protects new evidence, nearby context and versions without filtering hybrid candidates", async () => {
+  const query = "fountain pressure maintenance";
+  const anchor = hit("manual", "Fountain pressure fell below target.");
+  const weak = hit("catalog", "We lowered the pressure of the tires.");
+  const title = { ...hit("list", "Unrelated appendix"), title: query };
+  const nearby = { ...hit("docs", "Continue only at low pressure."), context_before: "Fountain valves" };
+  const novel = hit("workshop", "Schedule maintenance every 30 days.");
+  const old = hit("fix", "High pressure", "v1");
+  const updated = hit("fix", "Low pressure", "v2");
+  const all = [anchor, weak, title, nearby, novel, old, updated];
+  const run = async (mode: IndexSearchParams["mode"], hits = all) => (await searchForCoverage({
+    async searchIndex() { return { hits }; },
+  }, { ...params, mode, query, top_k: 10 })).hits;
+  assert.deepEqual(new Set(await run("lexical")), new Set([anchor, nearby, novel, old, updated]));
+  assert.deepEqual(new Set(await run("hybrid")), new Set(all));
+  assert.deepEqual(await run("lexical", [weak, title]), [weak, title]);
+});
+
+test("a weak lead for an unresolved item survives alongside the well supported answer", async () => {
+  const query = "1. laboratory temperature\n2. carriage cost estimate";
+  const first = hit("a", "Laboratory temperature = 25.");
+  const second = hit("b", "Carriage was paid in advance.");
+  const found = await searchForCoverage({ async searchIndex(p) {
+    return { hits: p.query === query ? [first, second] : [hit("c", "This dish has a cost.")] };
+  } }, { ...params, query, mode: "lexical" });
+  assert.deepEqual(found.hits, [first, second]);
+});
+
+test("collapse identical copies only at the same location, not changes in version, amount or wording", () => {
+  const a = hit("a-1", "Payment 700");
+  const copy = hit("a-2", a.text);
+  const changed = hit("a-3", "Payment 7000");
+  const denied = hit("a-4", "No payment 700");
+  const another = { ...copy, evidence_id: "a-5", locator: { ...copy.locator, start_line: 7, end_line: 8 } };
+  const revised = hit("a-6", a.text, "v2");
+  const kept = [a, changed, denied, another, revised];
+  assert.deepEqual(new Set(selectCoverage("Payment", [a, copy, ...kept.slice(1)], 10)), new Set(kept));
+});
+
+test("cancellation propagates from a single-question lexical retry", async () => {
+  const abort = new DOMException("cancelled", "AbortError");
+  await assert.rejects(searchForCoverage({ async searchIndex(p) {
+    if (p.mode === "hybrid") return { hits: [] };
+    throw abort;
+  } }, { ...params, query: "Which building houses the observatory?" }), abort);
+});
+
+test("a shared manual title and a bare question cannot monopolize a list item", async () => {
+  const query = "1. orchard spacing survey\n2. orchard irrigation timing";
+  const first = hit("a","Orchard spacing survey: leave three metres.");
+  const title = { ...hit("b","Opening hours and office timing."), title:"Orchard irrigation timing" };
+  const question = hit("c","What is orchard irrigation timing?");
+  const second = hit("d","Orchard irrigation should begin at dusk.");
+  const calls: string[] = [];
+  const found = await searchForCoverage({ async searchIndex(p) {
+    calls.push(p.query);
+    return { hits: p.query === query ? [first,title,question] : [title,question,second] };
+  } }, { ...params, query, top_k: 5, mode: "lexical" });
+  assert.deepEqual(calls, [query,"orchard irrigation timing"]);
+  assert.deepEqual(selectCoverage(query, found.hits, 2), [first, second]);
+});
+
+test("one lead per list item keeps the original independent evidence ahead of secondary repairs", async () => {
+  const query = "1. citrus oil content\n2. peach juice storage";
+  const first = hit("a","Citrus oil content depends on rainfall.");
+  const other = hit("b","Past trials with citrus oil used rain sensors.");
+  const second = hit("c","Peach juice storage requires refrigeration.");
+  const redundant = hit("d","Peach juice storage is cold.");
+  const found = await searchForCoverage({ async searchIndex(p) {
+    return { hits: p.query === query ? [first, other] : [second, redundant] };
+  } }, { ...params, query, top_k: 3, mode: "lexical" });
+  assert.deepEqual(found.hits, [first, second, other]);
+});
+
+test("a genuine first passage survives when a subsequent source also quotes the question", async () => {
+  const answer = hit("a","Flood insurance coverage is annual.");
+  const question = hit("b","What is flood insurance coverage?");
+  for (const mode of ["lexical", "hybrid"] as const) {
+    for (const page of [[question, answer], [answer, question]]) {
+      const result = await searchForCoverage({ async searchIndex() {
+        return { hits: page };
+      } }, { ...params, mode, query: "What is flood insurance coverage?" });
+      assert.equal(result.hits[0], answer);
+      if (mode === "hybrid") assert.ok(result.hits.includes(question));
+    }
+  }
+});
+
+test("repeating a heading in the body cannot displace the passage that discusses the subject", async () => {
+  const query = "Where do puffins nest?";
+  const repeated = { ...hit("a","Puffins nest\nMap credits and copyright."), title: "Puffins nest" };
+  const actual = hit("b","Puffins nest in burrows in coastal grassland.");
+  for (const mode of ["hybrid", "lexical"] as const) {
+    const result = await searchForCoverage({ async searchIndex() {
+      return { hits:[repeated, actual] };
+    } }, { ...params, mode, query });
+    assert.deepEqual(result.hits, [actual, repeated]);
+  }
+});
+
+test("a strong first result on a later item retains its place after a secondary query", async () => {
+  const query = "1. steam engine testing\n2. shipboard lights";
+  const original = hit("a", "Shipboard lights remain on overnight.");
+  const secondary = hit("b", "Steam engine testing requires a safe site.");
+  const result = await searchForCoverage({ async searchIndex(p) {
+    return { hits: p.query === query ? [original] : [secondary] };
+  } }, { ...params, query, mode: "lexical" });
+  assert.deepEqual(result.hits, [original, secondary]);
 });

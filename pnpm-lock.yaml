@@ -60,6 +60,13 @@ importers:
   apps/mobile: {}
 
   apps/mobile-peer:
+    dependencies:
+      '@savalet/app-server':
+        specifier: workspace:*
+        version: link:../server
+      '@savalet/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
     devDependencies:
       '@types/node':
         specifier: ^24.19.5

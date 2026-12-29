@@ -302,6 +302,56 @@ def notification_failures(browser, origin, code, command):
     print("Passed: missing, blocked and failed cross-tab notifications after local commits.")
 
 
+def native_failures(browser, origin):
+    """Simulate native bridge failures without exposing the phone's system key."""
+    context = browser.new_context(locale="en-US", viewport={"width": 390, "height": 844},
+                                  is_mobile=True, has_touch=True)
+    try:
+        context.add_init_script("""window.__TAURI_INTERNALS__ = { invoke: async (_, args) => {
+          if (args.action === "pair") return {status: 200, data: {
+            token: "a".repeat(43), libraryId: "test-library", deviceId: "test-device",
+            scope: "mobile-demo", access: "append"
+          }};
+          if (args.action === "forget") return {status: 200, data: {ok: true}};
+          if (args.body.changes.length) return {status: 503, data: {error: "unavailable"}};
+          if (args.body.cursor) return {status: 503, data: {error: "vault_unavailable"}};
+          return {status: 200, data: {cursor: 1, hasMore: false, changes: [
+            {id: "shared", text: "Downloaded", createdAt: "2026-01-01T00:00:00.000Z"}
+          ]}};
+        }}""")
+        page = context.new_page()
+        page.set_default_timeout(5000)
+        page.goto(origin)
+        page.tap("#empty-action")
+        page.fill("#text", "Local note")
+        page.tap("#confirm")
+        page.tap('[data-tab="sync"]')
+        page.tap("#connect")
+        page.fill("#code", "https://127.0.0.1:8789|" + "a" * 64 + "|" + "b" * 24)
+        page.tap("#confirm")
+        page.tap("#receive")
+        expect(page.locator("#notice")).to_contain_text("received 1")
+        page.tap("#choose")
+        page.tap("#options label")
+        page.tap("#confirm")
+        expect(page.locator("#sheet-notice")).to_contain_text("Delivery unconfirmed")
+        page.tap("#cancel")
+        page.tap("#receive")
+        expect(page.locator("#notice")).to_contain_text("Could not read the credential")
+        page.reload()
+        expect(page.locator("#notes li")).to_have_count(2)
+        page.tap('[data-tab="sync"]')
+        page.tap("#forget")
+        page.tap("#confirm")
+        expect(page.locator("#connect")).to_be_visible()
+        page.tap('[data-tab="library"]')
+        expect(page.locator("#notes li")).to_have_count(1)
+        expect(page.locator("#notes li")).to_contain_text("Local note")
+        print("Passed: missing receipt, locked vault, retained downloads, explicit local forget.")
+    finally:
+        context.close()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--channel", default="msedge")
@@ -319,5 +369,6 @@ if __name__ == "__main__":
                     restart(page, *fresh)
                 with peer(home) as isolated:
                     notification_failures(engine, *isolated)
+                    native_failures(engine, isolated[0])
             finally:
                 engine.close()

@@ -3,6 +3,10 @@
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
+  "dependencies": {
+    "@savalet/app-server": "workspace:*",
+    "@savalet/contracts": "workspace:*"
+  },
   "scripts": {
     "test": "node ../../scripts/run-check.mjs node --test tests/peer.test.ts",
     "typecheck": "tsc --noEmit"

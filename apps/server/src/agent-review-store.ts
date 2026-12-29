@@ -46,6 +46,8 @@ function records(entries: unknown, now: number, scope?: BehaviorScope, restoring
     const { chat, proof, method, sketch, model, at, signature, intent } = row;
     if (row.supportOnly !== undefined && (row.supportOnly !== true || !signature || !intent)) continue;
     if (row.objectDigest !== undefined && !digest(row.objectDigest)) continue;
+    if (row.equivalent !== undefined && (!digest(row.equivalent) || !row.objectDigest || row.supportOnly)) continue;
+    if (row.phrase !== undefined && (!digest(row.phrase) || !row.objectDigest || !signature || row.supportOnly)) continue;
     if ((signature !== undefined || intent !== undefined) && (!digest(signature) || !digest(intent))) continue;
     if (![chat, proof, method, sketch, model].every(digest) || !count(at) || at <= now - 30 * day ||
         at > now || scope.revoked.has(chat)) continue;
@@ -64,6 +66,8 @@ function records(entries: unknown, now: number, scope?: BehaviorScope, restoring
     if (!previous || previous.at > at) unique.set(key, { chat, proof, method, sketch, model, at, generation,
       ...(digest(row.turn) && row.generation === generation && { turn: row.turn }),
       ...(row.objectDigest && { objectDigest: row.objectDigest }),
+      ...(row.equivalent && { equivalent: row.equivalent }),
+      ...(row.phrase && { phrase: row.phrase }),
       ...(signature && { signature, intent }), ...(row.supportOnly && { supportOnly: true }) });
   }
   return [...unique.values()].sort((a, b) => a.at - b.at);

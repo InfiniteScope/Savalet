@@ -104,7 +104,10 @@ function subjectTerms(input: string, pinned: string[], other: string[]) {
   const collection = /(?:我(?:们)?(?:的)?|本地|现有|个人|已)(?:之前|以前|曾经)?(?:收集|收藏|保存|整理|上传|导入|存档|记录|读|看)?(?:过)?的?(?:知识库|库|笔记|文档|资料|材料|书签|附件|文件|文章|课件|教材|课程|讲义|记录)(?:中|里|里面)?(?:查找|查|搜索|找|检索)?/gu;
   const english = /\b(?:in|from|through|using|search|check)\s+(?:my|our|the local)\s+(?:saved\s+|uploaded\s+|personal\s+)?(?:notes|library|collection|archive|documents|files|knowledge base)\b/giu;
   const body = input.replace(quotes, " ");
-  const focus = body.replace(collection, " ").replace(english, " ");
+  const focus = body.replace(collection, " ").replace(english, " ")
+    .replace(/^\s*(?:[Ww]hat|[Ww]hy|[Ww]hen|[Ww]here|[Hh]ow)\s+(?:do|does|did)\s+/u, "")
+    .replace(/^\s*(?:请(?:你|问)?|能否|可以|能不能|麻烦你?|帮我|给我|查一下|找一下|有没有|关于|[从在](?=\s)){1,6}\s*/u, "")
+    .replace(/(?:是怎样的|是什么样的|有哪些|是多少|怎么回事|是怎么说的|有什么说法|具体是什么)[?？。]*$/u, "");
   if (focus === body) return other;
   const parsed = parts(focus);
   if (parsed.pinned.some(p => !pinned.includes(p))) return other;
@@ -164,6 +167,28 @@ function readingText(s: string) {
     .replace(/(\p{Script=Han}) (?=\p{Script=Han})/gu, "$1");
 }
 
+// A heading or a standalone question can repeat every word without
+// supplying a passage. Do not make this inference for truncated text,
+// a table containing answers, or an adjacent window with more context.
+function cueOnly(hit: Evidence, literal: string) {
+  if (hit.context_before || hit.context_after || hit.text.length > 512) return false;
+  if ((hit.heading && literal === normalize(hit.heading)) || literal === normalize(hit.title)) return true;
+  const lines = hit.text.trim().split(/\r?\n/u).filter(s => s.trim());
+  return lines.length > 0 && lines.every(line =>
+    /^\s*(?:#{1,6}\s+[^:：。！？?!]+|(?:[-*]\s+)?\[[^\]]+\]\([^)]+\)|[^.:：。！？?!|]+[?？])\s*$/u.test(line));
+}
+
+function nearby(body: string, terms: string[]) {
+  let count = 0;
+  if (terms.length < 2) return count;
+  for (let i = 0; i < body.length; i += 160) {
+    const fragment = body.slice(i, i + 320);
+    count = Math.max(count, terms.filter(k => containsTerm(fragment, k)).length);
+    if (count === terms.length) break;
+  }
+  return count;
+}
+
 export function querySupport(plan: SearchPlan, hit: Evidence) {
   const raw = hit.text.slice(0, 8192);
   const literal = normalize(raw);
@@ -172,20 +197,56 @@ export function querySupport(plan: SearchPlan, hit: Evidence) {
   const inBody = plan.terms.filter(key => containsTerm(plan.pins.includes(key) ? literal : body, key));
   const matched = new Set(plan.terms.filter(k => inBody.includes(k) || containsTerm(heading, k)));
   const pins = plan.pins.filter(k => matched.has(k)).length;
-  let together = 0;
-  if (inBody.length > 1) {
-    // Favour a passage where related facts can be checked together. Title
-    // and path matches remain useful, but cannot establish this bonus.
-    for (let i = 0; i < body.length; i += 160) {
-      const fragment = body.slice(i, i + 320);
-      together = Math.max(together, inBody.filter(k => containsTerm(fragment, k)).length);
-      if (together === inBody.length) break;
+  const together = nearby(body, inBody);
+  const cue = cueOnly(hit, literal);
+  // Some importers repeat the heading as the first line of every
+  // passage. Keep that evidence, but a repeated heading should not give
+  // an unrelated paragraph a co-occurrence bonus over the actual text.
+  let direct = cue ? 0 : together;
+  const eol = raw.indexOf("\n");
+  if (direct && eol > 0 && eol <= 256) {
+    const first = normalize(raw.slice(0, eol));
+    if (/^#{1,6}\s/u.test(first) || first === normalize(hit.title) || (hit.heading && first === normalize(hit.heading))) {
+      direct = nearby(readingText(raw.slice(eol + 1)), inBody);
     }
   }
-  return { hit, pins, matched: matched.size, body: inBody.length, together, inBody };
+  return { hit, pins, matched: matched.size, body: inBody.length, together, direct, inBody, cue };
 }
 
 type Support = ReturnType<typeof querySupport>;
+
+/**
+ * Reject dominated lexical matches only when another authorized passage
+ * actually connects the terms. A document title alone, or one repeated
+ * word in otherwise unrelated material, should not fill the remaining
+ * slots. A new detail, named entity, version or nearby context can still
+ * matter. This is never a gate on vector matches.
+ */
+export function lexicalSupport(plan: SearchPlan, rows: Support[]) {
+  if (plan.terms.length < 2 || rows.length < 2) return;
+  const anchors = rows.filter(row => row.direct >= 2 && corroborated(plan, row));
+  if (!anchors.length) return;
+  const covered = new Set(anchors.flatMap(row => row.inBody));
+  const versions = new Map<string, Set<string>>();
+  const family = (hit: Evidence) => JSON.stringify([hit.visibility, hit.locator.workspace_id, hit.doc_id]);
+  for (const { hit } of rows) {
+    const key = family(hit);
+    if (!versions.has(key)) versions.set(key, new Set());
+    versions.get(key)!.add(hit.content_version);
+  }
+  return new Set(rows.filter(row => {
+    const hit = row.hit;
+    if (versions.get(family(hit))!.size > 1 || hit.score_breakdown?.vector_score != null) return true;
+    if (row.cue && anchors.some(a => row.inBody.every(t => a.inBody.includes(t)))) return false;
+    if (row.body >= 2 || row.inBody.some(t => !covered.has(t) || plan.pins.includes(t)) ||
+        (row.body > 0 && row.matched === plan.terms.length)) return true;
+    // Adjacent text is returned to the reader too. Do not discard the
+    // anchor of an adjacent passage that adds support to this query.
+    if (!hit.context_before && !hit.context_after) return false;
+    const near = normalize((hit.context_before ?? "").slice(-4096) + "\n" + (hit.context_after ?? "").slice(0, 4096));
+    return plan.terms.some(t => !row.inBody.includes(t) && containsTerm(near, t));
+  }).map(row => row.hit));
+}
 
 /** If an ordinary word has no literal support, try its two or more
  * independent neighbours. Nothing from the corpus enters this probe.
@@ -290,7 +351,8 @@ export function weakCoverage(plan: SearchPlan, rows: Support[]) {
   // Keep short topical searches cheap. The vector search may correctly
   // recover paraphrases even when the heading and body use different words.
   if (plan.pins.length && !rows.some(r => r.pins === plan.pins.length)) return true;
-  return plan.terms.length >= 3 && !rows.some(r => corroborated(plan, r));
+  return rows.every(r => r.cue) ||
+    (plan.terms.length >= 3 && !rows.some(r => !r.cue && corroborated(plan, r)));
 }
 
 /** Work on fully scope-filtered candidates only. Preserve order unless a
@@ -311,7 +373,15 @@ export function orderBySupport(plan: SearchPlan, rows: Support[]) {
   // Rank is a prior, not a linear penalty. A fully supported result found
   // during the follow-up must still be able to beat a page of partial hits.
   const ranked = rows.map((row, rank) => ({
-    hit: row.hit, weight: score(row) + Number(corroborated(plan, row)) - Math.log2(1 + rank),
-  }));
-  return ranked.sort((a, b) => b.weight - a.weight).map(r => r.hit);
+    row, weight: score(row) + Number(corroborated(plan, row)) - Math.log2(1 + rank),
+  })).sort((a, b) => b.weight - a.weight);
+  // Break a heading-led tie only with a corroborated passage. The
+  // original lead may contain a unique term that shouldn't be displaced.
+  const lead = ranked[0]!.row;
+  if (lead.direct < 2 && (lead.cue || lead.together >= 2 || lead.matched > lead.body)) {
+    const i = ranked.findIndex(({ row }) => row.direct >= 2 && corroborated(plan, row) &&
+      lead.inBody.every(t => row.inBody.includes(t)));
+    if (i > 0) ranked.unshift(...ranked.splice(i, 1));
+  }
+  return ranked.map(({ row }) => row.hit);
 }

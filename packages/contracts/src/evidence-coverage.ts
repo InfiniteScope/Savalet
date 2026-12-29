@@ -2,7 +2,7 @@ import type { Evidence, IndexSearchParams, IndexSearchResult, SavaletdClient } f
 import { exactReference, orderEvidence, searchWithReference } from "./evidence-order.ts";
 import { ipcDenialCode } from "./http-client.ts";
 import { fillGoals, goalLeads, listGoals } from "./evidence-goals.ts";
-import { acronymProbe, contextProbe, planSearch, querySupport, orderBySupport, corroborated, weakCoverage, containsTerm, scanAlternative } from "./query-plan.ts";
+import { acronymProbe, contextProbe, planSearch, querySupport, orderBySupport, corroborated, weakCoverage, containsTerm, scanAlternative, lexicalSupport } from "./query-plan.ts";
 
 export const APPROXIMATE_MATCH_NOTE = "部分结果来自近似拼写。请核对原文中的实际写法，说明差异，不能据此认定对象相同。";
 
@@ -20,7 +20,7 @@ function targets(q: string) {
   return [...names];
 }
 export function needsCoverage(query: string) {
-  return !exactReference(query) && (broad.test(query) || targets(query).length > 1);
+  return !exactReference(query) && (broad.test(query) || targets(query).length > 1 || listGoals(query).length > 1);
 }
 
 /** A wider local window lets Work compare more candidate passages
@@ -60,11 +60,21 @@ export function selectCoverage(query: string, ordered: readonly Evidence[], limi
   const keys = multi ? [...new Set([...names, ...terms(query)])] : names;
   const counts = new Map<string, number>();
   const seen = new Set<string>();
+  const passages = new Map<string, Evidence[]>();
   const pool = ordered.flatMap((hit, rank) => {
     const id = source(hit);
     const key = JSON.stringify([id, hit.evidence_id]);
     if (seen.has(key)) return [];
     seen.add(key);
+    // Adjacent windows can expose one identical passage under multiple IDs.
+    // Do not collapse copies from another source, version or line range.
+    const prior = passages.get(id) ?? [];
+    if (hit.locator.start_line != null && hit.locator.end_line != null &&
+      prior.some(p => p.locator.start_line === hit.locator.start_line && p.locator.end_line === hit.locator.end_line &&
+        p.text === hit.text && p.heading === hit.heading &&
+        p.context_before === hit.context_before && p.context_after === hit.context_after)) return [];
+    prior.push(hit);
+    passages.set(id, prior);
     const body = keys.length ? content(hit) : "";
     const matches = keys.filter(k => containsTerm(body, k));
     for (const k of matches) counts.set(k, (counts.get(k) ?? 0) + 1);
@@ -120,7 +130,11 @@ export async function searchForCoverage(ipc: Pick<SavaletdClient, "searchIndex">
   }
   const plan = planSearch(params.query, pool);
   const rows = pool.map(hit => querySupport(plan, hit));
-  const baseline = { ...result, hits: orderBySupport(plan, rows) };
+  function ranked(search: typeof plan) {
+    const supported = params.mode === "lexical" && !search.corrected ? lexicalSupport(search, rows) : undefined;
+    return orderBySupport(search, rows).filter(hit => !supported || supported.has(hit));
+  }
+  const baseline = { ...result, hits: ranked(plan) };
   if (plan.corrected && rows.length) onApproximate?.();
   const names = targets(params.query);
   const snippets = names.length >= 2 ? pool.map(content) : [];
@@ -196,7 +210,7 @@ export async function searchForCoverage(ipc: Pick<SavaletdClient, "searchIndex">
     if (rows.length === pool.length && !alternative) return baseline;
     const cap = params.max_chunks_per_doc ?? 0;
     const counts = new Map<string, number>();
-    const merged = orderEvidence(params.query, orderBySupport(ranking, rows)).filter(hit => {
+    const merged = orderEvidence(params.query, ranked(ranking)).filter(hit => {
       if (!cap) return true;
       const key = source(hit);
       const n = counts.get(key) ?? 0;
@@ -207,7 +221,7 @@ export async function searchForCoverage(ipc: Pick<SavaletdClient, "searchIndex">
     if (hits.length && alternative) onApproximate?.();
     return { ...result, hits };
   } catch (error) {
-    if (ipcDenialCode(error)) throw error;
+    if (ipcDenialCode(error) || (error instanceof Error && error.name === "AbortError")) throw error;
     return baseline;
   }
 }

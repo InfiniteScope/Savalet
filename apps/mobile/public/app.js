@@ -1,8 +1,9 @@
 import { t, locale } from "./i18n.js";
-import { applyPage, canSend, forget, matches, MAX_TEXT, noteFrom, openLibrary,
+import { applyPage, canSend, forget, invitation, matches, MAX_TEXT, noteFrom, openLibrary,
   PAGE_SIZE, paired, prepare, transact } from "./library.js";
 
 const $ = id => document.getElementById(id);
+const native = typeof window.__TAURI_INTERNALS__?.invoke === "function";
 const sheet = $("sheet");
 let channel;
 try {
@@ -16,7 +17,9 @@ let mode, activeId, targetPeer, selected, shellStatus = "checking";
 let ordered;
 
 document.documentElement.lang = locale;
-for (const node of document.querySelectorAll("[data-t]")) node.textContent = t(node.dataset.t);
+for (const node of document.querySelectorAll("[data-t]")) {
+  node.textContent = t(native && node.dataset.app ? node.dataset.app : node.dataset.t);
+}
 for (const node of document.querySelectorAll("[data-label]")) {
   node.setAttribute("aria-label", t(node.dataset.label));
   if ("placeholder" in node) node.placeholder = t(node.dataset.label);
@@ -37,6 +40,11 @@ window.addEventListener("online", connection);
 window.addEventListener("offline", connection);
 connection();
 async function install() {
+  if (native) {
+    shellStatus = "ready";
+    connection();
+    return;
+  }
   try {
     await navigator.serviceWorker.register("/sw.js");
     await navigator.serviceWorker.ready;
@@ -88,7 +96,7 @@ function renderList() {
   const query = $("query").value.trim();
   const found = list().filter(note => (tab === "library" || note.starred) && (!query || matches(note, query)));
   $("notes").replaceChildren(...found.slice(0, limit).map(row));
-  $("count").textContent = t("count", found.length);
+  $("count").textContent = found.length === 1 ? t("singleNote") : t("count", found.length);
   $("load-more").hidden = found.length <= limit;
   $("list-head").hidden = $("add").hidden = !found.length;
   $("empty").hidden = !!found.length;
@@ -102,14 +110,14 @@ function renderList() {
 function renderSync() {
   const peer = state.peer;
   $("pair-status").textContent = t(peer ? "connected" : "disconnected");
-  $("peer-address").textContent = location.origin;
+  $("peer-address").textContent = native ? (peer?.origin ?? "") : location.origin;
   $("device").textContent = peer ? peer.deviceName + " · " + peer.libraryId.slice(0, 8) : "";
   $("sync-time").textContent = !peer ? "" : peer.lastSync ? t("syncTime", stamp(peer.lastSync)) : t("never");
   $("connect").hidden = !!peer;
   $("paired").hidden = !peer;
   $("receive").textContent = t(peer?.hasMore ? "resume" : "receive");
   const count = list().filter(note => canSend(note, peer)).length;
-  $("choose").textContent = t("choose", count);
+  $("choose").textContent = peer?.access === "read" ? t("readOnly") : t("choose", count);
   $("choose").disabled = count === 0;
 }
 
@@ -288,9 +296,10 @@ function openSheet(next, id) {
   for (const key of ["compose", "reader", "pair", "send"]) $(key).hidden = key !== mode;
   const protectedAction = ["send", "forget", "disconnect"].includes(mode);
   targetPeer = protectedAction ? state.peer : null;
-  $("target").textContent = protectedAction ? location.origin + " · " + targetPeer.libraryId.slice(0, 8)
-    : mode === "pair" ? location.origin : "";
-  $("warning").textContent = protectedAction || mode === "pair" ? t(mode + "Warning") : "";
+  $("target").textContent = protectedAction ? (targetPeer.origin ?? location.origin) + " · " + targetPeer.libraryId.slice(0, 8)
+    : mode === "pair" && !native ? location.origin : "";
+  $("warning").textContent = mode === "pair" && native ? t("nativeWarning")
+    : protectedAction || mode === "pair" ? t(mode + "Warning") : "";
   $("confirm").classList.toggle("destructive", ["forget", "disconnect"].includes(mode));
   $("confirm").disabled = false;
   $("confirm").textContent = t(mode === "compose" ? "save" : title);
@@ -316,6 +325,13 @@ $("connect").onclick = () => openSheet("pair");
 $("choose").onclick = () => openSheet("send");
 $("disconnect").onclick = () => openSheet("disconnect");
 $("forget").onclick = () => openSheet("forget");
+$("code").oninput = () => {
+  if (!native) return;
+  try {
+    const { origin, pin } = invitation($("code").value);
+    $("target").textContent = origin + " · " + pin.slice(0, 8) + "…" + pin.slice(-8);
+  } catch { $("target").textContent = ""; }
+};
 
 async function request(action, body, peer) {
   const headers = { "Content-Type": "application/json" };
@@ -324,11 +340,19 @@ async function request(action, body, peer) {
   const timeout = setTimeout(() => controller.abort(), 12000);
   let response, result;
   try {
-    response = await fetch("/api/mobile/" + action, {
-      method: "POST", body: JSON.stringify(body), headers, credentials: "omit",
-      mode: "same-origin", redirect: "error", cache: "no-store", signal: controller.signal,
-    });
-    result = await response.json();
+    if (native) {
+      const reply = await window.__TAURI_INTERNALS__.invoke("mobile_request", {
+        action, body, handle: peer?.token ?? null,
+      });
+      response = { status: reply.status, ok: reply.status === 200 };
+      result = reply.data;
+    } else {
+      response = await fetch("/api/mobile/" + action, {
+        method: "POST", body: JSON.stringify(body), headers, credentials: "omit",
+        mode: "same-origin", redirect: "error", cache: "no-store", signal: controller.signal,
+      });
+      result = await response.json();
+    }
   } catch {
     throw Error("offlineFail");
   } finally {
@@ -352,10 +376,16 @@ function clearPair(peer) {
 }
 
 async function pair() {
-  const code = $("code").value.trim();
+  const input = $("code").value.trim();
+  const options = native ? invitation(input) : { code: input };
+  const { code } = options;
   const name = $("name").value.trim();
   if (!/^[\w-]{24}$/.test(code) || !name || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name)) throw Error("invalidPair");
-  const peer = paired(await request("pair", { code, deviceName: name }), name);
+  if (native) notify(t("awaitApproval"));
+  const result = await request("pair", { ...options, deviceName: name });
+  if (native && !["read", "append"].includes(result?.access)) throw Error("protocol");
+  const peer = paired(result, name);
+  if (native) peer.origin = options.origin;
   try {
     await commit(current => {
       if (current.peer) throw Error("changed");
@@ -385,7 +415,7 @@ async function sync(initial, ids) {
         received += current.notes.size - size;
       });
     } catch (error) {
-      if (changes.length && ["offlineFail", "storage", "protocol"].includes(error.message)) throw Error("receipt");
+      if (changes.length && ["offlineFail", "unavailable", "storage", "protocol"].includes(error.message)) throw Error("receipt");
       if (i > 0 && error.message !== "expired") error.progress = t("summary", ids.length, received);
       throw error;
     }
@@ -418,6 +448,7 @@ $("confirm").onclick = () => {
   return perform("working", async () => {
     const revoke = mode === "disconnect";
     if (revoke && (await request("revoke", {}, targetPeer))?.ok !== true) throw Error("protocol");
+    if (!revoke && native && (await request("forget", {}, targetPeer))?.ok !== true) throw Error("protocol");
     await clearPair(targetPeer);
     closeSheet();
     return t(revoke ? "revoked" : "forgotten");

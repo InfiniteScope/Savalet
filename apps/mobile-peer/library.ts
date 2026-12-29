@@ -7,6 +7,7 @@ const PAIR_TTL = 5 * 60_000;
 const DEVICE_TTL = 7 * 24 * 60 * 60_000;
 const digest = (value: string) => createHash("sha256").update(value).digest();
 export type Note = { id: string; text: string; createdAt: string };
+export type Access = "read" | "append";
 
 export class PeerError extends Error {
   status: number;
@@ -60,7 +61,11 @@ export function openLibrary(path = ":memory:", now = Date.now) {
   const insert = db.prepare("INSERT INTO notes(id,text,createdAt) VALUES(?,?,?)");
   const head = db.prepare("SELECT coalesce(max(seq), 0) AS cursor FROM notes");
   const page = db.prepare("SELECT id,text,createdAt FROM notes WHERE seq>? ORDER BY seq LIMIT ?");
-  const device = db.prepare("SELECT id FROM devices WHERE tokenHash=? AND expires>?");
+  // Pre-existing browser demo grants already included append. New native
+  // devices have no access until the owner chooses a permission on the PC.
+  if (!db.prepare("PRAGMA table_info(devices)").all().some(row => row.name === "access"))
+    db.exec("ALTER TABLE devices ADD COLUMN access TEXT NOT NULL DEFAULT 'append' CHECK(access IN ('read','append'))");
+  const device = db.prepare("SELECT id,access FROM devices WHERE tokenHash=? AND expires>?");
   const remove = db.prepare("DELETE FROM devices WHERE id=?");
   let invite: { hash: Buffer; expires: number } | undefined;
 
@@ -82,7 +87,7 @@ export function openLibrary(path = ":memory:", now = Date.now) {
     return code;
   }
 
-  function pair(body: unknown) {
+  function validateInvite(body: unknown) {
     fields(body, "code", "deviceName");
     const { code, deviceName } = body;
     check(typeof deviceName === "string" && deviceName.trim() && deviceName.length <= 64
@@ -90,6 +95,12 @@ export function openLibrary(path = ":memory:", now = Date.now) {
     if (!invite || invite.expires <= now() || typeof code !== "string" || !timingSafeEqual(invite.hash, digest(code))) {
       throw new PeerError(401, "unauthorized");
     }
+    return deviceName.trim();
+  }
+
+  function pair(body: unknown, access: Access = "append") {
+    const deviceName = validateInvite(body);
+    check(access === "read" || access === "append");
     const deviceId = randomUUID();
     const token = randomBytes(32).toString("base64url");
     transaction(() => {
@@ -97,16 +108,18 @@ export function openLibrary(path = ":memory:", now = Date.now) {
       if (Number(db.prepare("SELECT count(*) AS n FROM devices").get()!.n) >= 16) {
         throw new PeerError(507, "storage_full");
       }
-      db.prepare("INSERT INTO devices VALUES(?,?,?,?)").run(deviceId, deviceName.trim(), digest(token), now() + DEVICE_TTL);
+      db.prepare("INSERT INTO devices (id,name,tokenHash,expires,access) VALUES(?,?,?,?,?)")
+        .run(deviceId, deviceName, digest(token), now() + DEVICE_TTL, access);
     });
     invite = undefined;
-    return { deviceId, token, scope: "mobile-demo", libraryId };
+    return { deviceId, token, scope: "mobile-demo", libraryId, access };
   }
 
-  function authenticate(authorization?: string) {
+  function authenticate(authorization?: string, write = false) {
     const token = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(authorization ?? "")?.[1];
     const row = token && device.get(digest(token), now());
     if (!row) throw new PeerError(401, "unauthorized");
+    if (write && row.access !== "append") throw new PeerError(403, "read_only");
     return String(row.id);
   }
 
@@ -127,6 +140,7 @@ export function openLibrary(path = ":memory:", now = Date.now) {
       const { cursor, changes } = body;
       check(typeof cursor === "number" && Number.isSafeInteger(cursor) && cursor >= 0);
       check(Array.isArray(changes) && changes.length <= PAGE);
+      if (changes.length) authenticate(authorization, true);
       if (cursor > Number(head.get()!.cursor)) throw new PeerError(409, "invalid_cursor");
       for (const change of changes) append(note(change));
       // Rows are never removed. Only acknowledge the returned contiguous prefix.
@@ -146,9 +160,9 @@ export function openLibrary(path = ":memory:", now = Date.now) {
   }
 
   return {
-    libraryId, issueCode, pair, sync, revoke, authenticate,
+    libraryId, issueCode, validateInvite, pair, sync, revoke, authenticate,
     cancelCode() { invite = undefined; },
-    devices: () => db.prepare("SELECT id,name,expires FROM devices WHERE expires>? ORDER BY expires").all(now()),
+    devices: () => db.prepare("SELECT id,name,expires,access FROM devices WHERE expires>? ORDER BY expires").all(now()),
     revokeDevice: (id: string) => remove.run(id).changes === 1,
     add(text: string) {
       const item = note({ id: randomUUID(), text, createdAt: new Date(now()).toISOString() });

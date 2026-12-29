@@ -9,7 +9,7 @@
   <title>Savalet · 知侍 Alpha</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/icon-192.png">
-  <link rel="icon" href="/icon.svg">
+  <link rel="icon" href="/icon-192.png">
   <link rel="stylesheet" href="/app.css">
   <script type="module" src="/app.js"></script>
 </head>
@@ -24,7 +24,7 @@
     <symbol id="i-phone" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="3"/><path d="M11 18h2"/></symbol>
   </svg>
   <header>
-    <img alt="" src="/icon.svg" width="38" height="38">
+    <img alt="" src="/icon-192.png" width="38" height="38">
     <strong>Savalet</strong><small>ALPHA</small>
     <span id="connection"></span>
   </header>
@@ -63,7 +63,7 @@
         <h2><svg aria-hidden="true"><use href="#i-phone"/></svg><span id="pair-status"></span></h2>
         <p id="peer-address" dir="ltr"></p>
         <p id="device"></p><p id="sync-time"></p>
-        <p data-t="demo"></p>
+        <p data-t="demo" data-app="nativeDemo"></p>
         <button class="primary full" id="connect" data-t="connect"></button>
         <div id="paired" hidden>
           <button class="primary full" id="receive"></button>
@@ -76,8 +76,8 @@
       <div class="panel">
         <h2 data-t="onDevice"></h2>
         <p id="offline-state"></p>
-        <p data-t="localOnly"></p>
-        <p data-t="install"></p>
+        <p data-t="localOnly" data-app="nativeLocal"></p>
+        <p data-t="install" data-app="nativeInstall"></p>
       </div>
     </section>
   </main>
@@ -94,15 +94,15 @@
     <div id="sheet-body">
       <div id="compose" hidden>
         <textarea id="text" rows="9" data-label="prompt"></textarea>
-        <p id="length"></p><p data-t="draft"></p>
+        <p id="length"></p><p data-t="draft" data-app="nativeDraft"></p>
       </div>
       <div id="reader" hidden>
         <p id="meta"></p><article dir="auto" id="content"></article>
       </div>
       <div id="pair" hidden>
-        <p data-t="pairHelp"></p>
+        <p data-t="pairHelp" data-app="nativeHelp"></p>
         <label><span data-t="deviceName"></span><input id="name" autocomplete="off" maxlength="64"></label>
-        <label><span data-t="code"></span><input id="code" autocomplete="off" type="password" autocapitalize="none" spellcheck="false"></label>
+        <label><span data-t="code" data-app="invitation"></span><input id="code" autocomplete="off" type="password" autocapitalize="none" spellcheck="false"></label>
       </div>
       <p id="target" dir="ltr"></p><p id="warning"></p>
       <div id="send" hidden>

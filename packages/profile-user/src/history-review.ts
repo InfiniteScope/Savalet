@@ -26,7 +26,7 @@ export interface ReviewMemory {
   // No transcripts, excerpts, model responses or source paths.
   pendingBehavior?: Array<{ id: string; at: number }>;
   behavior?: Array<{ chat: string; proof: string; method: string; model: string; sketch: string; at: number;
-    signature?: string; intent?: string; objectDigest?: string; turn?: string; generation?: string; supportOnly?: true }>;
+    signature?: string; intent?: string; objectDigest?: string; equivalent?: string; phrase?: string; turn?: string; generation?: string; supportOnly?: true }>;
   seen: string[];
   observations: { slot: string; value: string; chat: string; proof: string; at: number }[];
 }
@@ -401,7 +401,7 @@ export async function reviewHistory(sessions: readonly ConversationProfileSource
         const groups = await behaviorGroups(available.filter(row => !provenRows.has(row)), fresh, endpoint, Math.min(2, limit - usage.requests), options.signal,
           currentEndpoint, prepared);
         const keep = (proposal?: Proposal) => {
-          if (proposal && ![...candidates, ...recovered].some(p => p.draft.key === proposal.draft.key ||
+          if (proposal && !provisionalTask(proposal) && ![...candidates, ...recovered].some(p => p.draft.key === proposal.draft.key ||
               compact(p.draft.value) === compact(proposal.draft.value))) recovered.push(proposal);
         };
         const ask = async (prompt: ReturnType<typeof behaviorPrompt>) => {

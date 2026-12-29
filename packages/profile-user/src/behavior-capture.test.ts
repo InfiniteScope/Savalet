@@ -57,6 +57,94 @@ test("an accepted declaration still leaves its independent dated witness before 
   assert.deepEqual(order,["vector","model"]);
 });
 
+for (const mode of ["deep","hybrid"] as const) test(mode+" extracts a full procedure across unnamed activities and noisy boundaries",async t=>{
+  const {turn,inputs,state}=fixture(t);
+  const a = await turn(0,"制定展览计划，先列已知条件再给出操作步骤。",undefined,{mode});
+  const b = await turn(1,"场地布置请先列已知条件再给出操作步骤。",a.memory,{mode});
+  assert.equal(a.drafts.length + b.drafts.length,0);
+  assert.doesNotMatch(JSON.stringify(b.memory),/展览|场地|已知条件|步骤/);
+  const text = "复盘巡演事故首先列已知条件，然后给出操作步骤。";
+  const c = await turn(2,text,b.memory,{mode});
+  assert.deepEqual(inputs.at(-1),[text,"首先列已知条件，然后给出操作步骤"]);
+  assert.deepEqual(c.drafts.map(d => [d.label,d.value,d.observation_count]),
+    [["复盘巡演事故","复盘巡演事故，首先列已知条件，然后给出操作步骤。",3]]);
+  assert.match(c.drafts[0]!.excerpt!,/适用范围/);
+  for (const change of [
+    "复盘巡演事故先列操作步骤再给出已知条件。",
+    "复盘巡演事故先列未知条件再给出操作步骤。",
+    "复盘巡演事故先列已知条件再给出操作步骤和审批人。",
+    "场地布置，先列已知条件再给出操作步骤。",
+    "仅对特别活动复盘巡演事故先列已知条件再给出操作步骤。",
+    "复盘巡演事故，先列已知条件再给出操作步骤，只限客户。",
+    "复盘巡演事故听说要先列已知条件再给出操作步骤，是真的吗？",
+  ]) assert.deepEqual((await turn(2,change,b.memory,{mode})).drafts,[],change);
+  state.collapsed=true;
+  const ca = await turn(0,"制定展览计划，先列已知条件再给出操作步骤。",undefined,{mode});
+  const cb = await turn(1,"场地布置请先列已知条件再给出操作步骤。",ca.memory,{mode});
+  assert.deepEqual((await turn(2,text,cb.memory,{mode})).drafts,[]);
+});
+
+test("a near-identical choice changing a numeric relation or its operands cannot act as a third witness", async t=>{
+  const {turn}=fixture(t);
+  const a = await turn(0,"核对手工预算，单独列出金额至少50元的项目。");
+  const b = await turn(1,"编写巡演开销，单独列出金额至少50元的项目。",a.memory);
+  const third = (rule: string) => turn(2,"场地清单，单独列出金额"+rule+"的项目。",b.memory);
+  assert.equal((await third("至少50元")).drafts.length,1);
+  for (const rule of ["至少51元","至少50美元","最多50元","恰好50元","高于50元","上限为50元","不足50元","不超过50元","超过50元但少于100元"]) {
+    assert.deepEqual((await third(rule)).drafts,[],rule);
+  }
+});
+
+test("locative and temporal choices preserve scope without confusing co-occurrence with quantity", async t=>{
+  const {turn}=fixture(t);
+  const a = await turn(0,"试读随笔，观点后标原出处和页码。");
+  const b = await turn(1,"活动纪要里每一条判断旁写出原始出处与页码。",a.memory);
+  const c = await turn(2,"文献对照时让判断能追溯到原文，一并给出页码。",b.memory);
+  assert.equal(c.drafts[0]?.observation_count,3);
+  assert.equal(c.drafts[0]?.label,"文献对照");
+  for (const other of ["文献对照时让判断能追溯到原文并给出一个页码。","文献对照时让判断能追溯到原文但不要附页码。",
+    "文献对照时让判断能追溯到原文并只给出页码。","文献对照时让判断能追溯到原文并给出第一页页码。"]) {
+    assert.deepEqual((await turn(2,other,b.memory)).drafts,[],other);
+  }
+});
+
+test("shared boilerplate cannot hide a substituted field, even with two near-constant vector views", async t=>{
+  const {turn}=fixture(t);
+  const a = await turn(0,"核对预约清单，单独列出登记时的开始日期。");
+  const b = await turn(1,"编写工作安排，单独列出登记时的开始日期。",a.memory);
+  for (const other of ["夏季计划，单独列出登记时的结束日期。","夏季计划，单独列出登记时的开始地点。",
+    "夏季计划，单独列出登记时的开始日期和地点。","整理百人以上的行程，单独列出登记时的开始日期。"]) {
+    assert.deepEqual((await turn(2,other,b.memory)).drafts,[],other);
+  }
+  assert.equal((await turn(2,"夏季计划，单独列出登记时的开始日期。",b.memory)).drafts.length,1);
+});
+
+test("a bounded procedural clause may precede, follow or sit between the task and a reason", async t=>{
+  const {turn,inputs}=fixture(t);
+  const method = "把引用依据写在每个观点后面";
+  const a = await turn(0,method+"，审阅营销简报。");
+  const b = await turn(1,"核对活动安排；"+method+"，便于后续校对。",a.memory);
+  const c = await turn(2,"整理产品说明，"+method+"。",b.memory);
+  assert.deepEqual(inputs.map(pair=>pair[1]),[method,method,method]);
+  assert.deepEqual(c.drafts.map(d=>[d.label,d.value,d.observation_count]),
+    [["整理产品说明","整理产品说明，"+method+"。",3]]);
+  assert.doesNotMatch(JSON.stringify(c.memory),/引用依据|校对|简报|观点/);
+  for (const other of [
+    method+"，审阅营销简报，谢谢。", // retry, different wording
+    method+"，整理产品说明，另写一份邀请函。",
+    method+"，整理产品说明，仅对超过标准的部分。",
+    method+"，整理产品说明，只标三处。",
+    method+"，整理产品说明，客户要求这样安排。",
+    method+"，整理产品说明，再按创建日期进行分组。",
+    method+"，整理产品说明，方便我先隐藏部分内容。",
+    "把报价金额写在每个观点后面，整理产品说明。",
+    "把每个观点写在引用依据后面，整理产品说明。",
+    "把引用依据写在每个观点前面，整理产品说明。",
+    "别"+method+"，整理产品说明。",
+    method+"，谢谢。", // missing the task
+  ]) assert.deepEqual((await turn(2,other,b.memory)).drafts,[],other);
+});
+
 test("semantic agreement between personal accounts can precede lexical agreement across weeks",async t=>{
   const {turn,order}=fixture(t);
   const a=await turn(0,"我去市区看展，先把公交路线存成离线地图。");

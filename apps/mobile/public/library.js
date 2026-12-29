@@ -19,8 +19,23 @@ function validNote(note) {
 
 export function paired(result, deviceName) {
   if (!validId(result?.libraryId) || !validId(result.deviceId) || result.scope !== "mobile-demo"
+    || (result.access !== undefined && !["read", "append"].includes(result.access))
     || typeof result.token !== "string" || !/^[\w-]{43}$/.test(result.token)) throw Error("protocol");
-  return { libraryId: result.libraryId, deviceId: result.deviceId, token: result.token, deviceName, cursor: 0 };
+  return { libraryId: result.libraryId, deviceId: result.deviceId, token: result.token, deviceName,
+    access: result.access ?? "append", cursor: 0 };
+}
+
+// A single invitation is copied out-of-band. Never load or navigate to its URL.
+export function invitation(text) {
+  const [origin, pin, code, extra] = text.trim().split("|");
+  if (extra !== undefined || !/^[0-9a-f]{64}$/.test(pin ?? "") || !/^[\w-]{24}$/.test(code ?? ""))
+    throw Error("invalidInvitation");
+  let url;
+  try { url = new URL(origin); } catch { throw Error("invalidInvitation"); }
+  if (url.origin !== origin || url.protocol !== "https:" || url.port === "0" ||
+    !/^(?:127\.0\.0\.1|(?:10\.\d+|192\.168|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.\d+\.\d+)$/.test(url.hostname))
+    throw Error("invalidInvitation");
+  return { origin, pin, code };
 }
 
 export function matches(note, query) {
@@ -29,7 +44,7 @@ export function matches(note, query) {
 }
 
 export function canSend(note, peer) {
-  return !!peer && !!note?.local && !note.sent && (!note.libraryId || note.libraryId === peer.libraryId);
+  return !!peer && peer.access !== "read" && !!note?.local && !note.sent && (!note.libraryId || note.libraryId === peer.libraryId);
 }
 
 export function checkPeer(state, expected) {

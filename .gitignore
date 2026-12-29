@@ -6,6 +6,10 @@ target/
 /artifacts/
 /release/
 /apps/desktop/src-tauri/gen/
+/apps/mobile/src-tauri/gen/
+*.apk
+*.aab
+*.idsig
 *.tsbuildinfo
 __pycache__/
 *.py[cod]

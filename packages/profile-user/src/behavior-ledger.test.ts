@@ -79,6 +79,114 @@ test("courtesy and punctuation changes do not manufacture a third independent as
   assert.ok(b.memory.seen.every(id => migrated.memory.seen.includes(id)));
 });
 
+test("position changes preserve the task, its field and the independence of three decisions",async t=>{
+  const {turn}=setup(t);
+  const first = await turn(undefined,0,"按交付日期进行分组。请帮我整理园艺订单。");
+  const second = await turn(first.memory,1,"整理生鲜订单，按交付日期进行分组，方便我核查进度。");
+  assert.deepEqual([...first.drafts,...second.drafts],[]);
+  for (const change of [
+    "整理园艺订单，按交付日期进行分组。",
+    "按交付日期进行分组；请整理百元以上的订单。",
+    "按发货日期进行分组，整理器材订单。",
+    "按交付日期进行分组，整理器材订单，方便我只看最近一周的情况。",
+    "按交付日期进行分组，再整理器材订单。",
+  ]) assert.deepEqual((await turn(second.memory,2,change)).drafts,[],change);
+  const third = await turn(second.memory,2,"谢谢；整理器材订单，按交付日期进行分组。");
+  assert.deepEqual(third.drafts.map(d=>d.value),["整理订单时，按交付日期进行分组。"]);
+  const a = await turn(undefined,0,"Group by expected arrival date. Organize spring deliveries.");
+  const b = await turn(a.memory,1,"Organize fall deliveries, group by expected arrival date, so that I can check progress.");
+  for (const field of ["expected departure date","expected arrival time"]) {
+    assert.deepEqual((await turn(b.memory,2,"Organize summer deliveries, group by "+field+".")).drafts,[]);
+  }
+  const c = await turn(b.memory,2,"Organize summer deliveries, group by expected arrival date.");
+  assert.deepEqual(c.drafts.map(d=>d.value),["When asked to organize delivery, group by expected arrival date."]);
+});
+
+test("three related requests with different action words preserve the order and common task, not the source material", async t => {
+  const { turn } = setup(t);
+  const first = await turn(undefined, 0, "起草木工简报，首先写进展，然后列问题。");
+  const second = await turn(first.memory, 1, "请帮我写制衣简报，先写进展再列问题。");
+  assert.deepEqual([...first.drafts, ...second.drafts], []);
+  const copy = JSON.stringify(second.memory);
+  assert.doesNotMatch(copy, /简报|进展|问题|制衣|起草|木工/);
+  for (const other of ["撰写制衣简报，先写进展再列问题。","撰写木工简报，先写进展再列问题。",
+      "撰写旅行游记，先写进展再列问题。","撰写木雕简报，先列问题再写进展。",
+      "撰写木雕简报，先写进展再列三个问题。","撰写木雕简报，先写进展再列问题，附上报价。",
+      "撰写木雕简报，先写进展再列问题，仅限本轮。","撰写木雕简报，先写进展再列问题，客户要求的。"]) {
+    assert.deepEqual((await turn(JSON.parse(copy), 2, other)).drafts, [], other);
+  }
+  const third = await turn(JSON.parse(copy), 2, "撰写陶艺简报，先写进展再列问题。");
+  assert.deepEqual(third.drafts.map(d => [d.label,d.value,d.observation_count]),
+    [["撰写简报","撰写简报时，先写进展再列问题。",3]]);
+  const changed = await turn(JSON.parse(copy), 2, "撰写制鞋简报，先列问题再写进展。");
+  assert.deepEqual((await turn(changed.memory, 3, "起草陶艺简报，先写进展再列问题。")).drafts, []);
+});
+
+test("a portable operation can change the type of material but not method, direction, or operation", async t => {
+  const { turn } = setup(t);
+  const first = await turn(undefined, 0, "比较金属支架，先算成本再看寿命。");
+  const second = await turn(first.memory, 1, "对比新型轮胎，先算成本再看寿命。");
+  for (const text of ["出售新款手表，先算成本再看寿命。","比较新型轮胎，先算成本再看寿命。",
+      "设计新款手表，先算成本再看寿命。","对照电动工具，先看寿命再算成本。"]) {
+    assert.deepEqual((await turn(second.memory, 2, text)).drafts, [], text);
+  }
+  const final = await turn(second.memory, 2, "比较电动工具，先算成本再看寿命。");
+  assert.equal(final.drafts[0]?.value,"比较时，先算成本再看寿命。");
+  assert.equal(final.drafts[0]?.label,"比较 · 步骤顺序");
+  assert.match(final.drafts[0]!.excerpt!, /不同材料/);
+});
+
+test("semantic witnesses cannot count a repeated object under a different verb", async t => {
+  const { turn } = setup(t);
+  const one = await turn(undefined, 0, "请设计秋季活动单，单独列出交通费用。");
+  const two = await turn(one.memory, 1, "帮我编制冬季活动单，附上单独的交通费用。");
+  assert.deepEqual((await turn(two.memory, 2, "制作秋季活动单，分别列明交通费用。")).drafts, []);
+});
+
+test("one scan and incremental scans agree on recipients, changed arguments, and an evidenced sequence", async t => {
+  const { turn } = setup(t);
+  const run = (texts: string[]) => reviewHistory(texts.map((text, i) => ({
+    session_id:"chat-" + i, title:"", turns:[{role:"user" as const, text, created_at:new Date(start+i*day).toISOString()}],
+  })),{ now:start+4*day, mode:"deep", model, behaviorEmbedding:()=>endpoint });
+  const routine = ["起草木工简报，首先写进展，然后列问题。","请帮我写制衣简报，先写进展再列问题。","撰写陶艺简报，先写进展再列问题。"];
+  const first = await run(routine);
+  assert.equal(first.usage.requests, 1);
+  assert.deepEqual(first.drafts.map(d=>d.value), ["撰写简报时，先写进展再列问题。"]);
+  for (const rows of [
+    ["整理航线名单，按覆盖人数排序。","整理投放建议，按覆盖人数排序。","整理活动时间，按覆盖人数排序。"],
+    ["整理木工档案，保留地点和交通费用。","整理制衣记录，保留地点和交通费用。","整理春季简报，保留地点和交通费用。"],
+    ["写给同学的通知，先说地点再列费用。","写给老师的通知，先说地点再列费用。","写给家长的通知，先说地点再列费用。"],
+    ["Draft a note for parents, keep the departure time.","Write a note for guests, keep the departure time.",
+      "Compose a note for teachers, keep the departure time."],
+    ["写初春的通知，保留地点和交通费用。","撰写残冬的通知，保留地点和交通费用。","撰写年后的通知，保留地点和交通方法。"],
+    ["Draft a summer bulletin, keep the departure time.","Write a fall bulletin, keep the departure time.",
+      "Compose a spring bulletin, keep the departure date."],
+    ["起草木工简报，首先写进展，然后列问题。","撰写制衣简报，先写进展再列问题。","写陶艺简报，先列问题再写进展。"],
+    ["起草木工简报，首先写进展，然后列问题。","撰写制衣简报，先写进展再列问题。","写木工简报，先写进展再列问题。"],
+  ]) {
+    assert.deepEqual((await run(rows)).drafts, [], rows.join(" "));
+    const one = await turn(undefined, 0, rows[0]);
+    const two = await turn(one.memory, 1, rows[1]);
+    const three = await turn(two.memory, 2, rows[2]);
+    assert.deepEqual([...one.drafts,...two.drafts,...three.drafts], [], rows.join(" "));
+  }
+});
+
+test("an unrelated subject cannot dilute a precise pattern and distant opposite evidence still invalidates it", async t => {
+  const { turn, state } = setup(t);
+  const one = await turn(undefined, 0, choices[0], undefined, 0);
+  const two = await turn(one.memory, 1, choices[1], undefined, 1);
+  const other = await turn(two.memory, 2, "整理培训资料，按交付日期分组。", undefined, 2);
+  assert.deepEqual(other.drafts, []);
+  const named = await turn(other.memory, 3, choices[2], undefined, 3);
+  assert.equal(named.drafts[0]?.label, "整理订单");
+  assert.equal(named.drafts[0]?.observation_count, 3);
+  state.opposite = true;
+  const correction = await turn(two.memory, 2, "整理电器订单，不要按交付日期分组。", undefined, 2);
+  state.opposite = false;
+  assert.deepEqual((await turn(correction.memory, 3, choices[2], undefined, 3)).drafts, []);
+});
+
 test("distinct wording requires a shared method, not just high topic similarity", async t => {
   const { turn } = setup(t);
   const one = await turn(undefined, 0, "请设计秋季活动单，单独列出交通费用。");

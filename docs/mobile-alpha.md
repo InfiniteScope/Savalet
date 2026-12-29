@@ -1,4 +1,6 @@
-# Savalet 移动端 Alpha
+# Savalet 移动端 Alpha 浏览器试用
+
+安装手机测试包请看 [Android 版](mobile-android.md)。两版共用界面，配对凭据与笔记各自保存。下文专指浏览器演示版。
 
 同一个仓库，独立的 [手机界面](../apps/mobile/public/) 和 [电脑配对服务](../apps/mobile-peer/)。这版用可添加到主屏幕的 Web 应用验证手机操作，桌面安装包和常驻服务保持原状。**只放合成笔记**。电脑端使用独立测试库，手机没有原知识库、画像、工具、终端或任意文件访问入口。
 
@@ -35,7 +37,7 @@ pnpm mobile:alpha
 
 同仓便于同一项改动一起验证协议、权限、界面和回归测试。手机界面只依赖浏览器标准接口，不导入桌面控制台或桌面 Tauri 权限。界面使用三个带文字标签的固定入口，采集操作独立于导航，参考 [Apple 标签栏](https://developer.apple.com/design/human-interface-guidelines/tab-bars/) 和 [Android 紧凑导航](https://developer.android.com/develop/ui/compose/components/navigation-bar)。本机先保存、后同步的流程参考开源笔记应用 [Joplin 的同步设计](https://joplinapp.org/help/dev/spec/sync/)，这里的上传均由用户显式发起。
 
-暂不同时维护 SwiftUI 和 Compose 两套界面。下一步可在 `apps/mobile` 内独立创建 Tauri 2 宿主，将静态界面随包发布。把当前同源请求、存储和授权迁到受限的 Rust 接口，凭据留在宿主侧。系统分享、文件选择和安全存储用 [Tauri 的 Swift 与 Kotlin 插件](https://v2.tauri.app/develop/plugins/develop-mobile/)，参考 [Apple Keychain](https://developer.apple.com/documentation/security/keychain-services) 和 [Android Keystore](https://developer.android.com/privacy-and-security/keystore)。不加载带有原生调用权限的远程页面。接入真实资料前需单独完成主机确认、范围授权、密钥保护、加密通道及可选离线副本。
+Android 使用独立的 [Tauri 2 宿主](../apps/mobile/src-tauri/)，将界面随包发布。Rust 仅开放配对、收发和撤销相关操作，Kotlin 负责 Android 的系统密钥与传输。iOS 尚无原生包。
 
 在目标手机上比较冷启动、搜索响应、长列表滚动、输入法遮挡、后台续传、内存与电量。若主要瓶颈在检索，优先把本机扫描换成有索引的查询。若经调优后问题仍集中在 WebView 的输入、无障碍或滚动，再用同一批资料和操作对照原生界面。当前没有真机性能证据支持双端重写。
 

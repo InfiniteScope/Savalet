@@ -45,6 +45,22 @@ test("object identities survive a restart as digests only and follow the source 
   assert.doesNotMatch(readFileSync(file, "utf8"), /private draft/);
 });
 
+test("a generalized choice survives only with a grounded object in the same grant", t => {
+  const {start, file, initial} = fixture(t);
+  const objectDigest = historyDigest("private draft"), equivalent = historyDigest("bounded method"), phrase = historyDigest("private clause");
+  const save = (data: Partial<typeof vote> & {objectDigest?: string; equivalent?: string; phrase?: string; supportOnly?: true}) =>
+    start().save("codex", epoch, {...cursor, behavior:[{...vote, ...data}]}, initial);
+  save({objectDigest,equivalent,phrase});
+  assert.equal(start().load("codex", epoch, initial).behavior?.[0]?.equivalent, equivalent);
+  assert.equal(start().load("codex", epoch, initial).behavior?.[0]?.phrase, phrase);
+  assert.equal(start().load("codex", epoch, {...initial,id:historyDigest("new grant")}).behavior?.length ?? 0, 0);
+  for (const data of [{equivalent}, {objectDigest,equivalent:"raw method"}, {objectDigest,equivalent,supportOnly:true as const},
+    {phrase}, {objectDigest,phrase:"raw method"}, {objectDigest,phrase,supportOnly:true as const}]) {
+    save(data);
+    assert.doesNotMatch(readFileSync(file,"utf8"), /raw method|equivalent|phrase/);
+  }
+});
+
 test("a pending vector ticket cannot outlive the original turn, source grant or model binding", t => {
   const { start, file, initial } = fixture(t);
   const pendingBehavior = [{id:proof,at:now}];

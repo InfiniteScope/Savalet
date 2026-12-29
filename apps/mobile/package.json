@@ -4,6 +4,7 @@
   "type": "module",
   "license": "Apache-2.0",
   "scripts": {
+    "build:android": "pwsh -NoProfile -File ../../scripts/android/package.ps1",
     "test": "node ../../scripts/run-check.mjs node --test tests/library.test.mjs"
   }
 }

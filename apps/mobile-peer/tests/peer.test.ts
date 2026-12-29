@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { readFileSync, unlinkSync } from "node:fs";
 import { createServer, request } from "node:http";
+import { createServer as tlsServer, request as postTls } from "node:https";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -11,10 +12,135 @@ import { fileURLToPath } from "node:url";
 import { artifactDirectory } from "../../../scripts/artifacts.mjs";
 import { mobileHandler } from "../http.ts";
 import { openLibrary } from "../library.ts";
+import { checkHost, ephemeralIdentity, ownerApproval } from "../secure.ts";
+import { excerptApproval } from "../excerpt.ts";
 
 const entry = (id: string) => ({ id, text: "示例 " + id, createdAt: "2026-01-01T00:00:00.000Z" });
 const empty = { cursor: 0, changes: [] };
 const auth = (token: string) => "Bearer " + token;
+
+test("desktop excerpts require explicit, fresh approval of the same authorized version", async () => {
+  let clock = 0;
+  let version = "a";
+  let frozen = false;
+  const saved: string[] = [];
+  const run = excerptApproval("private", text => String(saved.push(text)), async (ws, query) => {
+    assert.equal(ws, "private");
+    if (frozen) throw new Error("unavailable");
+    return { source: version, text: query };
+  }, () => clock);
+  const preview = async () => {
+    const message = await run("find", "sample");
+    assert.match(message, /sample/);
+    return /share (\d+)/.exec(message)![1]!;
+  };
+  const old = await preview();
+  version = "b";
+  await run("share", old);
+  const newer = await preview();
+  frozen = true;
+  await run("share", newer);
+  frozen = false;
+  const expired = await preview();
+  clock += 60_001;
+  await run("share", expired);
+  const discarded = await preview();
+  await run("discard", "");
+  await run("share", discarded);
+  assert.deepEqual(saved, []);
+  const id = await preview();
+  await run("share", id);
+  await run("share", id);
+  assert.deepEqual(saved, ["sample"]);
+});
+
+test("discard prevents a delayed authorization check from publishing", async () => {
+  const saved: string[] = [];
+  const run = excerptApproval("private", text => String(saved.push(text)),
+    async () => ({ source: "version", text: "test" }));
+  const id = /share (\d+)/.exec(await run("find", "test"))![1]!;
+  await Promise.all([run("share", id), run("discard", "")]);
+  assert.deepEqual(saved, []);
+});
+
+test("owner grants are per device and read-only sync rejects entire writes", t => {
+  const db = openLibrary();
+  t.after(db.close);
+  const grant = (access: "read" | "append") => auth(db.pair({ code: db.issueCode(), deviceName: "phone" }, access).token);
+  const reader = grant("read"), writer = grant("append");
+  assert.throws(() => db.sync({ cursor: 0, changes: [entry("x")] }, reader), /read_only/);
+  assert.throws(() => db.sync({ ...empty, access: "append" }, reader), /invalid_request/);
+  assert.equal(db.list().length, 0);
+  db.sync({ cursor: 0, changes: [entry("b")] }, writer);
+  assert.equal(db.sync(empty, reader).changes[0]?.id, "b");
+  db.revoke({}, reader);
+  assert.throws(() => db.sync(empty, reader), /unauthorized/);
+  assert.equal(db.sync(empty, writer).cursor, 1);
+});
+
+test("native TLS pairing awaits explicit approval, rechecks rotated codes and rejects browser access",
+  { timeout: 15_000, skip: !process.env.SAVALET_TEST_TLS && "opt in with SAVALET_TEST_TLS=1 and OpenSSL installed" }, async t => {
+    const host = "127.0.0.1";
+    for (const bad of ["0.0.0.0", "8.8.8.8", "127.0.0.1:2000", "::", "localhost"])
+      assert.throws(() => checkHost(bad));
+    const db = openLibrary();
+    const { cert, key, pin } = ephemeralIdentity(host);
+    assert.match(pin, /^[a-f0-9]{64}$/);
+    let onPrompt: (value: string) => void;
+    const gate = ownerApproval(line => onPrompt(/allow (\d{6})/.exec(line)![1]!), 1500);
+    let origin = "";
+    const server = tlsServer({ cert, key }, mobileHandler(db, () => origin, gate.approve));
+    t.after(() => {
+      gate.cancel();
+      server.close();
+      server.closeAllConnections();
+      db.close();
+    });
+    server.listen(0, host);
+    await once(server, "listening");
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    origin = "https://" + host + ":" + address.port;
+    const invite = () => ({ deviceName: "same name", code: db.issueCode() });
+    const post = (body: unknown, headers = {}) => new Promise<{status: number; access?: string}>((resolve, reject) => {
+      const req = postTls(origin + "/api/mobile/pair", {
+        method: "POST", ca: cert, agent: false, headers: { "Content-Type": "application/json", ...headers },
+      }, res => {
+        let content = "";
+        res.setEncoding("utf8").on("data", chunk => { content += chunk; });
+        res.on("end", () => resolve({ status: res.statusCode!, access: JSON.parse(content).access }));
+      });
+      req.on("error", reject);
+      req.end(JSON.stringify(body));
+    });
+    const start = async () => {
+      const prompt = new Promise<string>(resolve => { onPrompt = resolve; });
+      const body = invite();
+      const result = post(body);
+      return { id: await prompt, body, result };
+    };
+    assert.equal((await post(invite(), { Origin: origin })).status, 403);
+    assert.equal((await post({ ...invite(), access: "append" })).status, 400);
+    const first = await start();
+    assert.equal(db.devices().length, 0);
+    assert.equal((await post(first.body)).status, 409);
+    assert.equal(gate.answer("allow", first.id + " admin"), false);
+    db.issueCode();
+    gate.answer("allow", first.id);
+    assert.equal((await first.result).status, 401);
+    const denied = await start();
+    gate.answer("deny", denied.id);
+    assert.equal((await denied.result).status, 403);
+    const expired = await start();
+    assert.equal((await expired.result).status, 403);
+    assert.equal(db.devices().length, 0);
+    for (const access of ["read", "append"]) {
+      const item = await start();
+      assert.ok(gate.answer("allow", item.id + (access === "append" ? " append" : "")));
+      assert.deepEqual(await item.result, { status: 200, access });
+      assert.equal((await post(item.body)).status, 401);
+    }
+  });
 
 test("pair codes are replaceable, short lived and single use; devices expire and revoke independently", t => {
   let now = 0;
@@ -189,8 +315,14 @@ test("desktop exchanges one explicit Markdown sample and blocks arbitrary paths"
   const command = (value: string) => child.stdin.write(value + "\n");
   const exited = once(child, "exit");
   t.after(async () => {
-    child.stdin.end("quit\n");
-    assert.equal((await exited)[0], 0);
+    command("quit");
+    const timer = setTimeout(() => child.kill(), 5000);
+    try {
+      assert.equal((await exited)[0], 0, "quit should not require closing the input pipe");
+    } finally {
+      clearTimeout(timer);
+      child.stdin.end();
+    }
   });
   const url = (await read()).split(" ").at(-1)!;
   const code = (await read()).split(" ").at(-1);

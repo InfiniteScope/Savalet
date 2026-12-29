@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { MobileLibrary } from "./library.ts";
+import type { Access } from "./library.ts";
 import { PeerError } from "./library.ts";
 
 const MAX_BODY = 1024 * 1024;
@@ -31,7 +32,9 @@ async function jsonBody(req: IncomingMessage) {
   }
 }
 
-export function mobileHandler(library: MobileLibrary, origin: () => string) {
+export type Approval = (device: string, response: ServerResponse) => Promise<Access>;
+
+export function mobileHandler(library: MobileLibrary, origin: () => string, approve?: Approval) {
   return async (req: IncomingMessage, res: ServerResponse) => {
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Content-Security-Policy", "default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
@@ -43,9 +46,10 @@ export function mobileHandler(library: MobileLibrary, origin: () => string) {
       const expected = new URL(origin());
       // Match the externally configured origin exactly. Never infer it from forwarding headers.
       const { host, origin: source, "sec-fetch-site": site } = req.headers;
+      if (approve && (source !== undefined || site !== undefined)) throw new PeerError(403, "forbidden");
       if (host !== expected.host || (source !== undefined && source !== expected.origin)) throw new PeerError(403, "forbidden");
       const type = assets.get(url);
-      if (type && req.method === "GET") {
+      if (!approve && type && req.method === "GET") {
         const asset = url === "/icon.svg" ? "../../assets/brand/savalet-icon-light.svg" : "../mobile/public" + url;
         const data = await readFile(new URL(asset, import.meta.url));
         res.writeHead(200, { "Content-Type": type }).end(data);
@@ -57,7 +61,12 @@ export function mobileHandler(library: MobileLibrary, origin: () => string) {
       if (url !== "/api/mobile/pair") library.authenticate(auth);
       const body = await jsonBody(req);
       // Each privileged transaction rechecks the credential after the async body read.
-      const result = url === "/api/mobile/pair" ? library.pair(body)
+      let permission: Access = "append";
+      if (approve && url === "/api/mobile/pair") {
+        permission = await approve(library.validateInvite(body), res);
+        if (res.destroyed) throw new PeerError(403, "denied");
+      }
+      const result = url === "/api/mobile/pair" ? library.pair(body, permission)
         : url === "/api/mobile/sync" ? library.sync(body, auth) : library.revoke(body, auth);
       res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(result));
     } catch (error) {

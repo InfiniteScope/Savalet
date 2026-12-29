@@ -1,12 +1,34 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { applyPage, canSend, forget, matches, noteFrom, paired, prepare } from "../public/library.js";
+import { applyPage, canSend, forget, invitation, matches, noteFrom, paired, prepare } from "../public/library.js";
 
 function session() {
   const peer = paired({ deviceId: "alpha", libraryId: "demo", scope: "mobile-demo", token: "x".repeat(43) }, "Test");
   const local = noteFrom("Alpha\n手写笔记");
   return { peer, local, state: { peer, notes: new Map([[local.id, local]]) } };
 }
+
+test("an invitation is a private origin, exact fingerprint and code, never a URL to navigate to", () => {
+  const pin = "a1".repeat(32), code = "B".repeat(24);
+  for (const origin of ["https://192.168.0.11:8789", "https://100.64.0.1", "https://127.0.0.1:4430"]) {
+    assert.deepEqual(invitation([origin, pin, code].join("|")), { origin, pin, code });
+  }
+  for (const host of ["https://17.0.0.1", "http://192.168.0.11:8789", "https://100.128.0.1", "https://127.1",
+    "https://user@10.0.2.1", "https://10.0.0.1/a", "https://10.0.0.1:0", "https://10.0.0.1.test"]) {
+    assert.throws(() => invitation([host, pin, code].join("|")), /invalidInvitation/);
+  }
+  for (const tail of ["bad|" + code, pin + "|short", pin + "|" + code + "|another"])
+    assert.throws(() => invitation("https://127.0.0.1|" + tail), /invalidInvitation/);
+});
+
+test("read-only grants cannot bind even a new local note to an upload", () => {
+  const { peer, local, state } = session();
+  peer.access = "read";
+  assert.equal(canSend(local, peer), false);
+  assert.throws(() => prepare(state, peer, [local.id]), /changed/);
+  assert.equal(state.notes.get(local.id).libraryId, undefined);
+  assert.throws(() => paired({ ...peer, scope: "mobile-demo", access: "admin" }, "A"), /protocol/);
+});
 
 test("plain text only, Unicode-safe search and consistent limits", () => {
   assert.equal(matches(noteFrom("Ａlpha\n手写笔记📚"), " 笔记  aLPhA "), true);
