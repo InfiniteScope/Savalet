@@ -72,6 +72,24 @@ export function requestsLocalLookup(text: string): boolean {
   return intentText(text).split(CLAUSE).some(part => LOCAL_SOURCE.test(part) && !cancelled(part, LOCAL_SOURCE));
 }
 
+/** High precision subset for reviewing a Work answer, never an authorization
+ * decision. Only an explicit request to use local material qualifies. Avoid
+ * interpreting examples, optional searches or pasted instructions as tasks. */
+export function requestsLocalEvidence(message: string): boolean {
+  const text = message.normalize("NFKC").trim();
+  if (declinesLocalLookup(text) || /(?:不要|不用|不必|无需|禁止|取消|跳过|不查|不再|不准|不允许|(?<!分)别[去查搜用]|先不|如果|假如|仅当|示例|举例|例如|翻译|改写|润色|复述|假设|提示词|演示|命令|配置|教程|怎么用|能否访问|如何使用|联网|上网|附件|下文|以下是)|\b(?:not|don['’]t|never|no|without|avoid|skip|unless|if|example|translate|rewrite|rephrase|prompt|configure|attachment|web|instead|how to)\b|https?:|[<>]|```/iu.test(text)) return false;
+  const task = text.split(/[\n。!?！？]/u, 1)[0]?.trim() ?? "";
+  if (/\b(?:dsh|mcp|plugin|skill)\b|插件|工具|技能|指南|(?:创建|搭建|设置|导出|管理)(?:一个|新)?知识库|知识库(?:是什么意思|是什么|如何|怎么)|或(?:者)?|二选一|\b(?:or|either)\b/iu.test(task)) return false;
+  if (/^(?:please\s+)?(?:search|check|use|using|from|consult|look (?:in|through)|according to|based on)\s+(?:(?:the|my|our|local|saved|private|indexed)\s+){0,3}(?:knowledge base|(?:my|our|local|saved|private|indexed) (?:files|notes|documents|records))\b/iu.test(task)) return true;
+  const lead = task.replace(/^(?:请问|请|麻烦你?|帮我|给我|能不能|能否|你能|可以|一下|仅|只|再|先|\s)+/u, "");
+  const request = lead.replace(/^(?:根据|依据|参考|按照?|结合|基于|通过|使用|查阅|查看|查找|查查|查询|检索|搜索|搜搜|翻翻|查|搜|从|在|用|阅读|读取|解释|介绍)(?:一下|下)?\s*/u, "");
+  const library = /^(?:我的?|本机|本地|个人|我们的)?(?:知识库|资料库)/u.test(request);
+  // Describe provenance rather than building a taxonomy of subjects.
+  const owned = /^(?:(?:我(?:们)?|之前)[\p{L}\d]{0,10}的|本地的?)[\p{L}\d]{0,8}(?:文档|资料|文件|笔记|记录|材料|手册|日记)/u.test(request);
+  const saved = /^我(?:们)?(?:已|曾|之前|最近)?(?:收集|收藏|整理|保存|记下|写下|记录|存|留存|归档|导入)(?:过)?的[\p{L}\d]{1,10}(?:里|中|内|记载|提到|，|,|怎样|如何|怎么|什么|讲|说|解释|有没有)/u.test(request);
+  return (library || owned || saved) && (request !== lead || /(?:里|中|内|包含|记载|写了|有没有|怎么|怎样|如何|什么|哪|是否)/u.test(task));
+}
+
 // A follow-up may refer to a private conversation. Only synthesize queries
 // from a small public vocabulary, never concatenate prior turns into a search.
 export function publicSearchTopics(ctx: RequestContext): string[] | undefined {

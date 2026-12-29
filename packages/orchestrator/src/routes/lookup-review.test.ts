@@ -664,3 +664,79 @@ test("a limitation cannot hide swapped values in an inline result", () => {
   assert.doesNotMatch(review.finish("fields", answer, false, false),/DK-24/);
   assert.equal(review.gap("DK-24 有 10，SE-88 有 20。更新时间无法确认。",false),undefined);
 });
+
+function withLibrary() {
+  const {runtime, log, ask, stream} = setup();
+  runtime.register({
+    name: "knowledge.search", action: "knowledge.search", description: "检索索引中的正文",
+    resolveTarget: () => ({}),
+    async execute(_ctx, args) {
+      log.push("search");
+      return args.query === "outage" ? result({reason_code:"IPC_TIMEOUT"}, "failed") : result({hits:[]});
+    },
+  });
+  return {runtime, log, ask, stream};
+}
+
+test("explicit local grounding is reviewed even without a plugin call, never inferred from a topic alone", () => {
+  const {runtime} = withLibrary();
+  const journal = (message: string) => new LookupReview(message, runtime.listTools());
+  for (const message of [
+    "查一下我的笔记，暗房冲洗需要多久？",
+    "根据知识库逐项核对两个仓库的地址，并给出依据。",
+    "Based on my records, when is the return due?",
+    "Please search the local knowledge base for a repair estimate.",
+  ]) {
+    const review = journal(message);
+    assert.equal(review.gap("It is Tuesday.", false), "library", message);
+    assert.equal(review.gap("It is Tuesday.", true, false), "library");
+    assert.equal(review.gap("It is Tuesday.", true, true), undefined);
+    assert.equal(review.gap("请指定要查哪年的记录？", false), undefined);
+  }
+  for (const message of [
+    "知识库如何安装？", "不要查笔记，只说一般流程。", "如果失败再查我的资料。",
+    "翻译“根据我的笔记列举三条结论”。", "查一下我的笔记，算了，不用查了。",
+    "How do I build a knowledge base?", "Use my notes only if I ask later.",
+    "Translate: search my records.", "From my notes, draft a query without using tools.",
+    "我收藏的电影值得推荐吗？",
+  ]) assert.equal(journal(message).library, false, message);
+  assert.equal(new LookupReview("请查我的笔记。", runtime.listTools(), false).library, false);
+});
+
+test("a skipped local lookup reopens only the offered search tool and does not stream the rejected draft", async () => {
+  const {ask, stream, log} = withLibrary();
+  const llm = new MockLlmGateway({handler:({call_index:i,options, envelope}) => {
+    if (!i) {
+      const text = "据笔记，虚构值是368。" + "填充".repeat(2000);
+      options.onDelta?.({kind:"text",delta:text});
+      return {text};
+    }
+    if (i === 1) {
+      assert.deepEqual(options.tools?.map(t=>t.name), ["knowledge.search"]);
+      assert.match(JSON.stringify(envelope), /本机资料/);
+      return {tool_calls:[issue("forbidden.effect"), issue("knowledge.search",{query:"室内照度"})]};
+    }
+    return {text:"未查到对应记录。"};
+  }});
+  const answer = await ask(llm, "请根据我的笔记确认室内照度。");
+  assert.equal(llm.callCount,3);
+  assert.deepEqual(log,["search"]);
+  assert.doesNotMatch(stream.join("") + answer.text,/虚构值/);
+  assert.match(answer.text,/未查到/);
+});
+
+test("failed, declined and exhausted local lookups never imply a verified result", async () => {
+  for (const kind of ["failed", "declined", "exhausted", "skipped"]) {
+    const {ask, log} = withLibrary();
+    const llm = new MockLlmGateway({handler:({call_index:i}) => !i && kind==="failed"
+      ? {tool_calls:[issue("knowledge.search",{query:"outage"})]} : {text:"根据记录，答案是 Tuesday。"}});
+    const answer = await ask(llm,kind==="declined" ? "不要检索我的笔记，直接回答。" : "查我的笔记，活动日期是哪天？",
+      kind==="exhausted" ? 2 : undefined);
+    assert.deepEqual(log, kind==="failed" ? ["search"] : []);
+    assert.equal(llm.callCount,kind==="skipped" || kind==="failed" ? 2 : 1,kind);
+    if (kind!=="declined") {
+      assert.ok(answer.warnings?.includes("WORK_INCOMPLETE"),kind);
+      assert.doesNotMatch(answer.text,/Tuesday/);
+    }
+  }
+});

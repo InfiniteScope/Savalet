@@ -4,6 +4,7 @@ import type { ToolDescriptor } from "@savalet/tool-runtime";
 import { receiptParts, requestedValues, typedValues } from "./lookup-receipt.ts";
 import { DeliveryFormat } from "./delivery-format.ts";
 import { LookupBindings } from "./lookup-bindings.ts";
+import { requestsLocalEvidence } from "../web-intent.ts";
 
 const reading = new Set(["catalog.read", "index.read", "knowledge.search", "knowledge.slice",
   "annotation.read", "dsh.search", "skill.read", "mcp.read", "mcp.discover"]);
@@ -29,13 +30,14 @@ function identifiers(text: string) {
   return new Set(normalize(text).match(codes) ?? []);
 }
 
-export type LookupGap = "items" | "source" | "empty" | "description" | "fields" | "answer" | "format";
+export type LookupGap = "library" | "items" | "source" | "empty" | "description" | "fields" | "answer" | "format";
 
 export function answerReviewOnly(gap: LookupGap) {
   return gap === "fields" || gap === "answer" || gap === "format";
 }
 
 export function correctionHint(gap: LookupGap) {
+  if (gap === "library") return "上一份草稿没有取得所需的本机资料。请用本轮提供的原生工具调用查证，正文中的调用示例不会执行。";
   if (gap === "format") return "刚才的草稿可能缺少用户要求的格式。沿用已核实的内容，只调整答复，不执行操作。";
   if (gap === "fields") return "按用户指定的字段逐项对照已有回执，刚才的答复可能遗漏或写错了原始编号、数值或时间。只写相关且可核实的值，冲突或缺失要说明。";
   if (gap === "answer") return "请直接回答用户点名的事项，逐项核对已有工具结果。不要只说已完成。";
@@ -52,6 +54,9 @@ export class LookupReview {
   private readonly readers = new Set<string>();
   private readonly extensions = new Set<string>();
   private readonly required = new Set<string>();
+  readonly library: boolean;
+  private libraryAttempted = false;
+  private libraryFailed = false;
   private readonly attempted = new Set<string>();
   private readonly read = new Set<string>();
   private readonly responses = new Set<string>();
@@ -84,7 +89,9 @@ export class LookupReview {
   private retriedAnswer = false;
   private answerHint = "";
 
-  constructor(message: string, tools: readonly ToolDescriptor[]) {
+  constructor(message: string, tools: readonly ToolDescriptor[], allowLibrary = true) {
+    this.library = allowLibrary && tools.some(t => t.name === "knowledge.search" && t.action === "knowledge.search") &&
+      requestsLocalEvidence(message);
     const request = this.request = normalize(message);
     this.bindings = new LookupBindings(message);
     this.repeatRequested = /再查|复查|重新|刷新|多次|[两二三四五\d]次|每隔|轮询|实时|连续|跟踪|监测|监控|变化|重试|反复|\b(?:twice|repeat\w*|refresh\w*|again|recheck\w*|monitor\w*|poll\w*|live|changes?|retry|times)\b/iu.test(request);
@@ -119,7 +126,7 @@ export class LookupReview {
     }
   }
 
-  get engaged() { return !!(this.required.size || this.checked || this.catalog); }
+  get engaged() { return !!(this.library || this.required.size || this.checked || this.catalog); }
   get count() { return this.responses.size; }
   get candidates() { return this.handles.size; }
   get verifying() { return this.retriedRead || this.retriedAnswer; }
@@ -203,6 +210,10 @@ export class LookupReview {
    * The caller may use it for progress and observation retention, never ACL. */
   note(call: ToolCall, result: ToolResult, wire?: string) {
     const name = call.tool_name;
+    if (this.library && (name === "knowledge.search" || name === "knowledge.slice")) {
+      this.libraryAttempted = true;
+      if (result.status !== "success") this.libraryFailed = true;
+    }
     if (!this.extensions.has(name)) return;
     const args = call.arguments;
     if (this.directory(call, result)) {
@@ -312,7 +323,7 @@ export class LookupReview {
     ].filter(Boolean).join("");
   }
 
-  gap(answer: string, otherSource: boolean): LookupGap | undefined {
+  gap(answer: string, otherSource: boolean, localEvidence = otherSource): LookupGap | undefined {
     if (!this.engaged) return;
     const text = normalize(answer);
     const limited = qualified.test(text);
@@ -320,6 +331,9 @@ export class LookupReview {
       text.split(/[。.！!?？;\n]/u).some(sentence => !qualified.test(sentence) &&
         [...identifiers(sentence)].some(id => !this.provided.has(id)));
     const clarification = /[?？]$/.test(text) || /请(?:先)?(?:指明|选择|指定|澄清)|\b(?:please specify|clarify|which one)\b/iu.test(text);
+    // A catalog, a web hit, or an unsupported claim of "nothing found"
+    // cannot stand in for a local read. Accept an honest empty result.
+    if (this.library && !localEvidence && !clarification && (!this.libraryAttempted || !limited)) return "library";
     // A disclaimer about one source cannot close a separate, unattempted
     // request. Never insist on a retry of a refusal or a failed target.
     if (!otherSource && !clarification && !this.unavailable.size) {
@@ -375,6 +389,7 @@ export class LookupReview {
   }
 
   retry(gap: LookupGap, hasAction: boolean) {
+    if (gap === "library" && this.libraryFailed) return false;
     const summarize = answerReviewOnly(gap);
     if (summarize ? this.retriedAnswer : (this.verifying || this.unavailable.size || !hasAction)) return false;
     this.retriedAnswer = summarize;
@@ -384,6 +399,11 @@ export class LookupReview {
   }
 
   finish(gap: LookupGap, text: string, english: boolean, otherSource: boolean) {
+    if (gap === "library") {
+      const note = english ? "I couldn't verify this against the requested local sources." :
+        "这次未能从指定的本机资料中核实答案。";
+      return otherSource || this.data ? text + "\n\n" + note : note;
+    }
     // Preserve a usable draft. WORK_INCOMPLETE is reported outside it.
     if (gap === "format") return text;
     if ((gap === "items" || gap === "fields") && !otherSource && this.bindings.check(text) === "swapped") {
