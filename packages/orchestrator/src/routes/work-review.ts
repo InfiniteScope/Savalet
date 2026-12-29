@@ -101,11 +101,49 @@ const COUNTS: Record<string, number> = {
   one:1, two:2, three:3, four:4, five:5, six:6, seven:7, eight:8, nine:9, ten:10,
 };
 
+// Never turn prose into a read target. Compare only explicit output lists
+// directly governed by an affirmative write, not inputs, examples or plans.
+function missingReceiptName(text:string, progress:WorkProgress) {
+  const normalize = (value:string) => {
+    const relative = value.replaceAll("\\","/").replace(/^(?:\.\/)+/,"");
+    return process.platform === "win32" ? relative.toLowerCase() : relative;
+  };
+  const paths = new Set([...progress.files.keys()].map(normalize));
+  const leaves = new Set([...paths].map(path=>path.split("/").at(-1)));
+  let fence = "";
+  for (const line of text.split(/\r?\n/)) {
+    const marker = line.trimStart().match(/^(?:\x60{3}|~~~)/)?.[0];
+    if (marker && (!fence || fence === marker)) { fence = fence ? "" : marker; continue; }
+    if (fence || /^\s*>/.test(line)) continue;
+    for (const clause of line.split(/[。！；;]|[.!]\s+/)) {
+      const output = clause.replace(/^\s*(?:[-+*]|\d+[.)])?\s*/, "").replace(/\*\*/g,"")
+        .match(/^(?:(?:我|本轮|本次)?已(?:经)?(?:成功|分别|按要求)?(?:创建|修改|保存|写入|生成|导出|更新|交付)(?:了|至|到)?(?:以下)?(?:文件)?|(?:I(?:['’]ve| have)?\s+)?(?:successfully\s+)?(?:created|modified|updated|wrote|written|saved|generated|exported)(?:\s+(?:to|the files?))?\b)\s*[:：]?\s*(.+)$/i);
+      if (!output || /[?？]/.test(output[1]!)) continue;
+      let rest = output[1]!;
+      while (rest) {
+        const item = rest.match(/^(?:[\x60“「"]([^\x60”」"\n]+)[\x60”」"]|([\p{L}\d._/\\-]+\.[a-zA-Z][\w-]*))(?=$|\.$|[\s,，、和及与]|已|并)/u);
+        if (!item) break;
+        const path = normalize(item[1] ?? item[2]!);
+        rest = rest.slice(item[0].length).trimStart();
+        if (/^(?:[a-z]+:|~?\/|\.\.\/)/i.test(path) || !/\.[a-zA-Z][\w-]*$/.test(path) ||
+            /^(?:的|中|里|内|下|作为|后|时|示例|模板|(?:as|to|in|inside|within|from the example)\b)/i.test(rest)) break;
+        if (!paths.has(path) && (path.includes("/") || !leaves.has(path))) return true;
+        const separator = rest.match(/^(?:[,，、]\s*)?(?:and\b|和|及|与|[,，、])\s*/i);
+        if (!separator) break;
+        rest = rest.slice(separator[0].length);
+      }
+    }
+  }
+  return false;
+}
+
 // Check explicit totals and direct "X was left unchanged" contradictions.
 // Several per-category counts need interpretation, so leave those alone.
 export function receiptConflict(text: string, progress: WorkProgress) {
   if (!progress.files.size) return false;
-  const plain = assertions(text,progress).replace(/[*\x60]/g, "");
+  const report = assertions(text,progress);
+  if (missingReceiptName(report,progress)) return true;
+  const plain = report.replace(/[*\x60]/g, "");
   const totals = [...plain.matchAll(/(?:修改|改动|修复|更新|创建|生成|写入|调整|处理|补齐|改)(?:了|的|这|那|全部|共|了这)?\s*(\d+|[一二两三四五六七八九十])\s*(?:个|份)?文件|\b(?:modified|updated|changed|wrote|created|patched|fixed) (?:all |the |only )?(\d+|one|two|three|four|five|six|seven|eight|nine|ten) files?\b/gi)];
   if (totals.length === 1) {
     const total = totals[0]!;
@@ -313,7 +351,7 @@ export function deliveryIssues(
     reasons.push("尚未观察到要求的测试修改。");
   }
   if (failed && claims) reasons.push("仍有文件写入失败，任务未完成。");
-  if (receiptConflict(text, progress)) reasons.push("以本轮回执核对，共写入 " + checks.length + " 个不同文件。");
+  if (receiptConflict(text, progress)) reasons.push("交付说明与回执不符。本轮确认写入 " + progress.receipts.size + " 个不同文件。");
   if (checks.includes("mismatch")) reasons.push("写入后复读内容与预期不符，请核对文件。");
   const office=unsupportedOfficeClaim(text,progress);
   if (office) reasons.push(office);

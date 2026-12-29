@@ -252,12 +252,14 @@ export function renderInstalledSkillMarkdown(
     "",
     "# Savalet 本地知识大脑协作技能",
     "",
-    "用户已允许本机知识库接入且 MCP 不可用时，可直接运行以下命令。仅授权偏好时不要查库。",
+    "有已连接的 MCP 时直接调用它，不要先列目录、读配置或启动终端。工具拒绝访问时停止，不换入口绕过限制。",
+    "如已挂载 MCP，参考以往样本、先前决定或资料时，即使用户未点名也先用 `savalet_brief`，按需使用 `savalet_get_outline` 和 `savalet_slice_evidence` 核对原文。其他解释、写作、编程任务先用 `savalet_get_user_profile` 查询任务偏好。本轮要求优先，用户拒绝时跳过，勿传密钥或原文。",
+    "换端继续任务时，若完整 MCP 已提供 `savalet_resume_task`，空参查可用目录，选定 workspace_id 查标题，再加 topic 读已采纳的摘要。先核实现状，重新检查授权。仅在用户要求记录决定或交接时，用 `savalet_propose_handoff` 提交摘要待审。",
+    "仅当已授权 prefs 单句建议工具，遇到本人平时的习惯、反复纠正或明确希望今后沿用的做法，本轮用 `savalet_propose_profile_draft` 提交一句本人原话待审。跳过引文、临时要求、隐私和用户拒绝记录的内容。",
+    "",
+    "仅在未接入 MCP、用户已允许本机知识库接入且当前环境允许执行命令时，才使用下面的 CLI。仅授权偏好时不要查库。",
     "",
     examples,
-    "",
-    "如已挂载 MCP，参考以往样本、先前决定或资料时，即使用户未点名也先用 `savalet_brief`，按需使用 `savalet_get_outline` 和 `savalet_slice_evidence` 核对原文。其他解释、写作、编程任务先用 `savalet_get_user_profile` 查询任务偏好。本轮要求优先，用户拒绝时跳过，勿传密钥或原文。",
-    "仅当已授权 prefs 单句建议工具，遇到本人平时的习惯、反复纠正或明确希望今后沿用的做法，本轮用 `savalet_propose_profile_draft` 提交一句本人原话待审。跳过引文、临时要求、隐私和用户拒绝记录的内容。",
     "",
   ].join("\n");
 }

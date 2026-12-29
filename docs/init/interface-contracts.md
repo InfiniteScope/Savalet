@@ -593,6 +593,29 @@ rendered_markdown: "可直接注入宿主 Agent 上下文的精炼 Markdown（�
 | `savalet_propose_profile_draft` | 受控写草稿 | 普通模式提交一条用户偏好草稿（服务端强制 `origin: "inferred"` → `status: "draft"`，必须附 `source_session_id` 与 `excerpt`，**绝不直接生效，绝不写磁盘笔记**）。 |
 | `savalet_propose_annotation` | 受控批注 | 写入独立批注层，默认草稿。仅本地主人显式开通信任免审时可直接生效，不改原文。 |
 | `savalet_search_evidence` | 只读（向后兼容） | 查询匹配片段，支持与简报相同的可选 `source_path` 文件限定。 |
+| `savalet_propose_handoff` | 受控写草稿 | 在已授权工作区提交进度或决定，始终需要主人审核。 |
+| `savalet_resume_task` | 只读 | 逐层查找有已采纳记录的目录、最近的标题和指定主题的摘要。 |
+
+<a id="project-handoff"></a>
+**项目交接**
+
+仅面向已获工作区授权的完整主人 MCP 客户端。每次核验服务端授权、实际工作区 ID 和冻结状态。仅偏好连接、公开访客、缺少工作区授权的主人均不提供这两个工具。默认不传递对话或执行历史，摘要不能授予操作权限。
+
+- 用户明确要求记录时，调用 `savalet_propose_handoff`。两种参数分别记录当前进度和长期决定，示例如下。不要提交原文、密钥、命令或本机路径。
+
+```json
+{"workspace_id":"ws_notes","topic":"课程讲义","kind":"handoff","done":"已核对插图","next":"检查打印分页","blocker":"等待封底样张"}
+```
+
+```json
+{"workspace_id":"ws_notes","topic":"课程讲义","kind":"decision","decision":"保留 A4","reason":"教室打印机仅支持该尺寸"}
+```
+
+- `topic` 为 2–64 字符，其余摘要字段各 1–240 字符，可省略的 `blocker` 最多 160 字符。同工作区、同类、同主题的修订沿用项目经验的替换流程。已有待审或受保护条目时不会覆盖。用户永久忽略的条目不会复活。外部 Agent 不得自行采纳，批注免审选项也不影响交接。
+- `savalet_resume_task({})` 仅返回有已采纳交接或决定的 `workspace_ids`。可单传 `topic` 精确筛选。选定目录后传 `workspace_id` 取最近 12 条记录的标题、类型和时间，再带 `topic` 查对应的全部已采纳记录。查询未命中时返回空列表，无法读取工作区状态时返回错误。
+- `savalet_brief` 显式指定工作区、查询含完整主题、允许画像且未显式指定领域时，可在原有 30% 画像预算内返回完整条目。普通偏好导出不含这些交接，指定 `include_drafts` 也不会带出。只传摘要，证据另按本轮权限查询。
+
+这里借鉴了 [Semantic Context Handoff](https://arxiv.org/abs/2611.24357) 分开处理状态与证据的思路，以及 [Agents SDK](https://openai.github.io/openai-agents-js/guides/handoffs/) 通过结构化字段和过滤器限定交接信息的做法。依照 [HSC-Bench](https://arxiv.org/abs/2610.36523) 的评估思路，测试时应分别核对是否找到了正确记录、是否遵守先前决定并完成下一步。
 
 **按任务读取的边界**
 

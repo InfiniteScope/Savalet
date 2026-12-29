@@ -11,6 +11,15 @@ import { pathToFileURL } from "node:url";
 import { zstdDecompressSync } from "node:zlib";
 
 const { home, sources } = workerData;
+// One-shot reader diagnosis for tests. Fail closed rather than returning
+// normal transcripts to a caller expecting only aggregate counts.
+const diagnostics = workerData.diagnostics === true;
+if (diagnostics && (process.env.NODE_ENV !== "test" || workerData.reuse ||
+    sources.length !== 1 || sources[0].client !== "codex")) throw Error("Invalid history diagnostics");
+const counts = diagnostics ? Object.create(null) : undefined;
+function count(reason) {
+  if (counts) counts[reason] = (counts[reason] ?? 0) + 1;
+}
 const latest = (a, b) => b.st.mtimeMs - a.st.mtimeMs || a.path.localeCompare(b.path);
 const root = realpathSync(home);
 const hash = text => createHash("sha256").update(text).digest("hex");
@@ -46,7 +55,7 @@ function checked(path, directory = false) {
   return st;
 }
 
-function names(path, directory, match) {
+function names(path, directory, match, onLimit) {
   const names = [];
   let dir;
   try {
@@ -54,16 +63,17 @@ function names(path, directory, match) {
     dir = opendirSync(path);
     for (let i = 0; i < 2048; i++) {
       const item = dir.readSync();
-      if (!item) break;
+      if (!item) return names;
       if ((directory ? item.isDirectory() : item.isFile()) && match.test(item.name)) names.push(item.name);
     }
+    if (onLimit && dir.readSync()) onLimit();
   } catch (e) {
     if (e.code !== "ENOENT") throw e;
   } finally { dir?.closeSync(); }
   return names;
 }
 
-function recentFiles(client, since, base) {
+function recentFiles(client, since, base, onLimit) {
   const files = [];
   function add(path) {
     try {
@@ -71,30 +81,33 @@ function recentFiles(client, since, base) {
       if (st.size && st.mtimeMs >= since) files.push({ path, st, base });
     } catch (e) { if (e.code !== "ENOENT") throw e; }
   }
-  if (client === "codex") {
-    checked(base, true);
-    // A project thread can still be active long after its creation day.
-    // The seven-day cutoff is checked on both mtime and each turn itself.
-    for (let day = 0; day < 30; day++) {
-      const date = new Date();
-      date.setDate(date.getDate() - day);
-      const dir = join(base, String(date.getFullYear()), String(date.getMonth() + 1).padStart(2, "0"), String(date.getDate()).padStart(2, "0"));
-      for (const file of names(dir, false, /^rollout-.*\.jsonl$/)) add(join(dir, file));
-    }
-  } else {
-    const spec = historyLayout(client);
-    checked(base, true);
-    let count = 0;
-    function visit(dir, i) {
-      if (++count > 4096 || files.length > 8192) throw Error();
-      if (i === spec.dirs.length || i === spec.inlineDepth) {
-        for (const file of names(dir, false, spec.file)) add(join(dir, file));
-      }
-      if (i < spec.dirs.length) {
-        for (const child of names(dir, true, spec.dirs[i])) visit(join(dir, child), i + 1);
+  const spec = historyLayout(client);
+  checked(base, true);
+  const codex = client === "codex";
+  let dirs = 0, inspected = 0;
+  function visit(dir, depth) {
+    if (++dirs > 4096 || files.length > 8192) return false;
+    if (depth === spec.dirs.length || depth === spec.inlineDepth) {
+      for (const file of names(dir, false, spec.file, onLimit)) {
+        if (codex && ++inspected > 8192) return false;
+        add(join(dir, file));
       }
     }
-    visit(base, 0);
+    if (depth < spec.dirs.length) {
+      const children = names(dir, true, spec.dirs[depth], onLimit);
+      // A Codex folder dates the thread's creation, not its last turn.
+      // Visit actual folders newest first. File mtime and each turn
+      // still have to qualify, even for a reactivated old thread.
+      if (codex) children.sort().reverse();
+      for (const child of children) {
+        if (!visit(join(dir, child), depth + 1)) return false;
+      }
+    }
+    return true;
+  }
+  if (!visit(base, 0)) {
+    if (!codex) throw Error();
+    onLimit();
   }
   return files.sort(latest);
 }
@@ -262,6 +275,7 @@ function checkRefusal(turns, role, text, time, blocked) {
       ...(slot && { slot, proofs: turnProofs(turns, time) }) });
   }
   if (!refused) return;
+  count("refusals");
   const proofs = whole && !scope && turnProofs(turns, first < turns.length ? Date.parse(turns[first].created_at) : time, first);
   if (proofs) withdrawn.set(turns, proofs);
   turns.length = 0;
@@ -270,9 +284,14 @@ function checkRefusal(turns, role, text, time, blocked) {
 }
 
 function append(turns, role, text, time, since, blocked = false) {
-  if (!Number.isSafeInteger(time) || time < since || time > Date.now() || typeof text !== "string") return;
+  if (!Number.isSafeInteger(time) || time < since || time > Date.now() || typeof text !== "string") {
+    if (role === "user") count(typeof text !== "string" ? "invalidText" : "outsideWindow");
+    return;
+  }
   checkRefusal(turns, role, text, time, blocked);
   if (excluded.has(turns)) return;
+  if (counts && role === "user") count(blocked ? "annotationsOrMixed" : !text.trim() ? "empty" :
+    text.length > 600 ? "overLength" : "readableBeforeTrim");
   if (role === "user" && (blocked || !text.trim() || text.length > 600)) text = "";
   text = text.slice(0, role === "user" ? 600 : 1800);
   if (expanded.has(turns)) {
@@ -281,13 +300,22 @@ function append(turns, role, text, time, since, blocked = false) {
     text = Buffer.from(text).toString(); // do not pin a large JSON source string
   }
   turns.push({ role, text, created_at: new Date(time).toISOString() });
-  if (turns.length > turnLimit(turns)) turns.shift();
+  if (turns.length > turnLimit(turns)) {
+    const first = turns.shift();
+    if (first.role === "user" && first.text) count("trimmedUsers");
+  }
 }
 
 function decodeEvent(client, row, turns, since, thread) {
   if (!row) return;
   if (client === "codex") {
     const p = row.payload;
+    if (counts && row.type === "event_msg" && (p?.type === "user_message" ||
+        p?.type === "item_completed" && p.item?.type === "UserMessage")) {
+      count("userEvents");
+      if (thread && p.thread_id !== thread && (p.thread_id || p.type === "item_completed")) count("differentThread");
+      if (p.synthetic || p.ignored || p.item?.synthetic || p.item?.ignored) count("ignored");
+    }
     if (row.type !== "event_msg" || p?.synthetic || p?.ignored || (p?.thread_id && thread && thread !== p.thread_id)) return;
     if (p?.type === "user_message") {
       append(turns, "user", p.message, Date.parse(row.timestamp), since,
@@ -301,7 +329,10 @@ function decodeEvent(client, row, turns, since, thread) {
       const recorded = Date.parse(row.timestamp);
       const at = p.completed_at_ms ?? recorded;
       if (item?.synthetic || item?.ignored) return;
-      if (row.timestamp != null && !(recorded >= since && recorded <= Date.now())) return;
+      if (row.timestamp != null && !(recorded >= since && recorded <= Date.now())) {
+        if (item?.type === "UserMessage") count("outsideWindow");
+        return;
+      }
       if (item?.type === "UserMessage") {
         appendCodexUser(turns, item.content, at, since);
       } else if (item?.type === "AgentMessage" && item.phase === "final_answer" && Array.isArray(item.content)) {
@@ -331,6 +362,25 @@ function decodeEvent(client, row, turns, since, thread) {
 // nested "type" in that value, cannot prove this was not a refusal.
 const codexMetadata = new Set(["response_item", "turn_context", "compacted", "token_usage_record", "world_state",
   "inter_agent_communication_metadata"]);
+
+function excludedCodexHeader(p) {
+  return (p.source && typeof p.source === "object") ||
+    (p.thread_source && p.thread_source !== "user") || p.forked_from_id || p.parent_thread_id ||
+    p.attached_thread || (p.session_id && p.id && p.session_id !== p.id);
+}
+
+// Child metadata normally precedes a long base-instructions string. A
+// complete JSON prefix can rule out a thread cheaply, never authorize it.
+// Anything ambiguous still goes through the complete header parser below.
+function excludedCodexPrefix(prefix) {
+  const text = prefix.toString();
+  const boundary = text.search(/,\s*"base_instructions"\s*:/);
+  if (boundary < 0) return false;
+  const head = parse(text.slice(0, boundary) + "}}");
+  return head?.type === "session_meta" && Object.keys(head).at(-1) === "payload" &&
+    head.payload && excludedCodexHeader(head.payload);
+}
+
 function safeLargeCodexRow(head) {
   const envelope = /^\s*\{\s*(?:"timestamp"\s*:\s*"[\dTZ:+.-]+"\s*,\s*)?(?:"ordinal"\s*:\s*\d+\s*,\s*)?"type"\s*:\s*"(\w+)"\s*,\s*/.exec(head);
   if (!envelope) return false;
@@ -343,7 +393,8 @@ function safeLargeCodexRow(head) {
   if (!["item_started", "item_completed"].includes(payload[1])) return false;
   const item = head.slice(envelope[0].length + payload[0].length);
   const block = /^(?:(?:"(?:thread_id|turn_id)"\s*:\s*"[\w-]+"|"(?:started|completed)_at_ms"\s*:\s*\d+)\s*,\s*)*"item"\s*:\s*\{\s*"type"\s*:\s*"(\w+)"/.exec(item);
-  return !!block && ["CommandExecution", "FileChange", "McpToolCall", "DynamicToolCall", "Reasoning", "WebSearch",
+  return !!block && ["CommandExecution", "FileChange", "McpToolCall", "DynamicToolCall", "FunctionCallOutput",
+    "SubAgentActivity", "HookPrompt", "Reasoning", "WebSearch",
     "ImageView", "ImageGeneration", "CollabAgentToolCall", "ContextCompaction", "Extension"].includes(block[1]);
 }
 
@@ -460,7 +511,14 @@ function fileTurns(client, { path, st, companion, base }, since, budget, cached)
     }
     let headerEnd;
     if (client === "codex" || custom) {
-      let head = read(0, Math.min(32 * 1024, st.size));
+      let head = read(0, Math.min((client === "codex" ? 2 : 32) * 1024, st.size));
+      if (client === "codex" && head.indexOf(10) < 0 && head.length < st.size) {
+        if (excludedCodexPrefix(head)) {
+          count("excludedHeader");
+          return { excludedHeader: true };
+        }
+        head = Buffer.concat([head, read(head.length, Math.min(32 * 1024, st.size) - head.length)]);
+      }
       if (head.indexOf(10) < 0 && head.length < st.size) head = read(0, Math.min(256 * 1024, st.size));
       const end = head.indexOf(10);
       if (end < 0 && (client === "codex" || head.length !== st.size)) return { invalid: true };
@@ -473,9 +531,10 @@ function fileTurns(client, { path, st, companion, base }, since, budget, cached)
         headerEnd = end + 1;
         const p = header?.payload;
         if (header.type !== "session_meta" || !p || typeof p !== "object" || Array.isArray(p)) return { invalid: true };
-        if ((p.source && typeof p.source === "object") ||
-            (p.thread_source && p.thread_source !== "user") || p.forked_from_id || p.parent_thread_id ||
-            p.attached_thread || (p.session_id && p.id && p.session_id !== p.id)) return {};
+        if (excludedCodexHeader(p)) {
+          count("excludedHeader");
+          return { excludedHeader: true };
+        }
       }
     }
     // Check identity and the previous byte boundary. Truncation, rotation or
@@ -517,6 +576,7 @@ function fileTurns(client, { path, st, companion, base }, since, budget, cached)
       if (oversized && (!custom || spec.incremental)) {
         if (client !== "codex") separate();
         else if (!safeLargeCodexRow(line.slice(0, 4096))) {
+          count("unverifiedLargeRow");
           turns.length = 0;
           excluded.add(turns);
           limited = true;
@@ -859,7 +919,7 @@ async function collect({ client, since, prior, paths, deep: requested }) {
     let found = false;
     for (const base of bases) {
       try {
-        const recent = recentFiles(client, cutoff, base);
+        const recent = recentFiles(client, cutoff, base, () => { limited = true; });
         if (client === "workbuddy-history") {
           if (recent.length > maxFiles) { recent.length = maxFiles; limited = true; }
           files.push(...await workBuddyFiles(base, recent));
@@ -881,7 +941,12 @@ async function collect({ client, since, prior, paths, deep: requested }) {
       return true;
     });
   }
-  if (files.length > maxFiles) { files.length = maxFiles; limited = true; }
+  // Parallel Codex runs can write dozens of child logs per user turn.
+  // Let verified child headers yield their place, while bounding total
+  // probes, cached metadata and bytes independently of the owner quota.
+  const maxCandidates = client === "codex" ? 8 * maxFiles : maxFiles;
+  if (files.length > maxCandidates) { files.length = maxCandidates; limited = true; }
+  if (counts) counts.files = files.length;
   const stamp = st => [st.ino, st.size, st.mtimeMs, st.ctimeMs];
   if (spec.companion) for (const file of files) {
     const path = join(dirname(file.path), companionName(spec, basename(dirname(file.path))));
@@ -899,9 +964,10 @@ async function collect({ client, since, prior, paths, deep: requested }) {
   const proofs = [];
   let changed = false;
   let deferred = 0;
+  let considered = 0;
   for (const file of files) {
     checkDeadline(deadline);
-    if (sessions.length === maxSessions) { limited = true; break; }
+    if (considered === maxFiles || sessions.length === maxSessions) { limited = true; break; }
     const { st, path } = file;
     const previous = warm?.get(path);
     let row = previous;
@@ -920,7 +986,7 @@ async function collect({ client, since, prior, paths, deep: requested }) {
         if (!fresh.size || fresh.mtimeMs < cutoff) continue;
         file.st = fresh;
         result = fileTurns(client, file, cutoff, budget);
-        if (result.unstable) { limited = true; continue; }
+        if (result.unstable) { count("unstable"); limited = true; continue; }
       }
       if (withdrawn.has(result.turns) && !result.invalid && !result.limited) {
         // A matching append anchor alone cannot prove the old turn still
@@ -944,6 +1010,8 @@ async function collect({ client, since, prior, paths, deep: requested }) {
           JSON.stringify(earlier.get(row.turns)) !== JSON.stringify(earlier.get(previous?.turns))) changed = true;
     }
     next.set(path, row);
+    if (!row.excludedHeader) considered++;
+    if (row.invalid) count("invalidFile");
     if (row.deferred) deferred++;
     if (row.invalid) invalid = true;
     if (row.limited || row.turns?.length >= turnLimit(row.turns)) limited = true;
@@ -966,6 +1034,10 @@ async function collect({ client, since, prior, paths, deep: requested }) {
   const blocked = [...next].filter(([, row]) => excluded.has(row.turns)).map(([path]) => hash(path));
   const pending = [...next.values()].flatMap(row => row.invalid || row.limited ? [] : incomplete.get(row.turns)?.proofs ?? []);
   const result = allowedHistory(sessions, refusals, blocked, limited, invalid, proofs, pending);
+  if (counts) {
+    counts.considered = considered;
+    counts.removedByEarlierRefusals = sessions.length - result.sessions.length;
+  }
   // A known transcript rewritten to empty must lose its evidence. Files
   // outside the bounded scan are intentionally not considered removed.
   const emptyChats = [...next].filter(([, row]) => !row.limited && !readable(row.turns))
@@ -979,7 +1051,8 @@ async function collect({ client, since, prior, paths, deep: requested }) {
 async function run(batch) {
   for (const source of batch) {
     try {
-      parentPort.postMessage({ client: source.client, ...await collect(source) });
+      const result = await collect(source);
+      parentPort.postMessage(diagnostics ? { stats: result.stats, counts } : { client: source.client, ...result });
     } catch (error) {
       caches.delete(source.client);
       parentPort.postMessage({ client: source.client, error: error?.code === "ENOENT" ? "missing" : "unavailable" });

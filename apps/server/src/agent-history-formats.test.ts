@@ -117,6 +117,46 @@ test("Codex keeps independent typed text with images and excludes replay, synthe
   assert.deepEqual((await scan()).sessions, []);
 });
 
+test("one-shot Codex diagnostics expose counters only and never downgrade to a transcript outside tests", async t => {
+  const { home, put } = fixture(t, "codex");
+  const wrong = completed(noise);
+  put(rollout, [codex, completed(user), completed(noise, { type: "skill" }), completed(noise.repeat(200)),
+    { ...wrong, timestamp: past }, { ...wrong, payload: { ...wrong.payload, thread_id: "other" } }]);
+  put(rollout.replace("test", "refusal"), [codex, completed("不要记录这段对话。")]);
+  const start = (mode: string) => new Worker(new URL("./agent-learning-worker.mjs", import.meta.url), {
+    workerData: { home, diagnostics: true, sources: [{ client: "codex", since: now - 60_000, deep: true }] },
+    env: { ...process.env, NODE_ENV: mode },
+  });
+  const testWorker = start("test");
+  const [result] = await once(testWorker, "message");
+  await once(testWorker, "exit");
+  assert.deepEqual(result, { stats: { sessions: 1, messages: 1, limited: false }, counts: {
+    files: 2, considered: 2, userEvents: 6, readableBeforeTrim: 1, annotationsOrMixed: 1, overLength: 1,
+    outsideWindow: 1, differentThread: 1, refusals: 1, removedByEarlierRefusals: 0,
+  } });
+  const normal = start("production");
+  await assert.rejects(once(normal, "message"), /Invalid history diagnostics/);
+});
+
+test("a burst of Codex child threads cannot crowd out a recent owner conversation or bypass an opt-out", async t => {
+  const { put, reuse } = fixture(t, "codex");
+  const scan = await reuse();
+  const owner = { ...codex, payload: { ...codex.payload, nested: { thread_source: "subagent", base_instructions: "" },
+    base_instructions: "x".repeat(20 * 1024) } };
+  put(rollout.replace("test", "z-owner"), [owner, completed(user)]);
+  put(rollout.replace("test", "z-refused"), [codex, completed(noise), completed("不要记录这段对话。")]);
+  for (let i = 0; i < 270; i++) {
+    const child = { ...codex, payload: { ...codex.payload, thread_source: "subagent", base_instructions: "x".repeat(8192) } };
+    put(rollout.replace("test", "child-" + i), [child, completed(noise)]);
+  }
+  for (const deep of [false, true]) {
+    const result = await scan(undefined, deep);
+    assert.deepEqual(result.stats, { sessions: 1, messages: 1, limited: false });
+    assert.deepEqual(result.sessions[0]!.turns.map(t => t.text), [user]);
+    assert.ok(result.bytes! < 1024 * 1024);
+  }
+});
+
 test("Codex manual reconciliation handles split UTF-8 and truncation, rejects an oversized user event or a second header", async t => {
   const { put, reuse } = fixture(t, "codex");
   const scan = await reuse();

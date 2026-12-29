@@ -2,6 +2,14 @@
 
 本目录用于独立评测与对照验证。标准基线与个性化评测各自运行，真实模型调用仅在显式启用时执行。
 
+## 离线配对与人工盲评
+
+看[跨会话与新客户端的实测记录](runners/reports/continuity-2026-12-29.md)。先固定问题、独立得分项和判定规则，两组隔离运行。此工具只读已有结果，不调用模型。
+
+1. 在根目录 `artifacts/tests/my-trial/` 下准备三个 UTF-8 JSON 数组。题单 `tasks.json` 每行含 `id`、`question` 和事实编号数组 `required`，负对照填空数组。对照组 `control.json` 与实验组 `candidate.json` 每题各一行，字段见 [Trial](runners/lib/paired-trials.ts)。单独标记遵守限制、错误主张数、事实命中和是否作答。超时、失败、拒绝也要填行，未知 Token 填 `null`。自动分数依赖这些标注。
+2. 运行 `pnpm eval:paired artifacts/tests/my-trial`。每次会生成独立的 `review-*` 目录。供评审使用的只有 `review.html`，里面含问题和回答原文。先审查是否有隐私或能暴露分组的内容。分组密钥和自动统计仅保存在本机对应目录的 `private/assignment.json`。
+3. 在浏览器中打开页面，逐题选择并导出评分。将 `savalet-blind-scores.json` 放到同一份 `review.html` 旁，执行 `pnpm eval:paired artifacts/tests/my-trial/review-实际后缀 --scores`。分开统计两组各自胜出、平局、都不好和跳过的题数。重新生成页面会重排左右顺序，另一轮的评分会被拒绝。请勿提交这些文件。
+
 [外部对话偏好归纳对照](runners/reports/history-review-2026-12-22.md)比较 114 组旧题与 88 组新题上的纯规则、纯模型和混合方案，含计分口径、用量、延迟和[独立运行器](runners/run-history-review.mjs)。
 
 独立核心用 `cargo build --release -p savaletd` 后执行 `pnpm eval:core`。加 `--large` 生成 1,000 个额外的合成历史会话。覆盖无 Node 查询、权限、版本冲突、并发唤醒、空闲与父进程退出。见 [Windows 数据](runners/reports/core-2026-12-18.md)。

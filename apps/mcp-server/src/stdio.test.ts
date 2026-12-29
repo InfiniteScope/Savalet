@@ -11,6 +11,7 @@ import { pathToFileURL } from "node:url";
 import test, { type TestContext } from "node:test";
 import { createHttpSavaletdClient, createMockSavaletdClient, IpcClientError, IPC_PROTOCOL_VERSION } from "@savalet/contracts";
 import { createMcpServer, main, runStdioServer, type JsonRpcResponse, type McpToolCallResult } from "./index.ts";
+import { createUserProfileService } from "@savalet/profile-user";
 
 const args = { query: "alpine", mode: "lexical", include_profile: false };
 const call = (id: number, query = args.query) => ({ jsonrpc: "2.0", id, method: "tools/call",
@@ -233,6 +234,35 @@ test("annotation checks preserve the error class and reject another document bef
   }
   ipc.sliceDocument = async () => ({evidence:{evidence_id:"e",doc_id:"other",visibility:"ws:test",source_type:"note"}} as never);
   assert.equal(errorPayload(await server.handleMessage(request)).error, "SCOPE_FORBIDDEN");
+});
+
+test("independent stdio launches discover reviewed handoffs only while the workspace is available", async t => {
+  const { send, path, home } = fixture(t);
+  function execute(sql: string) {
+    const db = new DatabaseSync(path);
+    try { db.exec(sql); } finally { db.close(); }
+  }
+  execute("CREATE TABLE workspaces(workspace_id); INSERT INTO workspaces VALUES ('station'),('other');" +
+    "CREATE TABLE workspace_activity(workspace_id,frozen,auto_update);");
+  const storage_path = join(home, "review.json");
+  const invoke = (name: string, args: object) => {
+    const response = send([{ ...call(1), params: { name, arguments: args } }], { SAVALET_PROFILE_USER_PATH: storage_path }).get(1);
+    return JSON.parse(response.result.content[0].text);
+  };
+  const input = { workspace_id: "station", topic: "Transit map" };
+  const saved = invoke("savalet_propose_handoff", { ...input, kind: "handoff", done: "Verified route", next: "Check night schedule" });
+  assert.equal(saved.status, "draft");
+  assert.deepEqual(invoke("savalet_resume_task", {}).workspace_ids, []);
+  const review = createUserProfileService({ storage_path });
+  const owner = { request_id: "review", session_id: "local", message: "", received_at: new Date().toISOString(),
+    viewer: { role: "owner" as const, user_id: "owner", visible_scopes: ["ws:station"] },
+    location: { kind: "local" as const } };
+  const [draft] = await review.listEntries(owner, { status: "draft" });
+  await review.reviewDraft(owner, draft!.entry_id, "active");
+  assert.deepEqual(invoke("savalet_resume_task", {}).workspace_ids, ["station"]);
+  assert.match(invoke("savalet_resume_task", input).records[0].summary, /Check night schedule/);
+  execute("INSERT INTO workspace_activity VALUES ('station', 1, 1)");
+  assert.deepEqual(invoke("savalet_resume_task", {}).workspace_ids, []);
 });
 
 test("linked stdio launch negotiates protocol and reads only configured evidence from a foreign cwd", t => {

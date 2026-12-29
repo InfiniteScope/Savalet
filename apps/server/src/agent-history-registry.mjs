@@ -6,7 +6,8 @@ import { projectTranscripts } from "./agent-project-transcripts.mjs";
 const legacy = new Set(["codex", "dsh", "claude", "opencode"]);
 const part = /^[^/\\]+$/;
 export const historyLayouts = Object.freeze({
-  codex: { root: [".codex", "sessions"], dirs: [/^\d{4}$/, /^\d{2}$/, /^\d{2}$/], file: /^rollout-.*\.jsonl$/ },
+  codex: { root: [".codex", "sessions"],
+    dirs: [/^\d{4}$/, /^(?:0[1-9]|1[0-2])$/, /^(?:0[1-9]|[12]\d|3[01])$/], file: /^rollout-.*\.jsonl$/ },
   dsh: { root: [".dsh", "sessions"], dirs: [part, part], file: /^session\.v4\.jsonl\.zstd$/ },
   claude: { root: [".claude", "projects"], dirs: [part], file: /\.jsonl$/ },
   opencode: { root: [".local", "share", "opencode"], dirs: [], file: /^opencode\.db(?:-wal|-journal)?$/ },

@@ -331,8 +331,9 @@ function recordMcpMessageTelemetry(
     status = /FORBIDDEN|DENIED|AUTH_REQUIRED|SCOPE/i.test(text) ? "denied" : "error";
   } else if (
     toolName === "savalet_propose_profile_draft" ||
-    (toolName === "savalet_propose_annotation" &&
-      /"pending_review"\s*:\s*true/.test(JSON.stringify(result)))
+    ((toolName === "savalet_propose_annotation" || toolName === "savalet_propose_handoff") &&
+      Array.isArray(result.content) && result.content.some(part => isRecord(part) &&
+        typeof part.text === "string" && /"pending_review"\s*:\s*true/.test(part.text)))
   ) {
     status = "draft";
   }

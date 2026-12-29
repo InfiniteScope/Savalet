@@ -4,7 +4,7 @@ import type { ProgrammaticCandidate } from "./knowledge-analyzer.ts";
 import { externalPreference, productRequirement } from "./external-feedback.ts";
 import { externalHistorySuggestions } from "./external-history.ts";
 import { standingReply } from "./conversation-analyzer.ts";
-import { bindDraftEvidence, draftEvidence } from "./history-evidence.ts";
+import { bindDraftEvidence, bindRoutineEvidence, draftEvidence } from "./history-evidence.ts";
 import { withoutEmphasis } from "./preference-emphasis.ts";
 import { readItems } from "./history-legacy.ts";
 import { reviewRevisions } from "./history-revisions.ts";
@@ -16,7 +16,7 @@ import { behaviorProof, proofDigest as hash, historyDigest, historyWindow, match
   reviewBatches, reviewVersion, type HistoryMode, type Observation } from "./history-window.ts";
 import { condition, former, independentStatements, lastingChoice, replacement, temporaryChoice } from "./preference-evidence.ts";
 import { pairedRoutine, routineStatements, statedRoutines } from "./preference-statements.ts";
-import { behaviorGroups, behaviorPrompt, behaviorProposal, captureViews, collectVotes, commonProcedure, corroborated,
+import { behaviorGroups, behaviorPrompt, behaviorProposal, captureViews, collectVotes, commonProcedure, corroborated, exactRoutines,
   independent, provisionalTask, reviewParaphrase, sameBehaviorModel, type BehaviorModel, type BehaviorViews } from "./behavior-clusters.ts";
 import { decision, evidenceModel, retainedVotes, type Accumulation } from "./behavior-ledger.ts";
 import { notMyChoice, variant } from "./behavior-variant.ts";
@@ -391,7 +391,14 @@ export async function reviewHistory(sessions: readonly ConversationProfileSource
     const recovered: Proposal[] = [];
     try {
       if (live() && sameBehaviorModel(get, endpoint)) {
-        const groups = await behaviorGroups(available, fresh, endpoint, Math.min(2, limit - usage.requests), options.signal,
+        const provenRows = new Set<Observation>();
+        if (prepared?.size && memory.behavior) {
+          for (const p of exactRoutines(available.filter(row => !cited.has(row)), rows, fresh, initial, prepared, now)) {
+            recovered.push(p);
+            for (const row of p.rows) provenRows.add(row);
+          }
+        }
+        const groups = await behaviorGroups(available.filter(row => !provenRows.has(row)), fresh, endpoint, Math.min(2, limit - usage.requests), options.signal,
           currentEndpoint, prepared);
         const keep = (proposal?: Proposal) => {
           if (proposal && ![...candidates, ...recovered].some(p => p.draft.key === proposal.draft.key ||
@@ -443,6 +450,18 @@ export async function reviewHistory(sessions: readonly ConversationProfileSource
   for (const p of kept) {
     if (p.legacyWording) continue;
     visibleField(p);
+    // A model can name a message, never a receipt. Bind multi-chat
+    // proposals only after reconciliation, with one reader-attested
+    // user turn per independent proof. Composite or borrowed quotes
+    // cannot identify a unique source for later withdrawal.
+    if (p.proof.length >= 2 && p.rows.length === p.proof.length && p.draft.observation_count === p.proof.length) {
+      const witnesses = p.rows.flatMap(row => {
+        const source = draftEvidence(row);
+        return source?.generation && source.chat === row.session && source.at === row.time &&
+          p.proof.some(v => v.chat === source.chat && v.proof === hash(row.sample.user)) ? [source] : [];
+      });
+      if (new Set(witnesses.map(w => w.chat)).size === p.proof.length) bindRoutineEvidence(p.draft, witnesses);
+    }
     const slot = hash(reviewVersion + "|rules|" + p.draft.key);
     const value = hash(p.draft.value);
     const proofs = p.proof.map(v => ({ ...v, slot, value, at: now }));

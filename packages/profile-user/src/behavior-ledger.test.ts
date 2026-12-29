@@ -62,6 +62,60 @@ test("distinct wording requires a shared method, not just high topic similarity"
   }
 });
 
+test("dated backfills corroborate an unchanged decision in any order, without reviving superseded choices", async t => {
+  setup(t);
+  const now = start + 6 * day;
+  const observe = (memory: ReviewMemory | undefined, index: number, text = choices[index]!) =>
+    reviewHistory([{ session_id: "backfill-" + index, title: "", turns: [
+      { role: "user", text, created_at: new Date(start + index * day).toISOString() },
+    ] }], { mode: "hybrid", model, now, memory, behaviorEmbedding: () => endpoint });
+  for (const order of [[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]]) {
+    let memory: ReviewMemory | undefined;
+    for (const [i, id] of order.entries()) {
+      const result = await observe(memory, id);
+      assert.equal(result.drafts.length, Number(i === 2), String(order));
+      if (i === 2) {
+        assert.equal(result.drafts[0]?.observation_count, 3);
+        assert.equal(result.drafts[0]?.label, "整理订单");
+        assert.deepEqual((await observe(result.memory, id)).drafts, []);
+      }
+      memory = structuredClone(result.memory);
+    }
+  }
+  let memory = (await observe(undefined, 3, "整理园艺订单，按成本排序。")).memory;
+  for (const id of [2,0,1]) {
+    const result = await observe(memory, id);
+    assert.deepEqual(result.drafts, []);
+    memory = result.memory;
+  }
+});
+
+test("a first scan separates multiple independent routines even with a crowded vector neighbourhood", async t => {
+  setup(t);
+  const now = start + 24 * day;
+  const sessions = [
+    ...choices,
+    ...["台北", "杭州", "上海"].map(city => "整理" + city + "照片，按拍摄时间排序。"),
+    ...["乡村", "海岛", "公路"].map(subject => "翻译" + subject + "游记，保留原文地名。"),
+    ...["校园", "公司", "协会"].map(subject => "分析" + subject + "问卷，按年龄分组。"),
+  ].map((text, i) => ({
+    title: "", session_id: "session-" + i,
+    turns: [{ role: "user" as const, text, created_at: new Date(now - i * 1000).toISOString() }],
+  }));
+  const run = (rows: typeof sessions, memory?: ReviewMemory) => reviewHistory(rows, {
+    mode: "deep", now, memory, model, behaviorEmbedding: () => endpoint,
+  });
+  const result = await run(sessions);
+  assert.deepEqual(result.drafts.map(d => d.label).sort(), ["整理订单", "整理照片", "翻译游记", "分析问卷"].sort());
+  assert.ok(result.drafts.every(d => d.observation_count === 3));
+  assert.equal(result.usage.requests, 1);
+  assert.deepEqual((await run(sessions, result.memory)).drafts, []);
+  const mixed = sessions.slice(0,3).concat([{ title: "", session_id: "reversal", turns: [
+    { role: "user", text: "整理其他订单，按成本排序。", created_at: new Date(now).toISOString() },
+  ] }]);
+  assert.deepEqual((await run(mixed)).drafts, []);
+});
+
 test("opposite edits with identical object words and equal vectors do not form a majority", async t => {
   const { turn } = setup(t);
   const a = await turn(undefined, 0, "整理春季工作简报，保留项目名称和进度说明。");
@@ -71,6 +125,24 @@ test("opposite edits with identical object words and equal vectors do not form a
     const c = await turn(b.memory, 2, "整理冬季工作简报，" + edit + "项目名称和进度说明。");
     assert.equal(c.drafts.length, 0);
   }
+});
+
+test("interleaved projects keep separate recurring procedures and a later conflict stays in scope", async t => {
+  const { turn } = setup(t);
+  const photos = ["春季", "夏季", "冬季"].map(s => "整理" + s + "照片，按拍摄时间排序。");
+  let memory: ReviewMemory | undefined;
+  const results: string[] = [];
+  for (const [i, text] of choices.flatMap((choice, n) => [choice, photos[n]!]).entries()) {
+    const result = await turn(memory, i, text, undefined, i);
+    for (const draft of result.drafts) results.push(draft.value);
+    memory = result.memory;
+  }
+  assert.deepEqual(results, ["整理订单时，按交付日期分组。", "整理照片时，按拍摄时间排序。"]);
+  const correction = await turn(memory, 6, "整理体育照片，按文件名排序。", undefined, 6);
+  assert.deepEqual(correction.drafts, []);
+  const after = await turn(correction.memory, 7, "整理纪实照片，按拍摄时间排序。", undefined, 7);
+  assert.deepEqual(after.drafts, []);
+  assert.equal(after.memory.behavior?.length, 4);
 });
 
 test("same chat, retries, expiry, veto, change, incompatible model or withdrawal cannot complete a pattern",async t=>{

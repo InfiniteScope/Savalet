@@ -10,7 +10,7 @@ import { bindRoutineEvidence, draftEvidence } from "./history-evidence.ts";
 import { notMyChoice, sharedChoice, standalone, variant } from "./behavior-variant.ts";
 
 type Vote = NonNullable<ReviewMemory["behavior"]>[number];
-type Stamp = { method: string; label: string; subject: string; choice: string; english: boolean };
+type Stamp = { method: string; label: string; subject: string; object: string; choice: string; english: boolean };
 export type Accumulation = {
   memory: ReviewMemory; now: number; drafts: ProgrammaticCandidate[];
   origins?: Map<ProgrammaticCandidate, Observation>;
@@ -18,6 +18,7 @@ export type Accumulation = {
   retry?: Set<Observation>;
 };
 const month = 30 * 86400000;
+const unknownSubject = historyDigest("").slice(0,16);
 const segmenter = new Intl.Segmenter("zh",{granularity:"word"});
 const hex = /^[\da-f]{64}$/;
 const valid = (v: Vote, now: number) => !!v && [v.chat,v.proof,v.method,v.model,v.sketch].every(s =>
@@ -65,12 +66,16 @@ export function decision(row: Observation): Stamp | undefined {
   // Subject-specific details are never stitched together from old chats.
   // Activity / procedure / object suffix. The suffix can narrow a label
   // only when all witnesses have it. No raw label is persisted.
-  const tail = [...segmenter.segment(action.object)].at(-1)?.segment;
+  const words = [...segmenter.segment(action.object)];
+  let tail = words.at(-1)?.segment;
+  // ICU can split a compound noun into separate characters. Use the
+  // preceding whole segment too, never just the final character.
+  if (tail && /^\p{Script=Han}$/u.test(tail) && words.length > 1) tail = words.at(-2)!.segment + tail;
   const subject = tail && /^(?:[a-z]{3,20}|\p{Script=Han}{2,8})$/iu.test(tail) ? tail : undefined;
   const activity = historyDigest(JSON.stringify([action.family,label,english])).slice(0,24);
   const procedure = choice.normalize("NFKC").replace(/\s+/g," ").trim();
   const method = activity + historyDigest(procedure).slice(0,24) + historyDigest(subject ?? "").slice(0,16);
-  return { method, label, subject: subject ?? "", choice, english };
+  return { method, label, subject: subject ?? "", object: action.object, choice, english };
 }
 
 // This is a similarity sketch, not anonymization. It is scoped, short lived
@@ -141,8 +146,14 @@ export function accumulate(state: Accumulation, endpoint: SqliteEmbeddingEndpoin
       sketch: sketch(vectors[2*i]!), ...(alt && { signature: alt.signature, intent: sketch(vectors[2*i+1]!) }),
       ...(alt?.supportOnly && !stamp && { supportOnly: true }) };
     const same = (v: Vote) => v.method.startsWith(method.slice(0,48));
-    const conflict = (v: Vote) => !vote.supportOnly && !same(v) &&
-      (v.method.startsWith(method.slice(0,24)) && near(vote.sketch,v.sketch) &&
+    const sameActivity = (v: Vote) => !!stamp && v.method.startsWith(method.slice(0,24));
+    // Interleaved choices about two named objects can share the same
+    // verb and be neighbours in both views. Keep them separate, but
+    // do not generalize to the bare verb when their procedures differ.
+    const distinct = (v: Vote) => !!stamp?.subject && sameActivity(v) &&
+      !v.method.endsWith(unknownSubject) && !v.method.endsWith(method.slice(48));
+    const conflict = (v: Vote) => !vote.supportOnly && !same(v) && !distinct(v) &&
+      (sameActivity(v) && near(vote.sketch,v.sketch) &&
         !(v.signature && vote.signature && compatible([vote,v])) ||
         !!vote.signature && !!v.signature && !v.signature.startsWith(vote.signature.slice(0,8)) &&
         near(vote.sketch,v.sketch,78) && near(vote.intent!,v.intent!,86));
@@ -153,8 +164,14 @@ export function accumulate(state: Accumulation, endpoint: SqliteEmbeddingEndpoin
       state.drafts = state.drafts.filter(d => !supports.get(d)?.some(v => invalid.has(v)));
     }
     if (votes.some(v => v.proof === proof || v.chat === row.session && same(v))) continue;
+    const scoped = votes.some(v => distinct(v) && !same(v));
     const witnesses = [vote];
-    for (const entry of votes) if (same(entry) && entry.model === model && entry.at <= vote.at &&
+    // A newly authorized backfill can arrive after more recent turns.
+    // Only an identical activity, subject and procedure may borrow newer
+    // evidence. Never use old wording to summarize a later paraphrase.
+    // The conflict check above still gives a later correction priority.
+    for (const entry of votes) if (same(entry) && (!scoped || entry.method === method) && entry.model === model &&
+        (entry.at <= vote.at || !!stamp?.subject && entry.method === stamp.method) &&
         witnesses.every(v => v.proof !== entry.proof && v.chat !== entry.chat && near(v.sketch,entry.sketch))) {
       witnesses.push(entry);
     }
@@ -165,7 +182,8 @@ export function accumulate(state: Accumulation, endpoint: SqliteEmbeddingEndpoin
       // Try the closest procedures first. Check every pair in the
       // resulting group, never just A→B→C.
       const support = [vote];
-      const neighbours = votes.filter(v => v.signature && v.at <= vote.at && compatible([vote,v]))
+      const neighbours = votes.filter(v => v.signature && v.at <= vote.at &&
+        !(distinct(v) && (scoped || !same(v))) && compatible([vote,v]))
         .map(v => ({ v, cost: distance(v.sketch, vote.sketch) + distance(v.intent!, vote.intent!) }))
         .sort((a,b) => Number(!!a.v.supportOnly)-Number(!!b.v.supportOnly) || a.cost - b.cost || b.v.at - a.v.at);
       for (const { v } of neighbours) {

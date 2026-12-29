@@ -829,8 +829,23 @@ export async function handleAgentLoop(
   const checkLookups = () => lookups?.engaged && reviewingReads();
   const localEvidence = () => progress.reads > 0 || aggregateDelivered ||
     [...collected.values()].some(e => e.source_type !== "web");
-  const lookupGap = (raw: string) => checkLookups()
-    ? lookups?.gap(parseModelAnswer(raw).text, otherSource(), !!lookups.library && localEvidence()) : undefined;
+  const checkPassages = () => !!lookups && collected.size > 0 && reviewingReads();
+  const lookupGap = (raw: string, preview = false) => {
+    if (!lookups || !(checkLookups() || checkPassages())) return;
+    const draft = parseModelAnswer(raw);
+    const gap = lookups.gap(draft.text, otherSource(), lookups.library && localEvidence());
+    if (gap || !collected.size || !draft.text) return gap;
+    const passages = [...collected.values()].filter(hit=>hit.source_type !== "web" && scopes.includes(hit.visibility));
+    if (!passages.length) return;
+    if (/\[ev_[\w-]+\]/.test(draft.text)) {
+      const review = reviewAnswer({text:draft.text, route:"AGENT_LOOP", claimed_evidence_ids:draft.evidence_ids,
+        collected_evidence:[...collected.values()], visible_scopes:scopes});
+      // A local fix is sufficient for swaps and redundant markers. Withhold
+      // the uncorrected stream without spending another generation on it.
+      if ((preview && review.text !== draft.text) || review.warnings.includes("CITATION_REVIEW_PENDING")) return "citations";
+    }
+    if (lookups.missingSubjects(draft.text, passages.map(hit=>hit.text))) return "omitted";
+  };
   const discoveryTools = new Set(["catalog.query", "workspace.list_files", "workspace.search_files", "knowledge.search", "web.search"]);
   const focusOnSources = () => canExpand && !deniedCounts.size && progress.repeatedSearches > 0 &&
     (progress.repeatedSearches > 1 || progress.readListedFiles(ctx.location?.workspace_id));
@@ -1314,9 +1329,9 @@ export async function handleAgentLoop(
       stepWarnings,
       {
         ...(!answerOnly ? { tools: offered, deferTextForToolCall: true } : {}),
-        ...(checkLookups() || clarifyScope || longTask || plan.change || plan.engineering || plan.requiresRun || plan.avoidRun || progress.attempted || progress.advancingRounds || checkGaps || ctx.strict_grounding ? {
+        ...(checkLookups() || checkPassages() || clarifyScope || longTask || plan.change || plan.engineering || plan.requiresRun || plan.avoidRun || progress.attempted || progress.advancingRounds || checkGaps || ctx.strict_grounding ? {
           acceptText: (text: string, response) => !clarifyScope && !response.output_truncated && !response.tool_calls?.length &&
-            !checkGaps && !pendingFiles && !needsTests && !lookupGap(text) &&
+            !checkGaps && !pendingFiles && !needsTests && !lookupGap(text,true) &&
             !unavailablePackages.size && !pendingOfficeEdits.size && !sums?.pending && !sums?.claim(text,written) &&
             !reportedUnfinished && !awaitingRevision.size && !fieldConflict(text) && assess(text).state==="clear" &&
             !unstructuredCall(text) && (!ctx.strict_grounding || !!collected.size) && !deps.signal?.aborted && nowMs(deps) < turnDeadline &&

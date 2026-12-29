@@ -28,7 +28,8 @@ import {
   type UserProfileCategory,
 } from "@savalet/contracts";
 import { AuditTrail, distinctEvidenceWindows, evaluatePolicy, evidenceWindow, redactText } from "@savalet/policy-core";
-import { createUserProfileService, externalPreference, projectStatement, type UserProfileService } from "@savalet/profile-user";
+import { buildAgentProfileMarkdown, createUserProfileService, externalPreference, isLesson, normalizeProfileKey, projectStatement, type UserProfileService } from "@savalet/profile-user";
+import { discoverProjects, isProjectEntry, projectCall, projectScopes } from "./project-memory.ts";
 import {
   buildContextBrief,
   evidenceRetrievalParams,
@@ -501,11 +502,16 @@ function createExecutor(
     }
 
     try {
-      const exported = await service.exportProfile(ctx, {
+      let exported = await service.exportProfile(ctx, {
         scope_filter: requested,
         ...(allDomains ? { all_domains: true } : {}),
         include_drafts: booleanArg(args, "include_drafts"),
       });
+      // The generic export (even include_drafts) is not a project history API.
+      if (exported.entries?.some(isProjectEntry)) {
+        exported = { ...exported, entries: exported.entries.filter(entry => !isProjectEntry(entry)) };
+        exported.markdown_snippet = buildAgentProfileMarkdown(exported);
+      }
       const conciseText =
         typeof exported.markdown_snippet === "string" && exported.markdown_snippet.trim().length > 0
           ? exported.markdown_snippet.trim()
@@ -619,9 +625,9 @@ function createExecutor(
     });
     const excerpt = stringArg(args, "excerpt", { required: true, min: 1, max: 1000 });
     if (
-      typeof key !== "string" ||
+      typeof key !== "string" || isLesson(normalizeProfileKey(key)) ||
       typeof value !== "string" ||
-      typeof sourceSessionId !== "string" || /^(?:agent:|(?:knowledge_synthesis|conversation_synthesis|manual_webui)$)/i.test(sourceSessionId.trim()) ||
+      typeof sourceSessionId !== "string" || /^(?:agent:|mcp:project:|(?:knowledge_synthesis|conversation_synthesis|manual_webui)$)/i.test(sourceSessionId.trim()) ||
       typeof excerpt !== "string"
     ) {
       return toolError("INVALID_ARGUMENTS");
@@ -821,6 +827,34 @@ function createExecutor(
         return searchEvidence(args, signal);
       case "savalet_slice_evidence":
         return sliceEvidence(args, signal);
+      case "savalet_propose_handoff":
+      case "savalet_resume_task": {
+        const workspace = args.workspace_id;
+        const ctx = contextFor(name);
+        const write = name === "savalet_propose_handoff";
+        if (!write && workspace === undefined) {
+          const scopes = allowedScopes.filter(scope => scope.startsWith("ws:") && policy(ctx, "profile.user.read", { scope }).allowed);
+          if (!scopes.length) return toolError("SCOPE_FORBIDDEN");
+          if (!options.profile_user) return toolError("PROFILE_SERVICE_UNAVAILABLE");
+          try {
+            return await discoverProjects(args.topic, ctx, scopes, options.profile_user, options.ipc, signal);
+          } catch {
+            signal?.throwIfAborted();
+            return toolError("PROFILE_EXPORT_FAILED");
+          }
+        }
+        if (typeof workspace !== "string" || !WORKSPACE_ID_PATTERN.test(workspace)) return toolError("INVALID_ARGUMENTS");
+        const scopes = projectScopes(workspace, allowedScopes).filter(scope =>
+          policy(ctx, "profile.user.read", { scope }).allowed && (!write || policy(ctx, "profile.user.write", { scope }).allowed));
+        if (!scopes.length) return toolError("SCOPE_FORBIDDEN");
+        if (!options.profile_user) return toolError("PROFILE_SERVICE_UNAVAILABLE");
+        try {
+          return await projectCall(args, write, ctx, options.profile_user, options.ipc, scopes, workspace, current, signal);
+        } catch {
+          signal?.throwIfAborted();
+          return toolError(write ? "PROFILE_WRITE_FAILED" : "PROFILE_EXPORT_FAILED");
+        }
+      }
       case MCP_DRAFT_TOOL_NAME:
         return proposeProfileDraft(args);
       case MCP_ANNOTATION_TOOL_NAME:

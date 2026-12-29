@@ -4228,6 +4228,30 @@ test("a missing deliverable rolls back the automatic batch, resume restores once
   for (const name of next.work_task.files) assert.equal(readFileSync(join(mountedPath,name),"utf8").trim(),"ready");
 });
 
+test("a wrong filename in the completion report does not write or roll back a second file", async t => {
+  for (const repaired of [true,false]) await t.test(repaired ? "corrected" : "fallback receipt", async t => {
+    const llm = new MockLlmGateway({ handler: ({call_index}) => call_index === 0
+      ? {tool_calls:[{ call_id:"save_note", tool_name:"local_notes.write",
+          arguments:{workspace_id:MOUNTED_ID,rel_path:"result.md",mode:"create",content:"ready"} }]}
+      : {text:repaired && call_index === 2 ? "已保存 result.md。" : "已保存 wrong.md。"} });
+    const { request, mountedPath, partition_id } = await workFixture(t,llm);
+    const { body, events } = await request("POST","/api/chat/stream",{
+      permission_mode:"auto_write", interaction_mode:"work", partition_id,
+      session_id:"work-report-path", message:"请创建 result.md，内容为 ready。",
+    });
+    assert.equal(llm.callCount,3);
+    assert.equal(llm.calls[2]!.options.tools,undefined);
+    assert.equal(body.work_task.stage,"completed",body.answer.text);
+    assert.ok(body.answer.warnings.includes("WORK_SUMMARY_RETRY"));
+    assert.equal(body.answer.warnings.includes("UNSUPPORTED_COMPLETION"),!repaired);
+    assert.equal(body.answer.trace.filter((c:ToolCall)=>c.tool_name==="local_notes.write").length,1);
+    assert.deepEqual(readdirSync(mountedPath),["result.md"]);
+    assert.equal(readFileSync(join(mountedPath,"result.md"),"utf8").trim(),"ready");
+    assert.match(body.answer.text,/result\.md/);
+    assert.doesNotMatch(JSON.stringify(events),/wrong\.md/);
+  });
+});
+
 test("controlled creation of multiple files pauses between approvals and cannot replay the first file", async t => {
   const proposal = (rel_path: string) => ({
     call_id: "write_" + rel_path, tool_name: "local_notes.write",

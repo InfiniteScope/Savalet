@@ -183,7 +183,20 @@
 
 目标解析和自然语言声明检查是启发式的。没有明确文件名的交付、跨段条件和省略表达可能漏判。摘录可能省去重要上下文，取到一份文件的部分正文不代表已读完全篇，引用存在也不能证明结论正确。复杂代码仍需独立测试，表格应按原数据核算，办公文档仍需在目标软件中复核排版。自动扩步和纠偏的效果需要单独测量成功率、调用量和耗时。
 
+### 逐项对照原文和写入回执
+
+[引文核对](../packages/orchestrator/src/claim-attribution.ts)在[权限和编号终审](../packages/orchestrator/src/review.ts)之后运行，适用于本地问答和工具循环。核对范围限于本轮已经引用、编号唯一且可见的本地片段。网页、未引用的检索候选、标题相似度都不参与换引。检查不联网，也不另建索引。
+
+- 引文紧跟独立句时，若另一个已引片段独有该完整原句，可以纠正贴错的编号。同一处重复编号会合并。整句命中后，只去掉同组里与原句没有词面关联的旁引。对一段多句或多个片段共同支撑的答案，保留有歧义的引用。只在其他位置也不再使用某编号时才从证据列表移除。
+- 单一出处中有措辞相同而数字不同的句子，或明确标为原文的引语在所引正文中找不到时，最终答复在原位置显示 `[unverified-evidence]`，并给出 `CITATION_REVIEW_PENDING`。该标记提示检查原文，无法推断近义改写是否正确，也无法证明遗漏的上下文没有例外条款。
+- 当用户明确要求逐项查证多个编号或引号里的名称，答复只点出其中一部分时，系统会检查其他名称是否出现在本轮已获准读取的正文中。若有遗漏，按用户提问顺序给出待核对序号。条件请求、只用先后次序作答的情况、需要推断的自由文本主题不做这种判定。
+- 在主人普通 Work 的只读答复中，数值或引文疑点与分项遗漏共用一次无工具重答机会。只使用已取得的观察，原有的步数、时间、权限检查仍生效。修正成功会产生一次真实的模型请求和相应的输入、输出用量。没有剩余步骤或重答仍有问题时，明确指出缺口并返回 `WORK_INCOMPLETE`。本地问答的终审只做本地核对。
+- [文件核对](../packages/orchestrator/src/routes/work-review.ts)比较已确认写入的相对路径与答复中明确宣称写好、生成或修改的文件列表。即使总数正确，名称对不上也会重新核对报告。允许只报文件名，无法根据同名文件推断目录。示例、计划、引文、绝对路径不作为写入目标。若报告仍不可信，以实际回执列出文件。仅因汇报写错名称，不执行新写入，也不撤销已经核实的正确文件。
+
 ## 借鉴与取舍
+
+- [CiteGuard（ACL 2026）](https://aclanthology.org/2026.acl-long.282/)研究引用与正文的对应关系。[ALCE 的开源评测](https://github.com/princeton-nlp/ALCE)分别衡量答案正确性与引用质量。这里采用可在本机核实的原句、引语和数字检查，没有引入额外的语义判别模型。
+- [OverclaimBench](https://arxiv.org/abs/2609.20812) 用操作轨迹核对完成声明，[EverydayBench](https://arxiv.org/abs/2611.25146) 关注任务是否满足实际要求。两篇为预印本。这里将文件回执与汇报内容分开核对，仍需独立验收成品质量。
 
 - OpenCode 的 [SessionStep](https://github.com/anomalyco/opencode/blob/dev/packages/core/src/session/runner/step.ts) 分开表示继续执行、重试、空响应和输出限制。[上下文压缩](https://github.com/anomalyco/opencode/blob/dev/packages/core/src/session/compaction.ts)保留近期原文，另记已完成、进行中、阻碍与下一步。这里按运行时回执形成简短进度，不另起后台模型。
 - Pi 的 [agent-loop](https://github.com/earendil-works/pi/blob/main/packages/agent/src/agent-loop.ts) 在下一轮开始前处理新上下文和继续条件，[压缩逻辑](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/src/core/compaction/compaction.ts)区分读过与改过的文件，[会话逻辑](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/src/core/agent-session.ts)区分上下文溢出和暂时性错误。这里复用已授权的本轮结果与任务日志，保留用户确认、限额和审计，不开放任意命令。
@@ -192,6 +205,8 @@
 - [ProSPECT](https://arxiv.org/abs/2612.12854) 研究动作是否确实推动了外部状态。[AgentRewind](https://arxiv.org/abs/2608.14380) 将受控环境和上下文一起恢复。两篇为预印本，本文借鉴进度与恢复的判断方法。Savalet 无法恢复脚本、外部服务或其他程序的副作用。[ICLR 2026 的 ROGA](https://openreview.net/pdf?id=KTyLxtODB9) 区分执行成功率与任务成功率。[GDPval](https://openai.com/index/gdpval/) 由专业人员评估实际交付物。这些结果不能外推为本仓库的成绩。
 
 ## 离线复核
+
+[引文反例](../packages/orchestrator/src/claim-attribution.test.ts)覆盖错引、重复引用、跨句支持、数值精度、原文缺失和同编号跨权限冲突。[工具循环测试](../packages/orchestrator/src/work-loop.test.ts)使用模拟网关，检查剩余步骤、漏项、禁用工具的重答和错误草稿不进入流式正文。[本机文件测试](../apps/server/src/workspace-write-policy.test.ts)用独立临时目录、HTTP 和真实文件读取，模拟模型汇报了另一文件名，分别检查修正成功和回退到回执两种情况。仅有一次实际写入，文件和目录状态由测试直接核对。
 
 在仓库根目录运行以下命令。
 

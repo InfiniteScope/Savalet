@@ -11,7 +11,19 @@ import {
   detectLocalAgents,
   scanLocalClients,
   previewLocalAgentInstall,
+  renderInstalledSkillMarkdown,
 } from "./agent-installer.ts";
+
+test("bundled and fallback skills lead with MCP and preserve a denial before CLI examples", t => {
+  const root = mkdtempSync(join(tmpdir(), "savalet-skill-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const dir of [root, join(import.meta.dirname, "../../..")]) {
+    const text = renderInstalledSkillMarkdown(dir, "win32");
+    const commands = text.indexOf("```powershell");
+    assert.ok(text.includes("savalet_resume_task") && text.indexOf("savalet_resume_task") < commands);
+    assert.match(text.slice(0, commands), /工具拒绝访问时停止/);
+  }
+});
 
 test("scan distinguishes config leftovers, broken shims and programs without an adapter", t => {
   const root = mkdtempSync(join(tmpdir(), "savalet-scan-"));

@@ -97,6 +97,23 @@ test("reporting a scoped count or additional output is distinct from contradicti
   ]) assert.ok(!receiptConflict(claim,progress),claim);
 });
 
+test("a report is checked against received relative paths, never against examples, inputs or proposed names",()=>{
+  const progress = new WorkProgress();
+  for (const path of ["docs/plan.md","src/build.test.ts","docs/review A.txt"]) progress.files.set(path,"matched");
+  for (const claim of [
+    "已生成 archive/plan.md。","已保存 plan.md 和 summary.md。",
+    "I updated \x60src/build.test.ts\x60, \x60out.txt\x60.","Saved \x60docs/review B.txt\x60.",
+    "更新计划如下。\n- 已导出结果表.csv",
+  ]) assert.equal(receiptConflict(claim,progress),true,claim);
+  for (const claim of [
+    "已生成 plan.md。","已更新 src\\build.test.ts。","已生成 \x60./docs/review A.txt\x60。",
+    "I saved docs/plan.md and src/build.test.ts.","已更新 legacy.md 的链接。",
+    "文档中写着“已创建 sample.md”。","建议创建 missing.md。","已生成 chart.svg？",
+    "Updated settings.version to the new value.","Saved \x60D:\\out\\plan.md\x60.",
+    "~~~\n已创建 sample.md。\n~~~","> Saved ghost.txt.",
+  ]) assert.equal(receiptConflict(claim,progress),false,claim);
+});
+
 test("an outstanding file edit or approval is distinct from an unrun check and source caveats", () => {
   const progress = new WorkProgress();
   progress.files.set("report.md","matched");

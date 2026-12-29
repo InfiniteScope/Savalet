@@ -259,7 +259,7 @@ test("MCP initialize negotiates protocol and advertises the compact tool table",
   assert.equal(ping.id, "ping-1");
 });
 
-test("tools/list exposes 5 read-only tools plus 2 controlled draft/annotation tools", async () => {
+test("tools/list exposes 6 read-only tools plus 3 controlled draft/annotation tools", async () => {
   const { server } = makeServer();
   const response = await rpc(server, "tools/list");
   const tools = (response.result as { tools: Array<Record<string, any>> }).tools;
@@ -267,13 +267,13 @@ test("tools/list exposes 5 read-only tools plus 2 controlled draft/annotation to
     tools.map((tool) => tool.name).sort(),
     [...MCP_TOOL_NAMES].sort(),
   );
-  assert.equal(tools.length, 7);
+  assert.equal(tools.length, 9);
   for (const tool of tools) {
     assert.equal(tool.annotations.destructiveHint, false);
     assert.equal(tool.annotations.openWorldHint, false);
     assert.ok(!/(write_file|delete|shell|exec)/i.test(tool.name));
     assert.equal(tool.inputSchema.type, "object");
-    if (tool.name === MCP_DRAFT_TOOL_NAME || tool.name === MCP_ANNOTATION_TOOL_NAME) {
+    if (tool.name === MCP_DRAFT_TOOL_NAME || tool.name === MCP_ANNOTATION_TOOL_NAME || tool.name === "savalet_propose_handoff") {
       assert.equal(tool.annotations.readOnlyHint, false);
     } else {
       assert.equal(tool.annotations.readOnlyHint, true);
@@ -1018,7 +1018,7 @@ test("stdio runner emits one JSON-RPC response per request line in order", async
   assert.equal(first.id, 1);
   assert.equal(second.id, 2);
   assert.equal((second.result as { tools: unknown[] }).tools.length, 4);
-  assert.equal(_unused.listTools().length, 7);
+  assert.equal(_unused.listTools().length, 9);
 });
 
 test("production stdio entry discovers tools without touching storage and lazy-loads reviewed preferences", async t => {
@@ -1233,7 +1233,7 @@ test("modern HTTP discovers and executes without a session, with a fresh permiss
       return result;
     };
     assert.deepEqual((await post("server/discover", true)).capabilities, { tools: {} });
-    assert.equal((await post("tools/list", true)).tools.length, 7);
+    assert.equal((await post("tools/list", true)).tools.length, 9);
     const params = { name: "savalet_get_user_profile", arguments: { domain: "global" } };
     assert.match(JSON.stringify(await post("tools/call", true, params)), /回答先给结论/);
     assert.equal((await post("tools/list", false)).tools.length, 4);
@@ -1243,6 +1243,45 @@ test("modern HTTP discovers and executes without a session, with a fresh permiss
     assert.equal(profile.exports.length, 1);
     assert.match(JSON.stringify(await post("tools/call", true, params, true)), /回答先给结论/);
     assert.equal(profile.exports.length, 2);
+  });
+});
+
+test("HTTP handoffs respect per-request identity and never inherit automatic annotation approval", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "savalet-http-project-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const service = createUserProfileService({ storage_path: join(dir, "test.json") });
+  const records: Array<{ status: string }> = [];
+  const handler = createMcpHttpHandler({
+    ipc: createMockSavaletdClient({ workspaces: [{ workspace_id: "notes", frozen: false, auto_update: true }] }),
+    allowed_scopes: ["blog-public", "global", "ws:notes"], profile_user: service, auto_approve_annotations: true,
+    on_telemetry: record => records.push(record),
+    authenticate: req => req.headers.authorization === "Bearer owner" ? { role: "owner" } :
+      req.headers.authorization === "Bearer limited" ? { role: "owner", allowed_scopes: ["global"] } : { role: "guest" },
+  });
+  await withHttpServer(handler, async base => {
+    const post = async (name: string, args: object, who = "owner") => {
+      const { body, headers } = modernHttp("tools/call", { name, arguments: args });
+      const res = await postJson(base + "/mcp", body, { ...headers, Authorization: "Bearer " + who, Origin: base });
+      return toolPayload(await res.json() as JsonRpcResponse);
+    };
+    const target = { workspace_id: "notes", topic: "Choreography" };
+    const write = { ...target, kind: "decision", decision: "Keep the duet", reason: "Audience request" };
+    assert.equal((await post("savalet_propose_handoff", write)).status, "draft");
+    assert.equal(records[0]?.status, "draft");
+    assert.deepEqual((await post("savalet_resume_task", {})).workspace_ids, []);
+    const owner = { request_id: "review", session_id: "local", message: "", received_at: new Date().toISOString(),
+      viewer: { role: "owner" as const, user_id: "owner", visible_scopes: ["ws:notes"] },
+      location: { kind: "local" as const } };
+    const [entry] = await service.listEntries(owner, { status: "draft" });
+    await service.reviewDraft(owner, entry!.entry_id, "active");
+    for (const who of ["guest", "limited"]) {
+      assert.equal((await post("savalet_resume_task", {}, who)).error, "ACTION_FORBIDDEN");
+      assert.equal((await post("savalet_resume_task", target, who)).error, "ACTION_FORBIDDEN");
+      assert.equal((await post("savalet_propose_handoff", write, who)).error, "ACTION_FORBIDDEN");
+    }
+    assert.deepEqual((await post("savalet_resume_task", {})).workspace_ids, ["notes"]);
+    assert.match((await post("savalet_resume_task", target)).records[0].summary, /Keep the duet/);
+    assert.doesNotMatch(JSON.stringify(records), /Choreography|Keep the duet|Audience request/);
   });
 });
 

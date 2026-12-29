@@ -87,6 +87,23 @@ export class LookupBindings {
   get started() { return this.checked.size > 0; }
   get pending() { return [...this.inputs.values()].filter(p => !this.checked.has(p)); }
 
+  // A local search can return several requested subjects in one result,
+  // without a one-to-one tool argument. Check for dropped labels only when
+  // the answer actually enumerates by those labels, not by position.
+  omitted(answer: string, passages: Iterable<string>) {
+    if (this.inputs.size < 2) return [];
+    const names = (s:string) => this.mentions(s).map(name=>name.toLowerCase());
+    const named = new Set(names(answer.replace(/\[ev_[\w-]+\]/g,"")));
+    const missing = [...this.inputs].filter(([name])=>!named.has(name.toLowerCase()));
+    if (!missing.length || missing.length === this.inputs.size) return [];
+    const found = new Set<string>(), wanted = new Set(missing.map(([name])=>name.toLowerCase()));
+    for (const passage of passages) {
+      for (const name of names(passage)) if (wanted.has(name)) found.add(name);
+      if (found.size === wanted.size) break;
+    }
+    return missing.filter(([name])=>found.has(name.toLowerCase())).map(([,pos])=>pos);
+  }
+
   coverage() {
     if (!this.size) return "";
     const unchecked = this.pending;

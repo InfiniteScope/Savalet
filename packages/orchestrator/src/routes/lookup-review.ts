@@ -30,13 +30,15 @@ function identifiers(text: string) {
   return new Set(normalize(text).match(codes) ?? []);
 }
 
-export type LookupGap = "library" | "items" | "source" | "empty" | "description" | "fields" | "answer" | "format";
+export type LookupGap = "library" | "items" | "source" | "empty" | "description" | "fields" | "answer" | "format" | "citations" | "omitted";
 
 export function answerReviewOnly(gap: LookupGap) {
-  return gap === "fields" || gap === "answer" || gap === "format";
+  return gap === "fields" || gap === "answer" || gap === "format" || gap === "citations" || gap === "omitted";
 }
 
 export function correctionHint(gap: LookupGap) {
+  if (gap === "citations") return "上一稿中有数值或直接引语与所引片段不符。用已有正文逐项核对原问题，保留有依据的结论及对应 [ev_xxx]，无法确认的说明缺口。不要调用工具。";
+  if (gap === "omitted") return "逐项核对已有资料，保留每个已核实的答案，说明各项缺失的依据。不要调用工具。";
   if (gap === "library") return "上一份草稿没有取得所需的本机资料。请用本轮提供的原生工具调用查证，正文中的调用示例不会执行。";
   if (gap === "format") return "刚才的草稿可能缺少用户要求的格式。沿用已核实的内容，只调整答复，不执行操作。";
   if (gap === "fields") return "按用户指定的字段逐项对照已有回执，刚才的答复可能遗漏或写错了原始编号、数值或时间。只写相关且可核实的值，冲突或缺失要说明。";
@@ -88,6 +90,7 @@ export class LookupReview {
   private retriedRead = false;
   private retriedAnswer = false;
   private answerHint = "";
+  private omissions:number[] = [];
 
   constructor(message: string, tools: readonly ToolDescriptor[], allowLibrary = true) {
     this.library = allowLibrary && tools.some(t => t.name === "knowledge.search" && t.action === "knowledge.search") &&
@@ -131,6 +134,11 @@ export class LookupReview {
   get candidates() { return this.handles.size; }
   get verifying() { return this.retriedRead || this.retriedAnswer; }
   get summaryOnly() { return this.retriedAnswer; }
+  missingSubjects(answer:string, passages:Iterable<string>) {
+    if (!this.independent || !this.enumerate || /[?？]$/.test(answer)) return false;
+    this.omissions = this.bindings.omitted(answer, passages);
+    return this.omissions.length > 0;
+  }
   canRead(name: string) { return this.readers.has(name); }
   extension(name: string) { return this.extensions.has(name); }
   position(call: ToolCall) { return this.positions.get(call); }
@@ -395,6 +403,7 @@ export class LookupReview {
     this.retriedAnswer = summarize;
     this.retriedRead = !summarize;
     this.answerHint = correctionHint(gap) + (gap === "format" ? this.format.hint() : "");
+    if (gap === "omitted") this.answerHint += "按问题中对象首次出现的顺序，上一稿未逐项说明的序号为 " + this.omissions.join("、") + "。";
     return true;
   }
 
@@ -406,6 +415,12 @@ export class LookupReview {
     }
     // Preserve a usable draft. WORK_INCOMPLETE is reported outside it.
     if (gap === "format") return text;
+    if (gap === "citations") return text + "\n\n" + (english
+      ? "Some figures or quotations could not be verified against their cited passages."
+      : "部分数值或引语与所引片段未能核对，请查看原文。");
+    if (gap === "omitted") return text + "\n\n" + (english
+      ? "I couldn't verify a separate answer for items " + this.omissions.join(", ") + "."
+      : "按问题中的对象顺序，第 " + this.omissions.join("、") + " 项尚未逐一核对。");
     if ((gap === "items" || gap === "fields") && !otherSource && this.bindings.check(text) === "swapped") {
       return english ? "I couldn't reliably match the results to the requested items." : "本轮未能可靠核对各项与结果的对应关系。";
     }

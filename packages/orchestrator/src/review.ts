@@ -1,6 +1,7 @@
 import type { Evidence, EvidenceSummary, RouteKind } from "@savalet/contracts";
 import { redactText } from "@savalet/policy-core";
 import { buildEvidenceSummaries, evidenceVisibleForRoute } from "./evidence-summary.ts";
+import { alignCitations } from "./claim-attribution.ts";
 import { isRecord, safeLabel, uniqueStrings } from "./shared.ts";
 
 export interface ReviewAnswerInput {
@@ -141,6 +142,26 @@ export function reviewAnswer(input: ReviewAnswerInput): ReviewAnswerResult {
     // scope/hallucination checks above, but remove both inline and fallback IDs.
     text = text.replace(/\[?\bev_[A-Za-z0-9_-]+\b\]?/g, "").replace(/[（(【]\s*[）)】]/g, "").trim();
     approved.length = 0;
+  } else if ((route === "LOCAL_RAG" || route === "AGENT_LOOP") && approved.length && text) {
+    const passages = new Map<string,Evidence>();
+    for (const id of approved) {
+      const rows = collectedById.get(id);
+      if (rows?.length === 1 && rows[0]!.source_type !== "web" &&
+          typeof rows[0]!.text === "string" && rows[0]!.text.trim()) {
+        passages.set(id, rows[0]!);
+      }
+    }
+    const alignment = alignCitations(text, passages);
+    if (alignment?.pending || alignment?.corrected) {
+      text = alignment.text;
+      const retained = new Set(extractEvidenceIds(text));
+      // The same ID may still support a separate claim elsewhere.
+      for (let i = approved.length - 1; i >= 0; i--) {
+        const id = approved[i]!;
+        if (alignment.removed.has(id) && !retained.has(id)) approved.splice(i,1);
+      }
+      if (alignment.pending) warnings.push("CITATION_REVIEW_PENDING");
+    }
   }
 
   return {

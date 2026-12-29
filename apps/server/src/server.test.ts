@@ -2077,7 +2077,7 @@ test("modern /mcp separates direct loopback, forwarded guests and explicit owner
   const root = mkdtempSync(join(tmpdir(), "savalet-http-interop-"));
   const config = makeConfig(root, { local_admin: { enabled: true, allow_loopback_without_token: true } });
   const { base } = await startServer(t, { notesRoot: root, config, env: {} });
-  assert.equal((await list(base)).length, 7);
+  assert.equal((await list(base)).length, 9);
   for (const header of ["X-Forwarded-For", "X-Real-IP", "Forwarded", "X-Forwarded-Host", "X-Forwarded-Proto"]) {
     const names = await list(base, { [header]: "127.0.0.1" });
     assert.equal(names.length, 4);
@@ -2097,7 +2097,7 @@ test("modern /mcp separates direct loopback, forwarded guests and explicit owner
   assert.equal((await list(secured.base)).length, 4);
   await list(secured.base, {}, 429);
   const owner = await list(secured.base, { Authorization: "Bearer " + OWNER_TOKEN });
-  assert.equal(owner.length, 7);
+  assert.equal(owner.length, 9);
   assert.ok(owner.includes("savalet_get_user_profile"));
 });
 

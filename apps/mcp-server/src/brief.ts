@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { fitBriefCitations, layoutBriefExcerpts } from "./brief-excerpts.ts";
 import { findDocumentSeries, hasHistoryQualifier, wantsSeriesOutline } from "./document-series.ts";
 import { roleForScopes } from "./access.ts";
+import { isProjectEntry, projectBrief, projectScopes } from "./project-memory.ts";
 import { textPrefix } from "./text.ts";
 import {
   formatAnnotationsMarkdown,
@@ -408,8 +409,9 @@ export async function loadProfileMarkdown(
   if (!decision.allowed) return undefined;
 
   const workspaces = ownerScopes.filter(s => s.startsWith("ws:"));
+  const aliases = workspaceId ? projectScopes(workspaceId, workspaces) : [];
   const workspace = workspaceId
-    ? workspaces.find(s => s === workspaceId || s === `ws:${workspaceId.replace(/^ws[_-]/, "")}`)
+    ? aliases[0] ?? workspaces.find(s => s === workspaceId || s === `ws:${workspaceId.replace(/^ws[_-]/, "")}`)
     : allowImplicitWorkspace && workspaces.length === 1 ? workspaces[0] : undefined;
   let scopeFilter = [...(workspace ? [workspace] : []), "global"];
   let domain: string = classifyScenarioDomain(query);
@@ -458,9 +460,16 @@ export async function loadProfileMarkdown(
       explicitDomain: !!raw && domain !== "global",
       small_talk: domain === "domain:casual_chat", allowTaskContext,
     };
-    const { entries, exampleHint } = await selectTaskContext(exported.entries, task, embedding);
-    const result = formatTaskBrief(entries, budget, exampleHint, exported.scenario_labels);
-    return { ...result, text: redactText(result.text) };
+    const granted = !raw && workspace && scopes.includes(workspace) && (aliases.length > 1 || exported.entries.some(isProjectEntry))
+      ? aliases.filter(scope => policyFor(options, ctx, "profile.user.read", { scope }).allowed) : [];
+    const project = workspaceId && workspace && granted.length
+      ? await projectBrief(options.ipc, ctx, options.profile_user, exported.entries, workspaceId, workspace, granted, query, budget)
+      : { text: "", truncated: false };
+    signal?.throwIfAborted();
+    const { entries, exampleHint } = await selectTaskContext(exported.entries.filter(e => !isProjectEntry(e)), task, embedding);
+    const remaining = project.text ? Math.max(0, budget - project.text.length - 2) : budget;
+    const result = formatTaskBrief(entries, remaining, exampleHint, exported.scenario_labels);
+    return { text: redactText([project.text, result.text].filter(Boolean).join("\n\n")), truncated: project.truncated || result.truncated };
   } catch {
     signal?.throwIfAborted();
     // 画像不可用时退化：仍然返回证据，不让整次打包失败。
@@ -555,7 +564,8 @@ export async function buildContextBrief(
   const header = `# Savalet 上下文速览\n查询：${query}\n作用域：${scopeLabel}\n`;
   let notes = approximate && hits.length ? APPROXIMATE_MATCH_NOTE + "\n" : "";
   if (userProfileMarkdown) {
-    notes += `\n## 用户偏好摘要\n${userProfileMarkdown}\n`;
+    notes += userProfileMarkdown.startsWith("# 项目交接") ? "\n" + userProfileMarkdown + "\n"
+      : `\n## 用户偏好摘要\n${userProfileMarkdown}\n`;
   }
   let rendered = header + notes;
   // A file mentioned in a table or a code example can have an unrelated ID.

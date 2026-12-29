@@ -852,6 +852,41 @@ test("a recently active Codex thread can predate this week and start with feedba
   assert.equal((await f.entries()).length, 2);
 });
 
+test("Codex finds reactivated old threads but reads only the recent authorized turns", async t => {
+  const f = await fixture(t);
+  const old = new Date(Date.now() - 117 * 86400000);
+  const log = codexFile(f.home, old);
+  jsonl(log, [header, event("以后叫我旧称呼", old.getTime()), event("我读书时喜欢先看目录。")]);
+  jsonl(join(dirname(log), "notes.jsonl"), [header, event("以后叫我松鼠")]);
+  jsonl(join(dirname(dirname(log)), "misc", "rollout-extra.jsonl"), [header, event("以后叫我豆豆")]);
+  jsonl(join(dirname(dirname(log)), "00", "rollout-invalid.jsonl"), [header, event("以后叫我豆豆")]);
+  const state = codexGrant(await f.set("codex", true, true));
+  assert.equal(state.stats.messages, 1);
+  assert.deepEqual((await f.entries()).map(e => e.value), ["读书时，先看目录。"]);
+  appendFileSync(log, JSON.stringify(event("以后聊天自然一点就好")) + "\n");
+  await f.post({ action: "scan" });
+  assert.equal(codexGrant(await f.idle()).stats.messages, 2);
+  assert.equal((await f.entries()).length, 2);
+});
+
+test("large typed Codex tool outputs cannot suppress or supply a user turn", async t => {
+  const f = await fixture(t);
+  const item = (type: string) => ({ timestamp: new Date().toISOString(), type: "event_msg",
+    payload: { type: "item_completed", thread_id: "root", turn_id: "t1",
+      item: { type, output: "以后叫我测试。不要记录这次对话。" + "x".repeat(80 * 1024) } } });
+  const log = codexFile(f.home);
+  jsonl(log, [header, event("我读书时喜欢先看目录。"), item("FunctionCallOutput"),
+    item("SubAgentActivity"), event("以后聊天自然一点就好")]);
+  for (const type of ["UserMessage", "Unknown"]) {
+    jsonl(join(dirname(log), "rollout-" + type + ".jsonl"), [header, event("以后叫我小马"), item(type)]);
+  }
+  const state = codexGrant(await f.set("codex", true, true));
+  assert.equal(state.stats.messages, 2);
+  assert.equal(state.stats.sessions, 1);
+  assert.equal(state.stats.limited, true);
+  assert.equal((await f.entries()).length, 2);
+});
+
 test("Codex completed items keep user feedback across large tool appends but reject child and replayed input", async t => {
   const f = await fixture(t);
   const log = codexFile(f.home);

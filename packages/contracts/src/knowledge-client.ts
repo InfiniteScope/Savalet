@@ -49,6 +49,7 @@ export function createLocalKnowledgeClient(options: KnowledgeClientOptions): Res
     lastMode: () => "daemon",
     health: ipc.health,
     listCatalog: ipc.listCatalog,
+    ...(ipc.workspaceActivity ? { workspaceActivity: ipc.workspaceActivity } : {}),
     ...(ipc.catalogSummary ? { catalogSummary: ipc.catalogSummary } : {}),
     recentChanges: ipc.recentChanges,
     searchIndex: ipc.searchIndex,

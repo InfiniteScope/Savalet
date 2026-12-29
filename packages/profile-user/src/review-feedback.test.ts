@@ -33,6 +33,25 @@ const original = "制作陶器时，先修坯，再上釉。";
 const variation = "制作陶器的时候，我通常先修坯然后上釉。";
 const changed = "制作陶器时，先修坯，再刻花。";
 
+test("a hand-written active preference prevents duplicate review without endorsing other choices or contexts", async t => {
+  const { profile, submit } = fixture(t);
+  const entry = await profile().upsertEntry({ ...owner(), session_id: "manual" }, {
+    user_id: "user-a", scope: "global", category: "workflow", key: "handwritten", value: original, origin: "explicit",
+  });
+  assert.equal(entry.status, "active");
+  assert.deepEqual(await submit(variation), []);
+  const input = { observation_count: 3, confidence: .7 };
+  const [narrower] = await submit(original.slice(0, -1) + "，仅在使用白瓷泥时。", input);
+  const [otherMethod] = await submit(changed.slice(0, -1) + "，仅在使用白瓷泥时。", input);
+  assert.equal(narrower?.status, "draft");
+  assert.equal(narrower.confidence, otherMethod?.confidence);
+  assert.equal((await submit(changed))[0]?.status, "draft");
+  assert.equal((await submit(variation, { user_id: "user-b" }))[0]?.status, "draft");
+  assert.deepEqual(await profile().listEntries(owner(), { status: "active" }), [entry]);
+  await profile().deleteEntry!(owner(), entry.entry_id, { suppress: false });
+  assert.equal((await submit(variation)).length, 1);
+});
+
 test("approval suppresses a variant across readers and supports only a corroborated narrower context", async t => {
   const { profile, submit } = fixture(t);
   const [initial] = await submit(original);

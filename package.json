@@ -26,6 +26,7 @@
     "connect:preferences": "node scripts/connect-preferences.ts",
     "eval:baseline": "pnpm --filter @savalet/eval baseline",
     "eval:external": "node scripts/run-check.mjs node --env-file-if-exists=.env.local eval/runners/external-live.mjs",
+    "eval:paired": "node scripts/run-check.mjs node eval/runners/run-paired.ts",
     "eval:delivery": "node scripts/run-check.mjs node eval/runners/run-work.ts --live --delivery",
     "eval:core": "node scripts/run-check.mjs node eval/runners/run-core.ts",
     "eval:transfer": "node scripts/run-check.mjs node eval/runners/run-transfer.ts",

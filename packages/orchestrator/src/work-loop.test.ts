@@ -157,6 +157,92 @@ const passage = (id:string,text:string,line:number,score=1) => ({
   content_version:"v1",title:"Evidence",text,score,locator:{workspace_id,path:"report.md",start_line:line,end_line:line},
 });
 
+test("local claim review repairs a contradicted citation or a dropped requested subject without new tools",async()=>{
+  const hits = [passage("ev_x","温室编号 GH-32。水箱容量为 45 升。",1),passage("ev_y","温室编号 GH-18。水箱容量为 38 升。",2)];
+  const full = "GH-32。水箱容量为 45 升 [ev_x]。GH-18。水箱容量为 38 升 [ev_y]。";
+  for (const draft of ["GH-32。水箱容量为 45 升 [ev_x]。",full.replace("45 升","48 升")]) {
+    const {llm,seen,result,streamed}=await simulate("在知识库中分别查一下 GH-32 和 GH-18 的水箱容量。",({call_index})=>
+      call_index === 0 ? {tool_calls:[search(0)]} : {text:call_index === 1 ? draft : full}, {},
+      ()=>({content:{hits}, evidence_ids:hits.map(hit=>hit.evidence_id)}));
+    assert.equal(llm.callCount,3);
+    assert.equal(llm.calls[2]!.options.tools,undefined);
+    assert.deepEqual(seen,[search(0)]);
+    assert.equal(result.text,full);
+    assert.doesNotMatch(streamed,/48 升/);
+    assert.deepEqual(result.evidence_ids,["ev_x","ev_y"]);
+    assert.ok(!result.warnings.includes("WORK_INCOMPLETE"));
+  }
+});
+
+test("local review skips questions, conditional instructions, unavailable labels and case differences",async()=>{
+  const hits = [passage("ev_f","Oak-27 is waterproof.",1),passage("ev_g","Fir-11 is water resistant.",2)];
+  const query = "Check both Oak-27 and Fir-11 in the library.";
+  for (const [question,reply] of [
+    [query,"Oak-27 or Fir-11, which do you want?"],
+    [query,"Oak-27 is waterproof and fir-11 is resistant."],
+    ["Check both Oak-27 and Spruce-14 in the library.","Oak-27 is waterproof."],
+    ["Check both Oak-27 and Fir-11 in the library if the first entry is missing.","Oak-27 is waterproof."],
+    [query,"The former is waterproof. The latter is water resistant."],
+  ] as const) {
+    const {llm,result}=await simulate(question,({call_index})=>call_index === 0
+      ? {tool_calls:[search(0)]} : {text:reply}, {},
+      ()=>({content:{hits}, evidence_ids:hits.map(hit=>hit.evidence_id)}));
+    assert.equal(llm.callCount,2,question);
+    assert.equal(result.text,reply);
+  }
+});
+
+test("the attribution check cannot exceed an explicit step limit or silently certify missing items",async()=>{
+  const hits = [passage("ev_m","螺旋桨型号“晨光”重 14 克。",1),passage("ev_n","螺旋桨型号“夜雨”重 22 克。",2)];
+  const {llm,seen,result}=await simulate("请分别查询“晨光”和“夜雨”两种螺旋桨的重量。",({call_index})=>
+    call_index === 0 ? {tool_calls:[search(0)]} : {text:"晨光重 14 克 [ev_m]。"},
+    {harnessConfig:{max_agent_steps:2}},()=>({content:{hits}, evidence_ids:["ev_m","ev_n"]}));
+  assert.equal(llm.callCount,2);
+  assert.deepEqual(seen,[search(0)]);
+  assert.ok(result.warnings.includes("WORK_INCOMPLETE"));
+  assert.match(result.text,/第 2 项/);
+  assert.deepEqual(result.evidence_ids,["ev_m"]);
+});
+
+test("clear swaps are repaired before display without an extra model request",async()=>{
+  const hits = [passage("ev_m","山脚营地八点开放。",1),passage("ev_n","山顶营地九点开放。",2)];
+  const draft = "山脚营地八点开放 [ev_n]。山顶营地九点开放 [ev_m]。";
+  const {llm,streamed,result}=await simulate("请查一下知识库的营地开放时间。",({call_index})=>
+    call_index === 0 ? {tool_calls:[search(0)]} : {text:draft},
+    {},()=>({content:{hits}, evidence_ids:["ev_m","ev_n"]}));
+  assert.equal(llm.callCount,2);
+  assert.equal(result.text,"山脚营地八点开放 [ev_m]。山顶营地九点开放 [ev_n]。");
+  assert.ok(!streamed.includes(draft));
+});
+
+test("a failed attribution retry cannot start a new operation or certify a disputed citation",async()=>{
+  for (const repeat of [true,false]) {
+    const draft = "最大功率为 17 W [ev_power]。";
+    const {seen,result,streamed}=await simulate("查询知识库中标注的最大功率。",({call_index})=>
+      call_index === 0 ? {tool_calls:[search(0)]} : call_index === 1 || repeat ? {text:draft} : {tool_calls:[write("wrong.md")]}, {},
+      ()=>({content:{hits:[passage("ev_power","最大功率为 12 W。",1)]}, evidence_ids:["ev_power"]}));
+    assert.deepEqual(seen,[search(0)]);
+    assert.deepEqual(result.evidence_ids,[]);
+    assert.ok(result.warnings.includes("WORK_INCOMPLETE"));
+    assert.doesNotMatch(streamed,/17 W/);
+    if (repeat) assert.ok(result.warnings.includes("CITATION_REVIEW_PENDING"));
+  }
+});
+
+test("reporting a different file at the same count retries only the summary and trusts actual receipts",async()=>{
+  for (const repair of [true,false]) {
+    const {seen,result,llm,streamed}=await simulate("请创建 report.md 文件。",({call_index})=>call_index === 0
+      ? {tool_calls:[write("report.md")]} : {text:repair && call_index === 2 ? "已保存 report.md。" : "已保存 ghost.md。"});
+    assert.equal(llm.callCount,3);
+    assert.equal(llm.calls[2]!.options.tools,undefined);
+    assert.ok(result.warnings.includes("WORK_SUMMARY_RETRY"));
+    assert.equal(result.warnings.includes("UNSUPPORTED_COMPLETION"),!repair);
+    assert.deepEqual(seen.map(call=>call.tool_name),["local_notes.write","workspace.read_file"]);
+    assert.match(result.text,/report\.md/);
+    assert.doesNotMatch(streamed+result.text,/ghost\.md/);
+  }
+});
+
 test("an ignored answer-only turn after duplicate reads is interrupted even without a write receipt",async()=>{
   for (const evidence of [false,true]) for (const answers of [false,true]) {
     const first=evidence ? search(0) : read("hours.md");

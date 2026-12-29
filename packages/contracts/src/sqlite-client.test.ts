@@ -1138,7 +1138,9 @@ test("an explicit IPC binding never switches to a readable index, even for outli
     const expected = status ? { http_status: status } : { code: "IPC_NETWORK_ERROR" };
     await assert.rejects(searchWithReference(client, params), expected);
     await assert.rejects(resolveDocumentOutline(client, { ...params, doc_id: "doc_tarjan" }), expected);
-    if (status) assert.deepEqual(calls, ["index.search", "catalog.list"]);
+    await assert.rejects(client.workspaceActivity!({}), expected);
+    if (status) assert.deepEqual(calls, ["index.search", "catalog.list", "workspace.activity"]);
+    assert.equal(client.setWorkspaceActivity, undefined);
     await assert.rejects(client.scanWorkspace({ workspace_id: "ws_blog", mode: "full" }), { code: "ACTION_FORBIDDEN" });
     assert.equal(client.registerWorkspace, undefined);
   }

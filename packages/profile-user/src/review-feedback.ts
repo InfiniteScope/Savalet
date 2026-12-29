@@ -70,7 +70,16 @@ export function reviewFeedback(entries: readonly UserProfileEntry[], corrections
   const prior = new Map(corrections.map(c => [c.entry_id, c.prior]));
   const dimension = (item: Choice, activity: string) => JSON.stringify([item.scope, item.category, activity]);
   for (const entry of entries) {
-    if (entry.user_id !== user || entry.status === "draft" || !entry.evidence.source_session_id.startsWith("agent:")) continue;
+    if (entry.user_id !== user || entry.status === "draft") continue;
+    if (!entry.evidence.source_session_id.startsWith("agent:")) {
+      // An owner's own standing instruction needs no second approval
+      // after a different reader reformats it. It is not another
+      // observation and must never raise the confidence of a new claim.
+      if (entry.status === "active" && entry.origin === "explicit" && wording(entry.value).activity) {
+        reviewed.add(feedbackId(entry));
+      }
+      continue;
+    }
     reviewed.add(feedbackId(entry));
     if (entry.status !== "active") continue;
     for (const id of prior.get(entry.entry_id) ?? []) reviewed.add(id);

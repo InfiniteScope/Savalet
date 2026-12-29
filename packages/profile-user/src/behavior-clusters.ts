@@ -226,6 +226,44 @@ export function collectVotes(views: BehaviorViews, ledger: Accumulation, endpoin
   accumulate(ledger, endpoint, rows, rows.flatMap(row => [...views.get(row)!]), fresh);
 }
 
+// A topic-heavy vector neighbourhood can mix several independent
+// procedures into every group, particularly on the very first scan.
+// Separate literal repeats before ranking paraphrases. Only use views
+// already encoded for this pass, never fetch more or expand a prompt.
+export function exactRoutines(available: Observation[], all: Observation[], fresh: Set<Observation>,
+    seen: Set<string>, views: BehaviorViews, now: number) {
+  const eligible = new Set(available);
+  const methods = new Map<string, Set<string>>();
+  const groups = new Map<string, Observation[]>();
+  const stamps = new Map<Observation, NonNullable<ReturnType<typeof decision>>>();
+  for (const row of all) {
+    const stamp = decision(row);
+    if (!stamp?.subject) continue;
+    const topic = stamp.label + (stamp.english ? " " : "") + stamp.subject;
+    const choices = methods.get(topic) ?? new Set<string>();
+    choices.add(stamp.method);
+    methods.set(topic, choices);
+    if (!eligible.has(row) || !views.has(row) || row.time > now || row.time <= now - 30 * 86400000) continue;
+    stamps.set(row, stamp);
+    const group = groups.get(topic) ?? [];
+    group.push(row);
+    groups.set(topic, group);
+  }
+  const proven: Proposal[] = [];
+  for (const [topic, group] of groups) {
+    if (group.length < 3 || methods.get(topic)?.size !== 1 || !group.some(row => fresh.has(row)) ||
+        new Set(group.map(row => row.session)).size !== group.length ||
+        new Set(group.map(row => compact(stamps.get(row)!.object))).size !== group.length) continue;
+    if (!group.every((row,i) => group.slice(i+1).every(other =>
+        similarity(views.get(row)![0], views.get(other)![0]) >= .43 &&
+        similarity(views.get(row)![1], views.get(other)![1]) >= .43))) continue;
+    const { label, choice } = stamps.get(group.at(-1)!)!;
+    const proposal = behaviorProposal(JSON.stringify({ topic, axis: label, method: choice }), group, all, seen);
+    if (proposal) proven.push(proposal);
+  }
+  return proven;
+}
+
 export async function behaviorGroups(available: Observation[], fresh: Set<Observation>,
     endpoint: SqliteEmbeddingEndpoint, limit: number, signal?: AbortSignal, authorized?: () => boolean,
     prepared?: BehaviorViews) {

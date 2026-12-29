@@ -8,6 +8,7 @@ import { createUserProfileService, externalHistorySuggestions, prepareHistoryDra
   type ConversationProfileSource, type UpsertProfileInput } from "./index.ts";
 import { accumulate, type Accumulation } from "./behavior-ledger.ts";
 import { historyDigest, historyWindow } from "./history-window.ts";
+import { reviewHistory } from "./history-review.ts";
 
 const owner: RequestContext = {
   request_id: "r", session_id: "mcp:local-history", message: "", received_at: "2026-01-01T01:00:00Z",
@@ -172,6 +173,47 @@ test("a verified refusal by any original witness retires only the unchanged cros
       assert.deepEqual(await profile.listEntries(owner), typeof action === "number" ? [other] : before);
       assert.equal(batch.receipts(receipts).length, typeof action === "number" ? 0 : 3);
     }
+  }
+});
+
+test("a multi-chat review binds only the independent source turns, and their refusal retires only untouched drafts", async t => {
+  const messages = ["整理候选讲师，按评分从高到低排列。", "把候选书单按评分从高到低排列。", "列出候选餐馆，请按评分从高到低排列。"];
+  const now = Date.UTC(2026, 2, 9);
+  const data = messages.map((text, i) => ({
+    session_id: "chat-" + i, title: "", history_identity: historyDigest("generation-" + i),
+    turns: [{ role: "user" as const, text, created_at: new Date(now - 3000 + i * 1000).toISOString() }],
+  }));
+  const result = await reviewHistory(data, {
+    mode: "deep", now, model: { async generate() {
+      return {
+        text: JSON.stringify({ rules: [{ topic: "整理候选", axis: "排序方式", kind: "repeat",
+          value: "整理候选时，按评分从高到低排列",
+          cite: Object.fromEntries(messages.map((m, i) => ["m" + (i + 1), m])) }] }),
+        usage: { model_calls: 1, model_tier: "fast", input_tokens: 20, output_tokens: 5, cached_tokens: 0, latency_ms: 1 },
+      };
+    } },
+  });
+  assert.equal(result.drafts.length, 1);
+  const item = result.drafts[0]!;
+  assert.equal(item.observation_count, 3);
+  for (const action of ["untouched", "edited", "active"]) {
+    const { profile, submit, draft } = await fixture(t);
+    const input: UpsertProfileInput = { ...item, user_id: "u", origin: "inferred", source_session_id: "agent:codex" };
+    const batch = prepareHistoryDrafts("codex", data, [], () => true);
+    batch.track(input, item, "c".repeat(64));
+    const [newDraft] = await submit(owner, [input], () => true, batch);
+    assert.ok(newDraft);
+    const receipts = batch.receipts([]);
+    assert.equal(receipts.length, 3);
+    assert.doesNotMatch(JSON.stringify(receipts), /候选|评分|generation-|chat-/);
+    if (action === "edited") await profile.updateEntry!(owner, newDraft.entry_id, { label: "改过的标题" });
+    if (action === "active") await profile.reviewDraft(owner, newDraft.entry_id, "active");
+    const before = await profile.listEntries(owner);
+    const turn = receipts[1]!.turn;
+    const refusal = prepareHistoryDrafts("codex", [], receipts, () => true, new Set([turn]));
+    await submit(owner, [], () => true, refusal);
+    assert.deepEqual(await profile.listEntries(owner), action === "untouched" ? [draft] : before);
+    assert.equal(refusal.receipts(receipts).length, action === "untouched" ? 0 : 3);
   }
 });
 
