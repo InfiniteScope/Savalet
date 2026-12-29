@@ -1,11 +1,11 @@
 {
-    "version":  "0.2.5",
-    "notes":  "Savalet 0.2.5 Beta 改进偏好学习、本机向量召回和长任务续做，新增终端交互与 MCP 自检，修复 macOS 窗口拖动。升级前请备份数据。",
-    "pub_date":  "2026-12-27T05:07:29Z",
+    "version":  "0.3.0",
+    "notes":  "Savalet 0.3.0 Beta：新增远程 API 与本机模型配置助手、个人插件与 DSH 桥接、冻结目录及后台任务进度。改进跨会话偏好学习、多目标任务核对、知识库检索和外部 Agent 连接。升级前请备份数据并保存工作。",
+    "pub_date":  "2026-12-29T10:29:14Z",
     "platforms":  {
                       "windows-x86_64":  {
-                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTOGtpbW03NlZhckVHRktFeW5EejhnZFphamJ1dkJDdEliVUF5bkFNNEdUN0x5VDZRMDhQNkxUbFlRT1hpaHBraDhMYVhXb3dLa1ErakROc1JSS3FuTHFKZTVSZDRoT1E0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MzQ4MDQ5CWZpbGU6U2F2YWxldF8wLjIuNV94NjQtc2V0dXAuZXhlCXZlcnNpb246MC4yLjUKRTU0ZGJFb25IdzZzaGV3d2tEekhiRUVkZmxRMG1rUXZ4MlpiVFFCZ1FEVlg2NjVVSmlPVDZkMEROZEh3VzZUVk1vbzNjR0Uya0F2emFJcmYvMHI0Q2c9PQo=",
-                                             "url":  "https://github.com/InfiniteScope/Savalet/releases/download/v0.2.5/Savalet_0.2.5_x64-setup.exe"
+                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTOGtpbW03NlZhckFJd2FvM1JmRC9RU3RGS3NxT3RidFYxMHM3STZzS0ZzOHFtOVgzY01YQXpuQnUyalNHS3VYZ1FzYkNzeDcwT3preGIvVHcrTHR0VVBFSUp3N1dxRVFBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NTQwMTUzCWZpbGU6U2F2YWxldF8wLjMuMF94NjQtc2V0dXAuZXhlCXZlcnNpb246MC4zLjAKWmYyRjh4MkV6eTJiK2llc2ovKzJ6U1ZGSnVOdzVzQmhEc2ZubWRHdjhZMTVnOHBmVWUzQjJtdDd0VUVLZElOMkh6WFFiT0ZLZGc4QUhPczBBSTRuQ1E9PQo=",
+                                             "url":  "https://github.com/InfiniteScope/Savalet/releases/download/v0.3.0/Savalet_0.3.0_x64-setup.exe"
                                          }
                   }
 }
