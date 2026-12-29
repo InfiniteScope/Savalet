@@ -1,6 +1,6 @@
 # Work 长任务的进度、恢复与交付
 
-适用于 Savalet 0.2.5 Beta
+适用于 Savalet 0.3.0 Beta
 
 [Work 编排](../packages/orchestrator/src/routes/agent-loop.ts)在每次模型请求前检查本轮已经取得的资料、文件写入回执与剩余要求。简单任务沿用已有路径，无需单独请求模型生成计划。模型给出的下一步建议仍须经过工具运行时、权限与审计。
 

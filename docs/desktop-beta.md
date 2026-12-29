@@ -1,4 +1,14 @@
-# 0.2 桌面体验与公测记录
+# 桌面体验与公测记录
+
+## 0.3.0 Beta
+
+[下载与完整更新日志](https://github.com/InfiniteScope/Savalet/releases/tag/v0.3.0) · [升级准备](windows-release.md#手动下载或升级) · [macOS 首次启动](desktop-platforms.md#构建与分发)
+
+- 第一次打开[配置助手](setup-assistant.md)，可直接用一个 API 模型，或选择在本机运行。已有对话模型、向量检索和[后台用途](background-models.md)可分开配置。
+- 知识库目录支持[冻结与关闭自动更新](folder-activity.md)。冻结时暂停检索和自动更新，关闭自动更新时仍能检索已有索引。主窗口和悬浮窗的圆环展示[后台任务](background-progress.md)。
+- 在「设置 → 插件 → 我的插件」管理技能、提示模板及[兼容工具](plugin-compatibility.md)。通过 [DSH 只读桥接](../examples/dsh-bridge/README.md)可按授权查询已有资料。Work 改进大工具目录下的检索、纠错和多项任务核对。
+- [偏好学习](preference-learning.md)可结合跨会话选择和审核反馈生成待审建议。外部记录需逐个客户端授权。「发现」增加中文论文和技术社区来源。
+- 修复部分简报截断、取消和重连问题。升级后请重新启动已连接的客户端，详见 [MCP 故障排查](mcp-reliability.md)。
 
 ## 0.2.5 Beta
 

@@ -34,10 +34,10 @@ Savalet 取自法语 <em>savoir</em>（知识）和 <em>valet</em>（贴身管�
 
 ## 核心功能
 
-- **文档检索与问答**　索引指定目录中的 Markdown、PDF 和 Office 文档。可限定检索范围，点击引用查看原文。
+- **文档检索与问答**　索引指定目录中的 Markdown、PDF 和 Office 文档，点击引用核对原文。可以暂停某个目录的自动更新，或将它冻结，暂时从检索中排除。
 - **偏好管理**　手动记录工作习惯，或审核从对话中提取的偏好建议。读取外部 Agent 的本机记录需逐个授权。
 - **[跨端接入](docs/agent-connections.md)**　通过 MCP 或 CLI 让 Codex、OpenCode 等客户端查询偏好或检索资料，也可导出 Markdown 简报。
-- **[发现与翻译](docs/discovery.md)**　浏览 arXiv、Hacker News 和技术博客，用本机语言包或大模型翻译标题和摘要，保存带出处的笔记。
+- **[发现与翻译](docs/discovery.md)**　浏览中英文论文、技术社区和博客，用本机语言包或大模型翻译标题和摘要，保存带出处的笔记。
 - **桌面工作台**　在 Chat 中查询资料，在 Work 中预览文件变更。悬浮窗和终端等官方插件可单独安装、停用或卸载。
 - **个人插件**　在「设置 → 插件 → 我的插件」导入技能与提示模板，或扫描本机 DSH 和 Pi 扩展，逐个授权[受支持的单文件工具](docs/extensions.md#复用-dsh-和-pi-工具)。可以从[会议纪要示例](examples/vendor/meeting-notes)开始，按[开发指南](docs/plugin-development.md)在独立目录中制作和分享插件。
 - **DSH 知识库**　安装[只读桥接插件](examples/dsh-bridge/README.md)并授权后，Work 可以按问题检索 DSH 的资料。无需再导入文档或重建索引。可查阅[社区插件兼容实测](docs/plugin-compatibility.md)。
@@ -68,7 +68,7 @@ Savalet 取自法语 <em>savoir</em>（知识）和 <em>valet</em>（贴身管�
 
 </details>
 
-1. 在「设置 → 模型与 RAG」选择本地或云端对话模型，测试并启用。向量与重排模型可稍后配置。
+1. 在「设置 → [配置助手](docs/setup-assistant.md)」选择「使用 API」或「在本机运行」。已有密钥时，测试并启用一个对话模型即可开始。向量与重排模型可稍后添加。
 2. 在右侧「知识库」选择「添加目录」，等待索引完成。移除目录时，磁盘上的原文件会保留。
 3. 在目录旁选择「用于对话」，针对文件内容提问，点击引用核对原文。也可以[接入常用的 Agent](skills/savalet-context/SKILL.md)。
 

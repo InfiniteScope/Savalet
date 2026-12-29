@@ -66,7 +66,7 @@ Back up your client configuration and merge only the Savalet entries. Restart th
 
 </details>
 
-1. In **Settings → Models & RAG**, choose a local or hosted chat model, test the connection, and enable it. Embeddings and reranking can wait.
+1. In **[Settings → Setup assistant](../setup-assistant.md)**, choose whether to use an API or run a model locally. If you have an API key, just test and enable one chat model to get started. You can add embeddings and reranking later.
 2. In **Knowledge**, select **Add Folder** and wait for indexing to finish. Removing the folder from the library leaves the files on disk.
 3. Select **Use** next to the folder, ask a question about its contents, and open a citation to check the source. You can also [connect your usual agent](../../skills/savalet-context/SKILL.md).
 

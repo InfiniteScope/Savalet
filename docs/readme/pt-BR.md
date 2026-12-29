@@ -66,7 +66,7 @@ Faça uma cópia da configuração do cliente e adicione apenas as entradas do S
 
 </details>
 
-1. Em **Settings → Models & RAG**, escolha um modelo de conversa local ou na nuvem, teste a conexão e ative o modelo. Você pode configurar os modelos de vetorização e reordenação mais tarde.
+1. Em **[Settings → Setup assistant](../setup-assistant.md)**, escolha entre usar uma API ou executar um modelo no seu computador. Se já tiver uma chave de API, basta testar e ativar um modelo de conversa para começar. Você pode configurar a vetorização e a reordenação dos resultados depois.
 2. No painel à direita, selecione **Knowledge → Add Folder** e aguarde a indexação. Se você remover a pasta da biblioteca, os arquivos originais continuarão no disco.
 3. Selecione **Use** ao lado da pasta, faça uma pergunta sobre o conteúdo e abra uma citação para conferir a fonte. Você também pode [conectar seu agente habitual](../../skills/savalet-context/SKILL.md).
 

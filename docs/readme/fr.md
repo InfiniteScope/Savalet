@@ -66,7 +66,7 @@ Sauvegardez la configuration du client et ajoutez uniquement les entrées de Sav
 
 </details>
 
-1. Dans **Settings → Models & RAG**, choisissez un modèle de conversation local ou distant, testez la connexion et activez-le. Vous pourrez configurer la vectorisation et le reclassement des résultats plus tard.
+1. Dans **[Settings → Setup assistant](../setup-assistant.md)**, choisissez d’utiliser une API ou d’exécuter un modèle sur votre ordinateur. Si vous avez déjà une clé d’API, il suffit de tester et d’activer un modèle de conversation pour commencer. Vous pourrez configurer la vectorisation et le reclassement des résultats plus tard.
 2. Dans le panneau de droite, choisissez **Knowledge → Add Folder** et attendez la fin de l’indexation. Retirer le dossier de la bibliothèque laisse les fichiers sur le disque.
 3. Cliquez sur **Use** à côté du dossier, posez une question sur son contenu et ouvrez une référence pour vérifier la source. Vous pouvez aussi [connecter votre agent habituel](../../skills/savalet-context/SKILL.md).
 

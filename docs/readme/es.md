@@ -66,7 +66,7 @@ Haz una copia de la configuración del cliente y añade solo las entradas de Sav
 
 </details>
 
-1. En **Settings → Models & RAG**, elige un modelo de chat local o en la nube, prueba la conexión y actívalo. Puedes configurar los modelos de vectores y de reordenación más adelante.
+1. En **[Settings → Setup assistant](../setup-assistant.md)**, elige entre usar una API o ejecutar un modelo en tu equipo. Si ya tienes una clave de API, basta con probar y activar un modelo de chat. Puedes configurar la vectorización y la reordenación de resultados más adelante.
 2. En el panel derecho, selecciona **Knowledge → Add Folder** y espera a que termine la indexación. Si quitas la carpeta de la biblioteca, los archivos permanecen en el disco.
 3. Pulsa **Use** junto a la carpeta, haz una pregunta sobre su contenido y abre una cita para comprobar la fuente. También puedes [conectar tu agente habitual](../../skills/savalet-context/SKILL.md).
 

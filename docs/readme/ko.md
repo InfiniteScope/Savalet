@@ -66,7 +66,7 @@ https://github.com/InfiniteScope/Savalet 에서 Savalet을 설치해 주세요. 
 
 </details>
 
-1. **Settings → Models & RAG** 에서 로컬 또는 클라우드 대화 모델을 선택하고 연결을 테스트한 뒤 활성화합니다. 임베딩과 재순위화 모델은 나중에 설정해도 됩니다.
+1. **[Settings → Setup assistant](../setup-assistant.md)** 에서 API를 사용할지 내 컴퓨터에서 모델을 실행할지 선택합니다. API 키가 있다면 대화 모델 하나만 테스트하고 활성화해도 바로 시작할 수 있습니다. 임베딩과 재순위화 모델은 나중에 설정해도 됩니다.
 2. 오른쪽 **Knowledge → Add Folder** 에서 폴더를 추가하고 색인이 끝날 때까지 기다립니다. 목록에서 폴더를 제거해도 원본 파일은 그대로 남습니다.
 3. 폴더 옆의 **Use** 를 선택하고 자료에 관한 질문을 해 보세요. 답변의 인용 표시를 눌러 원문을 확인하거나 [평소 쓰는 에이전트를 연결](../../skills/savalet-context/SKILL.md)할 수 있습니다.
 
