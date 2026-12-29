@@ -572,3 +572,95 @@ test("new MCP candidates keep automatic planning open, rewording a page does not
     assert.ok(repeat? llm.callCount<10:llm.callCount===12);
   }
 });
+
+test("a partial refusal remains correctable for an independent record, with no new write authority", async () => {
+  const {ask,log} = setup();
+  const read = (query: string) => issue("purchase.read", {query});
+  const llm = new MockLlmGateway({handler: ({call_index:i,options,envelope}) => {
+    if (i === 0) return {tool_calls:[read("HK-420")]};
+    if (i === 1) return {text:"HK-420 对应 FT-237，另一项暂时无法确认。"};
+    if (i === 2) {
+      assert.ok(!options.tools?.some(t=>t.name==="forbidden.effect"));
+      assert.match(envelope.dynamic_suffix.join("\n"), /未查项|尚无读取记录/);
+      return {tool_calls:[read("HK-440")]};
+    }
+    return {text:"HK-420 和 HK-440 均对应 FT-237。"};
+  }});
+  const reply=await ask(llm,"请分别查询 HK-420 和 HK-440 对应的订单编号。",6);
+  assert.deepEqual(log,["purchase.read","purchase.read"]);
+  assert.match(reply.text,/均对应/);
+  assert.ok(!reply.warnings.includes("WORK_INCOMPLETE"));
+});
+
+test("a checklist uses requests, not a mention in a receipt, and distinguishes an empty lookup", () => {
+  const {runtime}=setup();
+  const review = new LookupReview("逐项查明 NC-14、YD-18、SH-30 的余量。",runtime.listTools());
+  review.note(issue("purchase.read",{query:"YD-18"}), result({text:"余量：12。另请查 NC-14"}));
+  review.note(issue("mcp.read",{discover:true,query:"NC-14"}),result({tools:[]}));
+  review.note(issue("purchase.read",{query:"SH-30"}),result({hits:[]}));
+  assert.equal(review.gap("一份还有 12 件。另一份暂无记录。",false),"items");
+  assert.match(review.hint(),/尚无读取记录的序号 1。/);
+  assert.doesNotMatch(review.hint(),/NC-14|YD-18|SH-30|另请查/);
+  review.note(issue("purchase.read",{query:"NC-14"}),result({text:"余量：9"}));
+  assert.equal(review.gap("两份分别为 9 和 12，第三份暂无记录。",false),undefined);
+});
+
+test("correction does not prescribe a read for a condition, alternative, batch, example, refusal or question", () => {
+  const {runtime}=setup();
+  for (const query of ["若查不到 SN-308 就停，否则再查 CV-515。", "Check either SN-308 or CV-515.",
+      "按示例分别查询 SN-308、CV-515。","只查 SN-308，不要查 CV-515。"]) {
+    const review = new LookupReview(query,runtime.listTools());
+    review.note(issue("purchase.read",{query:"SN-308"}),result({text:"余量：6"}));
+    assert.notEqual(review.gap("还有 6 件。",false),"items");
+  }
+  const review = new LookupReview("Check the stock for both SN-308 and CV-515.",runtime.listTools());
+  review.note(issue("purchase.read",{query:"SN-308"}),result({text:"ready"}));
+  assert.equal(review.gap("Which one do you mean?",false),undefined);
+  review.note(issue("purchase.read",{ids:["SN-308","CV-515"]}),result({items:["ready","ready"]}));
+  assert.equal(review.gap("Both ready",false),undefined);
+  const denied = new LookupReview("Check both SN-308 and CV-515.",runtime.listTools());
+  denied.note(issue("purchase.read",{query:"SN-308"}),result({reason_code:"ACTION_FORBIDDEN"},"denied"));
+  assert.equal(denied.gap("No access",false),undefined);
+  assert.ok(!denied.retry("items",true));
+});
+
+test("named subjects can be checked without IDs and assignment swaps are caught even for codes", () => {
+  const {runtime}=setup();
+  const review=new LookupReview("分别查《北方年鉴》和《群岛航线》的出版代码。",runtime.listTools());
+  const a=issue("purchase.read",{query:"群岛航线"});
+  review.note(a,result({text:"出版代码：CQ-32"}));
+  assert.equal(review.position(a),2);
+  assert.equal(review.gap("出版代码 CQ-32。",false),"items");
+  assert.doesNotMatch(review.hint(),/年鉴|群岛|CQ-32/);
+  review.note(issue("purchase.read",{query:"北方年鉴"}),result({text:"出版代码：EF-77"}));
+  assert.equal(review.gap("北方年鉴 EF-77；群岛航线 CQ-32",false),undefined);
+  assert.equal(review.gap("北方年鉴 CQ-32；群岛航线 EF-77",false),"fields");
+  const tools=new LookupReview("Check both purchase.read and dsh.search for stock levels.",runtime.listTools());
+  tools.note(issue("purchase.read",{query:"shoes"}),result({text:"12 items"}));
+  assert.equal(tools.gap("12 items. No records for the rest.",false),"source");
+});
+
+test("separate targets still need actual reads after a directory match", () => {
+  const {runtime}=setup();
+  const review = new LookupReview("Check availability for both KB-40 and WH-89.", runtime.listTools());
+  assert.doesNotMatch(review.hint(false),/尚无读取记录/);
+  assert.equal(review.gap("No access", false),undefined);
+  review.note(issue("mcp.read",{discover:true}),result({tools:[{tool:"inventory"}]}));
+  assert.equal(review.gap("No results", false),"items");
+  assert.equal(review.gap("Please specify the source?", false),undefined);
+  assert.equal(review.gap("Both are available", true),undefined);
+  const unknown = new LookupReview("Check availability for both KB-40 and WH-89.", runtime.listTools());
+  unknown.note(issue("mcp.read",{discover:true}),result({tools:[]}));
+  assert.equal(unknown.gap("No results", false),undefined);
+});
+
+test("a limitation cannot hide swapped values in an inline result", () => {
+  const {runtime}=setup();
+  const review = new LookupReview("分别检查 DK-24 和 SE-88 的余量。", runtime.listTools());
+  review.note(issue("purchase.read",{query:"DK-24"}),result({text:"余量：10"}));
+  review.note(issue("purchase.read",{query:"SE-88"}),result({text:"余量：20"}));
+  const answer = "DK-24 有 20，SE-88 有 10。更新时间无法确认。";
+  assert.equal(review.gap(answer,false),"fields");
+  assert.doesNotMatch(review.finish("fields", answer, false, false),/DK-24/);
+  assert.equal(review.gap("DK-24 有 10，SE-88 有 20。更新时间无法确认。",false),undefined);
+});

@@ -1,7 +1,7 @@
 import { documentFailure, hasDocumentText, readDocumentPage } from "./document-read.ts";
 export { documentFailure, hasDocumentText, readDocumentPage } from "./document-read.ts";
 export { ToolIndex, rankTools, type ToolLabel, type ToolMatch } from "./tool-ranking.ts";
-export { ToolDiscovery, ToolVectorCache, type ToolDiscoveryOptions } from "./tool-semantics.ts";
+export { ToolDiscovery, ToolVectorCache, toolAspects, type ToolDiscoveryOptions } from "./tool-semantics.ts";
 export { textPage, tailPage } from "@savalet/contracts";
 import {
   formatOutlineMarkdown,

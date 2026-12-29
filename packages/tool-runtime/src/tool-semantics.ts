@@ -160,31 +160,37 @@ function focusPhrase(request: string, hint: string) {
   return best || undefined;
 }
 
-function probes(text: string, model: string) {
+/** Adjacent requests compete unevenly in a single ranked list. Keep short
+ * lists of numbers together, including when the surrounding text has more
+ * than one sentence. The grouping budget is for ranking, never execution. */
+export function toolAspects(text: string): string[] {
+  const parts = requestText(text).split(/(?:[。；;？！!?]|\.(?=\s|$)|\b(?:then|and also|as well as|afterwards)\b|同时|随后|然后|另外|接着|并且)/iu)
+    .map(s => s.trim()).filter(s => s.length >= 5 || (s.length >= 3 && ideographic.test(s)))
+    .flatMap(sentence => {
+      const clauses = sentence.split(/(?:，|、|,(?!\d)|\b(?:and|plus)\b|以及|并(?=[\p{Script=Han}]))/iu)
+        .map(s => s.trim()).filter(s => (s.match(/\p{Script=Han}/gu)?.length ?? 0) >= 4 ||
+          (s.match(/\p{L}{2,}/gu)?.length ?? 0) >= 3);
+      return clauses.length < 2 ? [sentence] : clauses;
+    });
+  if (parts.length < 2) return [];
+  const width = Math.ceil(parts.length / 8);
+  const groups: string[] = [];
+  for (let i = 0; i < parts.length; i += width) groups.push(parts.slice(i, i + width).join(" "));
+  return [...new Set(groups)];
+}
+
+function probes(text: string, model: string, literalParts: boolean) {
   const clean = requestText(text);
-  if (!/[\p{L}\p{N}]/u.test(clean)) return [];
-  const parts = clean.split(/(?:[。；;？！!?]|\b(?:then|and also|as well as|afterwards)\b|(?:同时|随后|然后|另外|接着|并且))/iu)
-    .map(s => s.trim()).filter(s => s.length >= 5 || (s.length >= 3 && /\p{Script=Han}/u.test(s)));
-  // A single sentence can also describe independent jobs. Keep the
-  // original as the primary view. Do not split numbers or short noun lists.
-  if (parts.length === 1) {
-    const clauses = parts[0]!.split(/(?:，|、|,(?!\d)|\band\b|以及|并(?=[\p{Script=Han}]))/iu)
-      .map(s => s.trim()).filter(s => (s.match(/\p{Script=Han}/gu)?.length ?? 0) >= 4 ||
-        (s.match(/\p{L}{2,}/gu)?.length ?? 0) >= 3);
-    if (clauses.length >= 2) parts.splice(0, 1, ...clauses);
-  }
-  const selected = [clean];
-  // Preserve the middle of a workflow too. Group consecutive steps into
-  // views for a single local batch instead of dropping intermediate steps.
-  if (parts.length > 1) {
-    const width = Math.ceil(parts.length / 8);
-    for (let i = 0; i < parts.length; i += width) selected.push(parts.slice(i, i + width).join(" "));
-  }
+  if (!/[\p{L}\p{N}]/u.test(clean)) return;
+  const parts = toolAspects(text);
   const prefix = /(?:^|\/)qwen3-embedding(?:$|[:-])/i.test(model.trim())
     ? "Instruct: Given a user request, retrieve the tool or skill most useful for completing it.\nQuery: " : "";
-  // A task instruction helps describe an action but can swamp the topic
-  // in dense catalogs. Also encode the literal request in the same batch.
-  return [...new Set([...selected.map(s => prefix + s), clean])].map(s => s.replace(/[\uD800-\uDBFF]$/, ""));
+  const inputs = [clean, ...parts].map(s => prefix + s);
+  // A model instruction can swamp a narrow topic. Reuse the same batch
+  // and combine the two readings of each part before choosing its leaders.
+  const requests = [...new Set([...inputs, clean, ...(literalParts ? parts : [])])];
+  const groups = requests.map(s => parts.findIndex(part => s === part || s === prefix + part));
+  return { requests: requests.map(s => s.replace(/[\uD800-\uDBFF]$/, "")), groups };
 }
 
 type Leads = (related: string[], exploratory: string[]) => void;
@@ -211,13 +217,17 @@ function addExploratoryRanks(pool: Map<string, number>, scores: number[], names:
 // Raw cosine alone often picks the nearest tool for a greeting. Compare with
 // neutral labels in the same space and require contrast within large catalogs.
 // Do not threshold away the lexical path, even for a high confidence match.
+type ViewScores = (views: readonly ReadonlyMap<string, number>[]) => void;
 function affinity(queries: Float32Array[], docs: Float32Array[], names: string[],
-    alternatives?: Leads) {
+    alternatives: Leads | undefined, groups: readonly number[], publish?: ViewScores) {
   const best = new Map<string, number>();
+  const views: Map<string, number>[] = [];
   const count = names.length;
   const nearby: string[][] = [];
   const reserve = new Map<string, number>();
-  for (const query of queries) {
+  for (const [view, query] of queries.entries()) {
+    const group = groups[view] ?? -1;
+    const focused = publish && group >= 0 ? views[group] ??= new Map<string,number>() : undefined;
     const scores = docs.map(v => unitDot(query, v));
     const neutral = Math.max(...scores.splice(count));
     const mean = scores.reduce((acc, s) => acc + s, 0) / count;
@@ -247,6 +257,7 @@ function affinity(queries: Float32Array[], docs: Float32Array[], names: string[]
       const relative = (scores[i]! - floor) / Math.max(top - floor, 1e-5);
       const weight = (relative + 1 - 0.8 * Math.exp(-strength)) / 2;
       best.set(names[i]!, Math.max(best.get(names[i]!) ?? 0, weight));
+      if (focused && weight >= 0.5) focused.set(names[i]!, Math.max(focused.get(names[i]!) ?? 0, weight));
     }
   }
   if (alternatives) {
@@ -255,6 +266,7 @@ function affinity(queries: Float32Array[], docs: Float32Array[], names: string[]
     const exploratory = [...reserve].sort((a, b) => b[1] - a[1]).map(([name]) => name);
     alternatives([...leads], exploratory);
   }
+  if (views.length) publish?.(views);
   return best;
 }
 
@@ -280,14 +292,15 @@ export class ToolDiscovery {
 
   async score(text: string, entries: readonly ToolLabel[], active: () => boolean = () => true,
       options?: { descriptionOnly?: boolean; defer?: (read: () => ReadonlyMap<string, number> | undefined) => void;
-        alternatives?: Leads }) {
+        alternatives?: Leads; aspects?: ViewScores }) {
     const { owner, endpoint, isCurrent, fetchImpl = fetch, startIndex } = this.options;
     const signal = this.options.signal ? AbortSignal.any([this.options.signal, this.cache.signal]) : this.cache.signal;
     const allowed = () => !signal?.aborted && (!isCurrent || isCurrent()) && active();
     try {
       if (!entries.length || !owner || !localEmbeddingUrl(endpoint) || !allowed()) return;
-      const requests = probes(text, endpoint.model);
-      if (!requests.length) return;
+      const plan = probes(text, endpoint.model, !!options?.aspects);
+      if (!plan) return;
+      const { requests, groups } = plan;
       const timeout = Math.min(1500, Math.max(50, endpoint.timeout_ms || 1200));
       const task = { deadline: Date.now() + timeout };
       const encode = (input: string[], budget = task) => encodeLocalBatch(endpoint, input, (url, options) => {
@@ -384,7 +397,8 @@ export class ToolDiscovery {
                     if (!row) return;
                     warm.set(id, row);
                   }
-                  return affinity(queries, ids.map(id => warm.get(id)!), entries.map(row => row.name), options.alternatives);
+                  return affinity(queries, ids.map(id => warm.get(id)!), entries.map(row => row.name),
+                    options.alternatives, groups, options.aspects);
                 } catch { return; }
               });
             }
@@ -398,7 +412,8 @@ export class ToolDiscovery {
       // Rank either the whole authorized catalog or none of it. A partial
       // fill would systematically prefer tools near the start of the list.
       if (!allowed() || Date.now() > task.deadline) return;
-      return affinity(queries, ids.map(id => vectors.get(id)!), entries.map(row => row.name), options?.alternatives);
+      return affinity(queries, ids.map(id => vectors.get(id)!), entries.map(row => row.name),
+        options?.alternatives, groups, options?.aspects);
     } catch {
       return;
     }

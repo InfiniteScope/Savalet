@@ -822,8 +822,9 @@ export async function handleAgentLoop(
   let readBackIndex = 0;
   let aggregateDelivered = false;
   const otherSource = () => collected.size > 0 || progress.reads > 0 || aggregateDelivered;
-  const checkLookups = () => lookups?.engaged && !plan.change && !plan.requiresRun && !progress.attempted &&
+  const reviewingReads = () => !plan.change && !plan.requiresRun && !progress.attempted &&
     !unavailablePackages.size && !written.size && !clarifyScope && !deps.signal?.aborted;
+  const checkLookups = () => lookups?.engaged && reviewingReads();
   const lookupGap = (raw: string) => checkLookups() ? lookups?.gap(parseModelAnswer(raw).text, otherSource()) : undefined;
   const discoveryTools = new Set(["catalog.query", "workspace.list_files", "workspace.search_files", "knowledge.search", "web.search"]);
   const focusOnSources = () => canExpand && !deniedCounts.size && progress.repeatedSearches > 0 &&
@@ -1084,7 +1085,7 @@ export async function handleAgentLoop(
         (editTools.length && (written.size || progress.reads || aggregateDelivered) &&
           (pendingFiles || needsTests || noDelivery)) ||
         (needsRun && (!plan.change || written.size)));
-    const lookupHint = lookups?.hint();
+    const lookupHint = lookups?.hint(reviewingReads() && !otherSource());
     const executed = lookups?.transcript();
     const observationBlock = observations.length
       ? `已有工具观察：\n${renderObservations(observations, answerOnly)}`

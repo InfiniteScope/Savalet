@@ -315,3 +315,15 @@ test("server shutdown cancels a slow catalog without reporting completion", asyn
   assert.deepEqual(history, ["discard"]);
   assert.equal(cache.pending, 0);
 });
+
+test("separate clauses within a longer request share one query batch and independent ranks",async()=>{
+  const log:string[][]=[];
+  const discovery=new ToolDiscovery({owner:"a",endpoint:{...endpoint,model:"qwen3-embedding:0.6b"},fetchImpl:mock(log)});
+  let groups:readonly ReadonlyMap<string,number>[]=[];
+  await discovery.score("请帮我安排开会的地方，同时找一下合适的餐馆，把录音整理成笔记。核实参加人数。", labels,
+    ()=>true,{aspects:views=>{groups=views}});
+  assert.ok(groups.some(v=>v.has("room.usage")&&!v.has("media.cc")));
+  assert.ok(groups.some(v=>v.has("media.cc")&&!v.has("room.usage")));
+  assert.ok(log[0]!.includes("把录音整理成笔记"));
+  assert.equal(log.length,4);
+});

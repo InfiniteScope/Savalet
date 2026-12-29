@@ -546,3 +546,26 @@ test("MCP discovery and a guessed handle in one response cannot perform a read",
   await handleRequest(request, { ipc: createMockSavaletdClient(), tools: runtime, llm });
   assert.deepEqual(log, ["browse", "browse", "read"]);
 });
+
+test("one detail-heavy clause cannot crowd out an independently ranked second objective", async () => {
+  const first=Array.from({length:22},(_,i)=>tool("company"+i+".billing","overtime calculation balances remaining hours employee payroll"));
+  const second=tool("parking.entrance","return a vehicle permit");
+  const remote=tool("offsite.schedules","check the departure gate");
+  const c=[...first,...extras,second,remote];
+  const msg="Find overtime calculation balances remaining hours employee payroll; return the vehicle permit; 核对出发口";
+  const menu=new ToolMenu(msg,c);
+  assert.ok(menu.select(c).tools.includes(second));
+  const d = new ToolDiscovery({ endpoint:{url:"http://localhost/api/embed",model:"fake"}, owner:"owner" });
+  d.score=async (_text,_entries,_active,opts)=>{
+    const dominant = new Map(first.map((t,i)=>[t.name,0.98-i/100]));
+    opts?.aspects?.([dominant,new Map(),new Map([[remote.name,0.57]])]);
+    return new Map([...dominant,[remote.name,0.57]]);
+  };
+  await menu.prepare(d,()=>c);
+  const actual=menu.select(c);
+  assert.match(actual.hint,/较短的附带要求/);
+  assert.ok(actual.tools.includes(remote));
+  assert.ok(actual.tools.includes(second));
+  assert.ok(!menu.select(c.filter(x=>x!==remote)).tools.includes(remote));
+  assert.doesNotMatch(JSON.stringify(menu.select(c.filter(x=>x!==remote))),/offsite/);
+});
