@@ -4,7 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'">
-  <meta name="theme-color" content="#f6f6f0">
+  <meta name="theme-color" content="#161b28" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#faf8f3">
   <title>Savalet 知侍 — 本地优先的个人知识管家</title>
   <meta name="description" content="Savalet 知侍在本机整理资料和偏好。给不同的 Agent 一份按需生成的简报，从论文与技术博客里发现新文章，在对话中核对笔记原文。">
   <link rel="canonical" href="https://savalet.infinitescope.site/">
@@ -277,8 +278,9 @@
               <h3>从一次对话开始</h3>
               <ol>
                 <li>到<a href="#beta">下载区</a>选择系统和处理器。Windows 运行 EXE，macOS 按<a href="#macos-first-launch">首次启动图解</a>安装 DMG，Ubuntu 用软件安装器打开 DEB。</li>
-                <li>打开「设置 → 模型与 RAG」，添加对话模型。使用云端服务时选择提供商、粘贴 API Key。使用本地模型时先启动本地服务，再选对应接口。</li>
-                <li>从目录选择可用模型，必要时点「刷新目录」。列表里没有时填入服务商提供的模型 ID。测试连接，保存并启用。回到 Chat，问一句「我要做一次十五分钟的技术分享，谈谈 Agent 的记忆。可以从什么问题讲起？」</li>
+                <li>打开「设置 → 配置助手」。已有 API Key 就选「使用 API → 添加 API 模型」，选择服务商，粘贴密钥，刷新目录。选好模型后测试并保存，测试可能计费。返回助手，核对两档模型，点「一键应用 API 方案」。两档可以用同一个模型。</li>
+                <li>想离线对话？改选「在本机运行」，按提示检查 Ollama，选好模型并确认所需的下载和配置。已有兼容服务也可以在「模型与 RAG」里手动接入。</li>
+                <li>配置好其中一种方案，回到 Chat 新建对话，问「我要做一次十五分钟的技术分享，谈谈 Agent 的记忆。可以从什么问题讲起？」</li>
               </ol>
               <p class="tip">只想让外部 Agent 查笔记？可以跳过对话模型，先添加资料，再看第 5 节。向量和重排模型也可以稍后再配。</p>
               <figure>
@@ -293,6 +295,7 @@
                 <li>在工作台右侧「知识库」点「添加目录」，选中这个文件夹，选择加入知识库。只查阅时保留只读权限。请勿选择整个磁盘或用户主目录。</li>
                 <li>打开目录，等文件显示已索引。临时项目可设为「仅作工作目录」，它不会出现在日常检索里。</li>
               </ol>
+              <p class="tip">演讲结束后，右键目录选「冻结目录」，就能暂停检索和自动更新，解冻后可重新检索。想保留现有资料供查询，只选「关闭自动更新」，有新笔记时手动扫描。</p>
               <div class="note-example">
                 <div><b>长期记忆.md</b><button type="button" class="requires-js" id="copy-note" aria-live="polite">复制示例</button></div>
                 <pre id="sample-text"># Agent 的记忆越多，就越懂我们吗？
@@ -349,7 +352,7 @@ https://arxiv.org/abs/2410.10813
             <article id="read">
               <h3>从发现一篇文章到存成笔记</h3>
               <ol>
-                <li>打开「发现」，添加自己关心的主题，例如「Agent 记忆」或「上下文工程」，选择技术博客、Hacker News 或 arXiv 等来源。删除不感兴趣的主题，刷新后按标题、作者或关键词找资料。</li>
+                <li>打开「发现 → 兴趣与来源」，添加「Agent 记忆」或「上下文工程」等主题。勾选中文期刊、技术博客或社区，也可以选 Hacker News 和 arXiv。点「保存并刷新」，按 <kbd>/</kbd> 搜标题、作者或关键词。</li>
                 <li>选中条目后，按 <kbd>O</kbd> 看原文，<kbd>S</kbd> 收藏，<kbd>T</kbd> 翻译。首次使用离线翻译时，按提示准备语言包，之后可以在本机读英文标题和摘要的译文。</li>
                 <li>启用「本地笔记」插件，给「技术分享」目录写入权限并启用索引。为论文点「存为笔记」，或为支持的博客点「AI 总结」。检查正文、来源和位置，再点「确认保存并入库」。</li>
               </ol>
@@ -358,10 +361,11 @@ https://arxiv.org/abs/2410.10813
             <article id="tools">
               <h3>用 Work 保存发言稿</h3>
               <ol>
-                <li>在「设置 → 官方插件」启用「本地笔记」，单独给目标文件夹写入权限。在 Work 选好范围并保留「写入前确认」，试试「结合长期记忆.md 里的实验结果，把开场白和讲解写进发言稿.md」。核对路径和变更再批准。</li>
+                <li>在「设置 → 插件 → 官方插件」启用「本地笔记」，单独给目标文件夹写入权限。在 Work 选好范围并保留「写入前确认」，试试「结合长期记忆.md 里的实验结果，把开场白和讲解写进发言稿.md」。核对路径和变更再批准。</li>
                 <li>试讲后，如果以后也想先展示实验、再讲原理，可以在「用户画像」确认这条建议或手动添加。十五分钟的时限只写在这次的任务里。</li>
-                <li>启用「桌面悬浮窗」后，点胶囊快问，选择「转为笔记」再编辑。拖入文件时检查提取的正文与保存位置。隐藏后右键托盘图标，选「显示悬浮窗」。</li>
+                <li>启用「桌面悬浮窗」后，点胶囊快问，选择「转为笔记」再编辑。拖入文件时检查提取的正文与保存位置。点浮窗或主窗口顶栏的圆环可以查看后台进度。隐藏后右键托盘图标，选「显示悬浮窗」。</li>
                 <li>想在项目里运行本机 CLI，可启用终端插件，从「终端」选文件夹，再开标签。终端由你直接操作。结束会话后可以停用或卸载插件，之后还能装回。</li>
+                <li>已有自己的工具或技能？在「设置 → 插件 → 我的插件」扫描或选择插件，查看兼容性和所需权限。只导入信任的内容，之后可以单独停用或移除。</li>
               </ol>
               <p class="tip">首次关闭主窗口时可以选择退出或收进托盘。想改选择，去「设置 → 常规 → 桌面与后台」。没有系统托盘的桌面可用最小化。</p>
             </article>
@@ -403,11 +407,11 @@ https://arxiv.org/abs/2410.10813
             </details>
             <details>
               <summary>聊天要买 API Key 吗？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
-              <p>可以连接已在本机运行的兼容模型。选云端服务时，按服务商要求提供密钥并承担相应费用。仅给外部 Agent 查索引、读偏好时，无需再给知侍配置对话模型。</p>
+              <p>有支持 API 调用的密钥或订阅，可以直接在<a href="#start">配置助手</a>里接入，无需下载模型，用量和费用按服务商规则计算。也可以用本机模型。只给外部 Agent 查索引、读偏好时，无需再给知侍配置对话模型。</p>
             </details>
             <details>
               <summary>哪些数据留在本机？哪些操作会联网？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
-              <p>笔记索引、偏好和会话保存在本机。使用本地索引查资料、读偏好不需要云端模型。刷新订阅、下载语言包和在线检查更新会联网。使用远程模型对话、翻译或总结时，相关内容会发送给你配置的服务。外部 Agent 收到简报后，也会按它自己的设置处理内容。</p>
+              <p>笔记索引、偏好和会话保存在本机。使用本地索引查资料、读偏好不需要云端模型。刷新订阅、下载语言包和在线检查更新会联网。使用远程模型对话、归纳、翻译或总结时，相关内容会发送给你配置的服务。远程向量检索也可能发送文档片段和检索词。外部 Agent 按它自己的设置处理简报。</p>
             </details>
             <details>
               <summary>可以只让外部 Agent 读取偏好吗？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
@@ -419,7 +423,7 @@ https://arxiv.org/abs/2410.10813
             </details>
             <details>
               <summary>文件已添加，为什么回答里找不到？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>
-              <p>先看文件是否已索引，目录有没有设成「仅作工作目录」，再检查当前对话选了哪个知识库。用原文里有辨识度的词做召回测试。扫描版 PDF 如果没有文字层，可能需要先做文字识别。</p>
+              <p>先看文件是否已索引，目录有没有冻结或设成「仅作工作目录」，再检查当前对话选了哪个知识库。关闭自动更新后，新内容需要手动扫描。用原文里有辨识度的词做召回测试。扫描版 PDF 如果没有文字层，可能需要先做文字识别。</p>
             </details>
             <details>
               <summary>从知识库移除会删掉原文件吗？<svg class="icon" aria-hidden="true"><use href="#plus"/></svg></summary>

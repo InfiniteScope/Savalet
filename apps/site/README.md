@@ -37,7 +37,7 @@ python -m http.server --bind 127.0.0.1 --directory apps/site/public 49437
 1. 将 **`apps/site/public/` 里的内容**放到域名的站点根路径，保持 `media/` 目录结构。静态托管可直接将发布目录设为 `apps/site/public`，跳过依赖安装和构建。不要把仓库、测试、私人数据或部署脚本放进公开目录。
 2. 默认文档使用 `index.html`。按扩展名提供 HTML、CSS、JavaScript、SVG 和 WebP 的正确 MIME 类型，文本用 UTF-8。无需接口代理或前端路由重写。页面内置 CSP，资源限同源，脚本和样式使用独立文件。
 3. 入口 HTML、脚本、样式和图片均用稳定文件名，建议启用缓存再验证。上线时一起更新文件，检查 HTTPS、响应状态、实际站点上的控制台与图片加载。若部署地址变化，同步修改 canonical、`og:url` 和 `og:image`。
-4. 从 Windows 导出已提交的静态目录时，在仓库根目录使用 `git -c core.autocrlf=false archive --format=tar.gz -o target/savalet-site.tar.gz HEAD:apps/site/public`（先确保 `target/` 存在）。单独导出子树时 Git 可能读不到仓库根的行尾规则。核对归档内的文本与工作树字节相同。正式站的 `releases.json` 使用下面的独立索引，按匿名查询的实际结果验收。
+4. 从 Windows 导出已提交的静态目录时，在仓库根目录使用 `git -c core.autocrlf=false archive --format=tar.gz -o artifacts/build/savalet-site.tar.gz HEAD:apps/site/public`（先确保 `artifacts/build/` 存在）。单独导出子树时 Git 可能读不到仓库根的行尾规则。核对归档内的文本与工作树字节相同。正式站的 `releases.json` 使用下面的独立索引，按匿名查询的实际结果验收。
 
 <a id="release-index"></a>
 
@@ -75,7 +75,9 @@ python apps/site/tests/smoke.py --channel msedge --production
 git diff --check -- apps/site
 ```
 
-`--screenshots` 将六张视口截图写到仓库忽略的 `target/savalet-site-qa/`，分别为 `desktop.png`、`mobile.png`、`sharing.png`、`citations.png`、`slide.png` 和 `macos-first-launch.png`。省略此参数不写截图。
+`--screenshots` 将八张视口截图写到仓库忽略的 `artifacts/tests/savalet-site-qa/`，分别为 `desktop.png`、`desktop-dark.png`、`mobile.png`、`mobile-dark.png`、`sharing.png`、`citations.png`、`slide.png` 和 `macos-first-launch.png`。省略此参数不写截图。
+
+首页跟随系统深浅色，保留装置上的品牌配色。浏览器验收会切换两种外观，核对导航、下载、示例、教程与答疑中的关键文字在纯色背景上的对比度。山脊、线稿与叠色部分另看截图。
 
 本地浏览器测试覆盖 320 到 2560 CSS 像素、键盘和模拟触摸、减少动效、无脚本阅读、引用和偏好、教程图片与深链接。另用模拟数据验证私有、公开无包、部分架构、预发布和正式版混合、逐个安装包的发布页与复制地址、剪贴板拒绝访问和 Windows 手动更新说明，不会下载安装包或改动真实剪贴板。索引单测覆盖不完整附件、草稿、非主仓库地址和限流时保留旧数据。
 

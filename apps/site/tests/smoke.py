@@ -12,7 +12,7 @@ from playwright.sync_api import expect, sync_playwright
 
 SITE = Path(__file__).resolve().parents[1]
 PUBLIC = SITE / "public"
-PREVIEWS = SITE.parents[1] / "target" / "savalet-site-qa"
+PREVIEWS = SITE.parents[1] / "artifacts" / "tests" / "savalet-site-qa"
 PRODUCTION = "https://savalet.infinitescope.site"
 
 
@@ -122,6 +122,45 @@ def check_document(page):
     expect(page.locator(".mac-stop")).to_contain_text("请勿打开")
     expect(page.locator(".mac-steps")).to_contain_text("仍要打开")
     expect(page.locator("form")).to_have_count(0)
+    expect(page.locator("#start")).to_contain_text("配置助手")
+    expect(page.locator("#library")).to_contain_text("冻结目录")
+    expect(page.locator("#tools")).to_contain_text("我的插件")
+
+
+def check_color_schemes(page, snapshot, name):
+    """Check solid surfaces with real computed colors, including keyboard focus."""
+    surfaces = set()
+    for theme in ("dark", "light"):
+        page.emulate_media(color_scheme=theme, reduced_motion="reduce")
+        check_layout(page)
+        surfaces.add(page.locator(".masthead").evaluate("n => getComputedStyle(n).backgroundColor"))
+        if theme == "dark":
+            snapshot(page, name + "-dark")
+        page.locator(".beta-link").focus()
+        if name == "desktop":
+            page.locator(".beta-link").hover()
+        errors = page.evaluate(r"""() => {
+          const luminance = rgb => {
+            const [r,g,b] = rgb.match(/\d+/g).slice(0,3).map(c => c / 255)
+              .map(c => c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+            return .2126 * r + .7152 * g + .0722 * b;
+          };
+          const errors = [];
+          for (const selector of ['.action', '.beta-link', 'nav a', '.guide-note', '.tip', '.answers summary', '.sample-header', '#accept']) {
+            const node = document.querySelector(selector);
+            if (!node.offsetWidth) continue;
+            let base = node;
+            while (base.parentElement && getComputedStyle(base).backgroundColor === 'rgba(0, 0, 0, 0)') base = base.parentElement;
+            const fg = luminance(getComputedStyle(node).color);
+            const bg = luminance(getComputedStyle(base).backgroundColor);
+            if ((Math.max(fg, bg) + .05) / (Math.min(fg, bg) + .05) < 4.5) errors.push(selector);
+          }
+          return errors;
+        }""")
+        assert not errors, (theme, errors)
+        page.locator(".beta-link").blur()
+        page.mouse.move(0, 0)
+    assert len(surfaces) == 2, "Site should follow the system theme"
 
 
 def check_desktop(page, url, snapshot):
@@ -130,6 +169,8 @@ def check_desktop(page, url, snapshot):
     check_layout(page)
     page.evaluate("Promise.allSettled(document.getAnimations().map(a => a.finished))")
     snapshot(page, "desktop")
+    check_color_schemes(page, snapshot, "desktop")
+    page.emulate_media(reduced_motion="no-preference")
     page.locator('#view-toggle').press("Space")
     expect(page.locator('#view-toggle')).to_have_attribute("aria-pressed", "true")
     expect(page.locator('#ink')).to_have_css("clip-path", "inset(0px)")
@@ -227,6 +268,11 @@ def check_desktop(page, url, snapshot):
         item.locator("summary").press("Space")
         for paragraph in item.locator("p").all():
             expect(paragraph).to_be_hidden()
+    setup_link = page.locator(".answers a[href='#start']")
+    page.locator(".answers details").filter(has=page.locator("a[href='#start']")).locator("summary").click()
+    setup_link.click()
+    expect(page.locator('#step-start')).to_be_focused()
+    expect(page.locator('#start')).to_be_in_viewport()
     page.locator(".beta-link").click()
     expect(page.locator("#beta-title")).to_be_in_viewport()
     page.locator("#macos .mac-guide-link").click()
@@ -251,6 +297,7 @@ def check_mobile(page, url, snapshot):
     page.goto(url)
     check_layout(page)
     snapshot(page, "mobile")
+    check_color_schemes(page, snapshot, "mobile")
     page.locator(".menu").tap()
     expect(page.locator("#nav")).to_be_visible()
     page.keyboard.press("Escape")
@@ -404,9 +451,10 @@ def run(browser, url, screenshots):
             PREVIEWS.mkdir(parents=True, exist_ok=True)
             page.screenshot(path=PREVIEWS / (name + ".png"), animations="disabled")
 
-    desktop = browser.new_page(viewport={"width": 1440, "height": 900}, locale="zh-CN")
+    desktop = browser.new_page(viewport={"width": 1440, "height": 900}, locale="zh-CN", color_scheme="light")
     mobile = browser.new_page(viewport={"width": 390, "height": 844}, device_scale_factor=2,
-                              locale="zh-CN", reduced_motion="reduce", is_mobile=browser.browser_type.name != "firefox", has_touch=True)
+                              locale="zh-CN", color_scheme="light", reduced_motion="reduce",
+                              is_mobile=browser.browser_type.name != "firefox", has_touch=True)
     basic = browser.new_page(java_script_enabled=False, reduced_motion="reduce")
     if url == PRODUCTION:
         check_virtual_host(desktop.request)
