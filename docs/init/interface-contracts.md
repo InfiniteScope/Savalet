@@ -396,11 +396,17 @@ hooks:
 
 核对[路由](../../crates/savaletd/src/server.rs)、[方法分派](../../crates/savaletd/src/daemon.rs)和[客户端](../../packages/contracts/src/http-client.ts)。`workspace.remove` 是服务端兼容别名，客户端使用 `workspace.unregister`，仅移除登记和索引，不删除源文件。
 
+[目录状态](../folder-activity.md)中 `frozen` 默认关闭，`auto_update` 默认开启。两者按根目录独立持久化。自动任务只处理 `!frozen && auto_update` 的目录。手动扫描冻结目录返回 `WORKSPACE_FROZEN`。冻结的来源在计算召回、计数和分页前排除，旧切片按不可用处理。路径检查仍只表明文件权限。
+
+本机主人通过 `PATCH /api/admin/workspaces/:id/activity` 单次提交一个布尔字段，返回以服务端为准的完整状态。冻结期间先解冻再修改自动更新。请求错误返回 400，冻结冲突返回 409，旧服务未支持返回 501，无法确定当前状态返回 503。管理路径按原有身份及来源策略鉴权。
+
 | IPC 方法 | 请求核心字段 | 返回核心字段 |
 |---|---|---|
 | `system.health` | `{}` | `{ version, workspaces_ready, index_queue_depth }` |
 | `index.activity` | `{}` | `{ jobs: [{id, started_at, finished_at?, files_done, files_total, embedding, chunks_done, chunks_total, issue?}] }`。仅内存计数，`id` 在守护进程内有效。文件数覆盖整次索引，文本块数只覆盖当前批次。总数为 0 表示尚无可用分母。向量部分失败记作 `incomplete_vectors`，文件失败记作 `failed_files`。旧守护进程与离线目录不提供该快照 |
-| `workspace.scan` | `{ workspace_id, mode: "incremental" \| "full" }` | `{ scanned_files, changes_count, dirty_dirs[] }` |
+| `workspace.activity` | `{ workspace_id? }` | `{ workspaces: WorkspaceActivity[] }`，每项含 `workspace_id`、`frozen`、`auto_update` |
+| `workspace.set_activity` | `{ workspace_id, frozen?, auto_update? }`，至少一个布尔字段 | `WorkspaceActivity`，按提交字段原子修改。再次进入自动更新时安排增量补扫 |
+| `workspace.scan` | `{ workspace_id, mode: "incremental" \| "full", background?: boolean }`，省略表示手动扫描 | `{ scanned_files, changes_count, dirty_dirs[] }`，不符合自动更新条件的后台扫描返回零变更 |
 | `workspace.register` | `{ workspace_id, root_path, visibility, default_depth, allow_owner_write }` | `{ workspace_id, scanned_files, changes_count }` |
 | `workspace.unregister` | `{ workspace_id }` | `{ workspace_id, removed_files }` |
 | `workspace.list_dir` | `{ visible_scopes, workspace_id, rel_dir?, limit? }` | `{ workspace_id, rel_dir, entries[], truncated }` |

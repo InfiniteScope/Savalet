@@ -10,6 +10,7 @@
 | 画像来源、任务偏好、接入效果 | [日常学习](discovery.md#对话里怎样学到偏好) · [画像与作用域](init/architecture.md) · [个性化评测](../eval/README.md#personalization) | [共享筛选规则](../packages/profile-user/src/task-profile.ts) · [对照结果](../eval/runners/reports/personalization-2026-12-13.md) |
 | 从对话中学习、拒用与本轮偏好 | [草稿与证据](preference-learning.md) · [偏好匹配与冲突](preference-selection.md) | [学习回归](../packages/profile-user/src/preference-learning.test.ts) · [选择回归](../packages/profile-user/src/preference-selection.test.ts) |
 | Work 长任务、逐项确认与断点 | [使用与恢复](usage-and-deploy.md#任务中断后怎样继续) · [执行预算与交付核验](work-reliability.md) | [任务日志](../apps/server/src/work-journal.ts) · [任务栏](../apps/web-console/src/client/components/WorkTaskBar.tsx) · [发布前验收记录](../eval/runners/reports/candidate-2026-12-26.md) |
+| 知识库目录管理 | [冻结目录与手动更新](folder-activity.md) | [数据服务](../crates/savaletd/src/daemon.rs) · [目录操作](../apps/web-console/src/client/components/FolderActivity.tsx) |
 | 安装、端口、配置、公开部署 | [运行指南](usage-and-deploy.md) | [启动器](../scripts/start-local.mjs) · [配置解析](../apps/server/src/config.ts) |
 | 同名模型换权重、恢复未完成的向量 | [向量索引恢复](embedding-recovery.md) | [模型设置](../apps/server/src/model-registry.ts) · [向量桥约定](init/interface-contracts.md#本机向量桥) |
 | 轻量常驻、终端查询、工作台唤醒 | [独立核心](core.md) · [接口](init/interface-contracts.md#core-v1) | [Rust Core](../crates/savaletd/src/core.rs) · [Windows 实测](../eval/runners/reports/core-2026-12-18.md) |
