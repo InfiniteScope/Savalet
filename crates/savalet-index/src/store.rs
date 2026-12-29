@@ -83,6 +83,7 @@ pub const LOCAL_MAX_EMBED_CHUNKS_PER_FILE: usize = 256;
 pub const HARD_MAX_EMBED_CHUNKS_PER_FILE: usize = 256;
 // A refresh may keep serving an unchanged snapshot until its atomic replacement.
 const CURRENT_CHUNK: &str = "f.content_hash = c.content_hash AND f.workspace_id = c.workspace_id
+    AND f.workspace_id NOT IN (SELECT workspace_id FROM workspace_activity WHERE frozen = 1)
     AND f.rel_path = c.rel_path AND f.doc_id = c.doc_id
     AND (f.index_state = 'indexed' OR (f.index_state = 'pending' AND f.indexed_at IS NOT NULL))";
 
@@ -449,7 +450,8 @@ impl SqliteIndex {
              FROM chunk_vectors v INDEXED BY idx_vectors_space
              JOIN chunks c ON c.id = v.chunk_id
              JOIN files f ON f.file_id = c.file_id
-             WHERE f.index_state = 'indexed' AND f.visibility IN ({})",
+             WHERE f.index_state = 'indexed' AND f.visibility IN ({})
+               AND f.workspace_id NOT IN (SELECT workspace_id FROM workspace_activity WHERE frozen = 1)",
             placeholders(params.visible_scopes.len()),
         );
         let mut values = vec![
@@ -582,6 +584,13 @@ impl SqliteIndex {
         let cfg = self.effective_chunking(workspace_id);
         let mut conn = self.catalog.conn()?;
         let tx = conn.transaction()?;
+        if tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM workspace_activity WHERE workspace_id=?1 AND frozen=1)",
+            [workspace_id],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(());
+        }
         // Revisit old PDF snapshots exactly once, including mixed scan/text
         // documents. Never start a cloud parser job on upgrade.
         if self.parser.as_ref().is_some_and(|p| p.fingerprint().starts_with("builtin:"))
@@ -720,6 +729,23 @@ impl SqliteIndex {
         &'a self,
         workspace: &'a WorkspaceRoot,
         files: &'a [FileRecord],
+        embedding_progress: impl FnMut(usize, usize, bool) + 'a,
+    ) -> impl Iterator<Item = (&'a FileRecord, Result<(), IndexError>)> + 'a {
+        let active = self
+            .catalog
+            .frozen_ids()
+            .is_ok_and(|ids| !ids.contains(&workspace.workspace_id));
+        self.index_files_while(workspace, files, move || active, embedding_progress)
+    }
+
+    /// The daemon uses an in-memory registration token, replaced on freeze or
+    /// removal. Re-enable never reactivates an old parser or embedding batch.
+    /// The predicate must be lock-free: it is also checked inside the writer.
+    pub fn index_files_while<'a>(
+        &'a self,
+        workspace: &'a WorkspaceRoot,
+        files: &'a [FileRecord],
+        current: impl Fn() -> bool + Copy + 'a,
         mut embedding_progress: impl FnMut(usize, usize, bool) + 'a,
     ) -> impl Iterator<Item = (&'a FileRecord, Result<(), IndexError>)> + 'a {
         let short_text =
@@ -732,10 +758,13 @@ impl SqliteIndex {
         };
         files
             .chunks(batch_size)
+            .take_while(move |_| current())
             .flat_map(move |window| window.chunk_by(move |a, b| short_text(a) && short_text(b)))
+            .take_while(move |_| current())
             .flat_map(move |batch| {
                 let mut prepared: Vec<_> = batch
                     .iter()
+                    .take_while(|_| current())
                     .map(|f| self.prepare_file(workspace, f, &embedding))
                     .collect();
                 let inputs: Vec<_> = prepared
@@ -748,7 +777,7 @@ impl SqliteIndex {
                 let mut fresh = Self::embed_with_progress(
                     provider,
                     &inputs,
-                    || self.binding_current(&embedding, Some(&workspace.workspace_id)),
+                    || current() && self.binding_current(&embedding, Some(&workspace.workspace_id)),
                     &mut embedding_progress,
                 ).into_iter();
                 // Scatter before writing any file. A stale file or failed commit
@@ -760,9 +789,11 @@ impl SqliteIndex {
                 }
                 debug_assert!(fresh.next().is_none());
                 let binding = embedding.clone();
-                batch.iter().zip(prepared.into_iter().map(move |result| {
-                    self.commit_file(result?, &binding)
-                }))
+                batch.iter().zip(
+                    prepared
+                        .into_iter()
+                        .map(move |result| self.commit_file(result?, &binding, current)),
+                )
             })
     }
 
@@ -773,7 +804,7 @@ impl SqliteIndex {
     ) -> Result<(), IndexError> {
         self.index_files(workspace, std::slice::from_ref(file))
             .next()
-            .expect("one result per file")
+            .ok_or_else(|| IndexError::DocumentUnavailable(file.doc_id.clone()))?
             .1
     }
 
@@ -951,6 +982,7 @@ impl SqliteIndex {
         &self,
         doc: PreparedFile<'_>,
         binding: &EmbeddingSnapshot,
+        current: impl Fn() -> bool,
     ) -> Result<(), IndexError> {
         let PreparedFile {
             file,
@@ -971,6 +1003,9 @@ impl SqliteIndex {
                 _ => None,
             };
             let mut conn = self.catalog.conn()?;
+            if !current() {
+                return Ok(());
+            }
             let tx = conn.transaction()?;
             // A newer scan may supersede this file while embedding is in flight.
             let updated = tx.execute(
@@ -980,6 +1015,7 @@ impl SqliteIndex {
                    AND index_state <> 'deleted' AND EXISTS (
                      SELECT 1 FROM workspaces w
                      WHERE w.workspace_id = files.workspace_id AND w.default_depth <> 'catalog-only'
+                       AND w.workspace_id NOT IN (SELECT workspace_id FROM workspace_activity WHERE frozen = 1)
                    )",
                 params![file.file_id, now_iso(), file.content_hash, file.rel_path, file.visibility,
                     file.workspace_id, file.doc_id],
@@ -1064,7 +1100,20 @@ impl SqliteIndex {
 
     /// 删除一个文件的全部分块、向量与富文档解析缓存。
     pub fn remove_file(&self, file_id: &str) -> Result<(), IndexError> {
+        self.remove_file_while(file_id, || true)
+    }
+
+    /// Check after acquiring the writer, so a resumed scan can never have
+    /// its new chunks deleted by an older, cancelled scan.
+    pub fn remove_file_while(
+        &self,
+        file_id: &str,
+        current: impl FnOnce() -> bool,
+    ) -> Result<(), IndexError> {
         let mut conn = self.catalog.conn()?;
+        if !current() {
+            return Ok(());
+        }
         let tx = conn.transaction()?;
         delete_chunks(&tx, file_id)?;
         tx.execute("DELETE FROM parsed_documents WHERE file_id = ?1", [file_id])?;
@@ -2064,7 +2113,7 @@ impl SearchEngine for SqliteIndex {
             Ok(lexical)
         };
 
-        let (hits, lexical_count, vector_count, vector_available, effective_mode) = match mode {
+        let (mut hits, lexical_count, vector_count, vector_available, effective_mode) = match mode {
             SearchMode::Lexical => {
                 let lexical = run_lexical(candidate_limit)?;
                 let lex_len = lexical.len() as u32;
@@ -2124,6 +2173,17 @@ impl SearchEngine for SqliteIndex {
             }
         };
 
+        // A hybrid query can cross an asynchronous embedding call. Do not
+        // return a lexical hit from before the owner suspended its workspace.
+        if !hits.is_empty() {
+            let frozen = self.catalog.frozen_ids()?;
+            hits.retain(|hit| {
+                hit.locator
+                    .workspace_id
+                    .as_ref()
+                    .is_some_and(|id| !frozen.contains(id))
+            });
+        }
         Ok(IndexSearchResult {
             hits,
             diagnostics: options.include_diagnostics.then(|| SearchDiagnostics {
@@ -2222,6 +2282,9 @@ impl SearchEngine for SqliteIndex {
         let slice_text = lines[(start_line - 1) as usize..actual_end as usize].join("\n");
         let title = extract_title(&text, file_stem(&file.rel_path));
 
+        if self.catalog.frozen_ids()?.contains(&file.workspace_id) {
+            return Err(IndexError::DocumentUnavailable(doc_id.to_string()));
+        }
         Ok(IndexSliceResult {
             total_lines: Some(total_lines),
             evidence: Evidence {

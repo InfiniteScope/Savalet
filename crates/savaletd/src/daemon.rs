@@ -12,13 +12,13 @@ use savalet_index::{
 };
 use savalet_protocol::{
     CatalogListParams, CatalogListResult, CatalogSetExcludedParams, CatalogSetExcludedResult,
-    CatalogSummaryParams, ChangesRecentParams,
-    EmbeddingRuntime, FileRecord, HealthParams, HealthResult,
-    IPC_PROTOCOL_VERSION, IndexConfigureParams, IndexConfigureResult, IndexSearchParams,
-    IndexSliceParams, IndexSliceResult, IndexState, IpcRequest, IpcResponse, PathOperation,
-    PolicyReasonCode, ScanMode, SecurityCheckPathParams, SecurityCheckPathResult,
-    WorkspaceListDirParams, WorkspaceListDirResult, WorkspaceRegisterParams,
-    WorkspaceRegisterResult, WorkspaceScanParams, WorkspaceScanResult, WorkspaceUnregisterParams,
+    CatalogSummaryParams, ChangesRecentParams, EmbeddingRuntime, FileRecord, HealthParams,
+    HealthResult, IPC_PROTOCOL_VERSION, IndexConfigureParams, IndexConfigureResult,
+    IndexSearchParams, IndexSliceParams, IndexSliceResult, IndexState, IpcRequest, IpcResponse,
+    PathOperation, PolicyReasonCode, ScanMode, SecurityCheckPathParams, SecurityCheckPathResult,
+    WorkspaceActivity, WorkspaceActivityParams, WorkspaceActivityResult, WorkspaceListDirParams,
+    WorkspaceListDirResult, WorkspaceRegisterParams, WorkspaceRegisterResult, WorkspaceScanParams,
+    WorkspaceScanResult, WorkspaceSetActivityParams, WorkspaceUnregisterParams,
     WorkspaceUnregisterResult,
 };
 use savalet_security::{check_path, SecurityPolicy, WorkspaceRoot};
@@ -28,6 +28,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use thiserror::Error;
 
@@ -41,16 +42,21 @@ fn index_changed_files(
     files: &[FileRecord],
     log_progress: bool,
     activity: &Activity,
+    permit: &ScanPermit,
 ) -> Result<(usize, usize, usize), DaemonError> {
     let total = files.len();
     let mut indexed_ok = 0usize;
     let mut skipped = 0usize;
     let mut failed = 0usize;
 
-    let results = index.index_files_with_progress(root, files, |done, total, incomplete| {
+    let current = || permit.current();
+    let results = index.index_files_while(root, files, current, |done, total, incomplete| {
         activity.embedding(done, total, incomplete);
     });
     for (idx, (file, result)) in results.enumerate() {
+        if !current() {
+            break;
+        }
         let before_failures = failed;
         match result {
             Ok(_) => {
@@ -113,6 +119,28 @@ struct WorkspaceEntry {
     root: WorkspaceRoot,
     allow_owner_write: bool,
     scan: Arc<Mutex<ScanState>>,
+    activity: WorkspaceActivity,
+    active: Arc<AtomicBool>,
+    automatic: Arc<AtomicBool>,
+    repair_due: Arc<AtomicBool>,
+}
+
+// A freeze revokes every scan. Pausing auto-update revokes only work
+// started by the watcher, reconciler, initial mount or automatic resume.
+#[derive(Debug, Clone)]
+struct ScanPermit {
+    active: Arc<AtomicBool>,
+    automatic: Option<Arc<AtomicBool>>,
+}
+
+impl ScanPermit {
+    fn current(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+            && self
+                .automatic
+                .as_ref()
+                .is_none_or(|token| token.load(Ordering::Acquire))
+    }
 }
 
 // One queue per registration. Catalog scans already persist all pending work.
@@ -122,18 +150,31 @@ enum ScanState {
     #[default]
     Idle,
     Running,
-    Refresh,
-    Full(Vec<FileRecord>),
+    Refresh(ScanPermit),
+    Full(Vec<FileRecord>, ScanPermit),
     Retired,
 }
 
 impl ScanState {
-    fn enqueue(&mut self, mode: ScanMode, files: Vec<FileRecord>, removed: &[String]) {
+    fn enqueue(
+        &mut self,
+        mode: ScanMode,
+        files: Vec<FileRecord>,
+        removed: &[String],
+        mut permit: ScanPermit,
+    ) {
+        // Never let a subsequent watcher event cancel a queued manual refresh.
+        if let Self::Full(_, previous) | Self::Refresh(previous) = self {
+            if previous.automatic.is_none() {
+                permit = previous.clone();
+            }
+        }
         if mode == ScanMode::Full {
             // A full rebuild may be switching embedding spaces. Even files completed
             // by the old provider after this request must run with the new settings.
-            *self = Self::Full(files);
-        } else if let Self::Full(previous) = self {
+            *self = Self::Full(files, permit);
+        } else if let Self::Full(previous, prior_permit) = self {
+            *prior_permit = permit;
             // Incremental scans return all still pending rows. Keep work already
             // finished by the old worker but prefer the latest revision on conflicts.
             let removed: HashSet<_> = removed.iter().collect();
@@ -145,7 +186,7 @@ impl ScanState {
                 .collect();
             previous.extend(by_id.into_values());
         } else {
-            *self = Self::Refresh;
+            *self = Self::Refresh(permit);
         }
     }
 }
@@ -206,13 +247,14 @@ fn allow_local_limits(profile: &EmbeddingRuntime) -> bool {
 }
 
 /// 常驻数据面状态。
+#[derive(Clone)]
 pub struct Daemon {
     catalog: Arc<SqliteCatalog>,
     activities: IndexActivities,
     index: Arc<SqliteIndex>,
     policy: Arc<SecurityPolicy>,
-    workspaces: RwLock<BTreeMap<String, WorkspaceEntry>>,
-    watcher: OnceLock<Arc<WatcherHandle>>,
+    workspaces: Arc<RwLock<BTreeMap<String, WorkspaceEntry>>>,
+    watcher: Arc<OnceLock<Arc<WatcherHandle>>>,
     deferred_startup_workspaces: Vec<String>,
     managed_bridge: Option<String>,
 }
@@ -261,15 +303,32 @@ impl Daemon {
         );
 
         let mut workspaces = BTreeMap::new();
+        let mut saved: BTreeMap<_, _> = catalog
+            .workspace_activity(None)?
+            .into_iter()
+            .map(|row| (row.workspace_id.clone(), row))
+            .collect();
         for settings in &config.workspaces {
             match register(&catalog, settings) {
                 Ok(root) => {
+                    let activity =
+                        saved
+                            .remove(&root.workspace_id)
+                            .unwrap_or_else(|| WorkspaceActivity {
+                                workspace_id: root.workspace_id.clone(),
+                                frozen: false,
+                                auto_update: true,
+                            });
                     workspaces.insert(
                         settings.root.workspace_id.clone(),
                         WorkspaceEntry {
                             root,
                             allow_owner_write: settings.allow_owner_write,
                             scan: Arc::default(),
+                            active: Arc::new(AtomicBool::new(!activity.frozen)),
+                            automatic: Arc::new(AtomicBool::new(activity.automatic())),
+                            repair_due: Arc::new(AtomicBool::new(!activity.automatic())),
+                            activity,
                         },
                     );
                 }
@@ -318,7 +377,10 @@ impl Daemon {
         }
 
         let (mut cold_workspaces, mut deferred_startup_workspaces) = (Vec::new(), Vec::new());
-        for workspace_id in workspaces.keys() {
+        for (workspace_id, entry) in &workspaces {
+            if !entry.activity.automatic() {
+                continue;
+            }
             index.schedule_chunk_repair(workspace_id)?;
             if catalog.workspace_has_files(workspace_id)? {
                 deferred_startup_workspaces.push(workspace_id.clone());
@@ -331,8 +393,8 @@ impl Daemon {
             activities: IndexActivities::default(),
             index,
             policy,
-            workspaces: RwLock::new(workspaces),
-            watcher: OnceLock::new(),
+            workspaces: Arc::new(RwLock::new(workspaces)),
+            watcher: Arc::new(OnceLock::new()),
             deferred_startup_workspaces,
             managed_bridge: config
                 .managed_embedding
@@ -349,7 +411,7 @@ impl Daemon {
 
     pub fn scan_on_start(&self, ids: &[String]) {
         for workspace_id in ids {
-            match self.scan_workspace(workspace_id, ScanMode::Incremental) {
+            match self.scan_automatic(workspace_id) {
                 Ok(result) if result.changes_count > 0 => eprintln!(
                     "savaletd: 工作区 {workspace_id} 启动扫描完成：{} 个文件，{} 条变更",
                     result.scanned_files, result.changes_count
@@ -373,7 +435,12 @@ impl Daemon {
     pub fn workspace_roots(&self) -> Vec<WorkspaceRoot> {
         self.workspaces
             .read()
-            .map(|map| map.values().map(|entry| entry.root.clone()).collect())
+            .map(|map| {
+                map.values()
+                    .filter(|entry| !entry.activity.frozen)
+                    .map(|entry| entry.root.clone())
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -381,11 +448,92 @@ impl Daemon {
         let _ = self.watcher.set(watcher);
     }
 
-    pub fn workspace_ids(&self) -> Vec<String> {
+    pub fn automatic_roots(&self) -> Vec<WorkspaceRoot> {
         self.workspaces
             .read()
-            .map(|map| map.keys().cloned().collect())
+            .map(|map| {
+                map.values()
+                    .filter(|entry| entry.activity.automatic())
+                    .map(|entry| entry.root.clone())
+                    .collect()
+            })
             .unwrap_or_default()
+    }
+
+    fn workspace_activity(&self, params: WorkspaceActivityParams) -> WorkspaceActivityResult {
+        let map = self
+            .workspaces
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        let workspaces = map
+            .values()
+            .filter(|entry| {
+                params
+                    .workspace_id
+                    .as_ref()
+                    .is_none_or(|id| *id == entry.root.workspace_id)
+            })
+            .map(|entry| entry.activity.clone())
+            .collect();
+        WorkspaceActivityResult { workspaces }
+    }
+
+    fn set_workspace_activity(
+        &self,
+        patch: WorkspaceSetActivityParams,
+    ) -> Result<WorkspaceActivity, DaemonError> {
+        if patch.frozen.is_none() && patch.auto_update.is_none() {
+            return Err(DaemonError::InvalidParams("缺少工作区状态".into()));
+        }
+        let mut map = self.workspaces.write().unwrap_or_else(|e| e.into_inner());
+        let entry = map
+            .get_mut(&patch.workspace_id)
+            .ok_or_else(|| DaemonError::UnknownWorkspace(patch.workspace_id.clone()))?;
+        let next = self.catalog.set_workspace_activity(&patch)?;
+        let was_automatic = entry.activity.automatic();
+        if entry.activity.frozen != next.frozen {
+            // Old workers keep the old token and queue. No stale parser or
+            // queued rebuild may publish into a newly thawed registration.
+            entry.active.store(false, Ordering::Release);
+            entry.scan = Arc::default();
+            entry.active = Arc::new(AtomicBool::new(!next.frozen));
+        }
+        entry.activity = next.clone();
+        if was_automatic != next.automatic() {
+            entry.automatic.store(false, Ordering::Release);
+            entry.automatic = Arc::new(AtomicBool::new(next.automatic()));
+            self.sync_watch(entry);
+        }
+        drop(map);
+        if !was_automatic && next.automatic() {
+            // Catch changes missed while suspended without turning a preference
+            // save into a blocking full-directory walk.
+            let daemon = self.clone();
+            let id = patch.workspace_id;
+            if std::thread::Builder::new()
+                .name("savalet-resume".into())
+                .spawn(move || {
+                    daemon.scan_on_start(&[id]);
+                })
+                .is_err()
+            {
+                eprintln!("savaletd: 恢复自动更新后未能启动增量对账");
+            }
+        }
+        Ok(next)
+    }
+
+    fn sync_watch(&self, entry: &WorkspaceEntry) {
+        if let Some(watcher) = self.watcher.get() {
+            let result = if entry.activity.automatic() {
+                watcher.register(&entry.root)
+            } else {
+                watcher.unregister(&entry.root.workspace_id)
+            };
+            if let Err(err) = result {
+                eprintln!("savaletd: 文件监听警告 {}: {err}", entry.root.workspace_id);
+            }
+        }
     }
 
     pub fn release_idle_vector_pages(&self, idle: std::time::Duration) {
@@ -401,20 +549,81 @@ impl Daemon {
         workspace_id: &str,
         mode: ScanMode,
     ) -> Result<WorkspaceScanResult, DaemonError> {
+        self.scan(workspace_id, mode, false)
+    }
+
+    pub fn scan_automatic(&self, workspace_id: &str) -> Result<WorkspaceScanResult, DaemonError> {
+        self.scan(workspace_id, ScanMode::Incremental, true)
+    }
+
+    fn scan(
+        &self,
+        workspace_id: &str,
+        mode: ScanMode,
+        background: bool,
+    ) -> Result<WorkspaceScanResult, DaemonError> {
         let workspaces = self.workspaces.read().unwrap_or_else(|e| e.into_inner());
         let entry = workspaces
             .get(workspace_id)
             .cloned()
             .ok_or_else(|| DaemonError::UnknownWorkspace(workspace_id.to_string()))?;
+        if background && !entry.activity.automatic() {
+            return Ok(WorkspaceScanResult {
+                scanned_files: 0,
+                changes_count: 0,
+                dirty_dirs: vec![],
+            });
+        }
+        if entry.activity.frozen {
+            return Err(DaemonError::WorkspaceFrozen);
+        }
+        let mut permit = ScanPermit {
+            active: Arc::clone(&entry.active),
+            automatic: background.then(|| Arc::clone(&entry.automatic)),
+        };
+        drop(workspaces);
         let mut state = entry.scan.lock().unwrap_or_else(|e| e.into_inner());
         let mut activity = self.activities.begin();
-        let outcome = self.catalog.scan_workspace_detailed(&entry.root, mode)?;
-        for file_id in &outcome.removed_file_ids {
-            self.index.remove_file(file_id)?;
+        if permit.current() && entry.repair_due.load(Ordering::Acquire) {
+            self.index.schedule_chunk_repair(workspace_id)?;
+            if permit.current() {
+                entry.repair_due.store(false, Ordering::Release);
+            }
         }
-        drop(workspaces);
+        let outcome = match self
+            .catalog
+            .scan_workspace_while(&entry.root, mode, || permit.current())
+        {
+            Ok(outcome) if permit.current() => outcome,
+            Err(err) if permit.current() && !matches!(err, CatalogError::ScanCancelled) => {
+                return Err(err.into());
+            }
+            _ => {
+                activity.discard();
+                if background {
+                    return Ok(WorkspaceScanResult {
+                        scanned_files: 0,
+                        changes_count: 0,
+                        dirty_dirs: vec![],
+                    });
+                }
+                return Err(DaemonError::WorkspaceFrozen);
+            }
+        };
+        for file_id in &outcome.removed_file_ids {
+            if !permit.current() {
+                activity.discard();
+                return Ok(outcome.result);
+            }
+            self.index.remove_file_while(file_id, || permit.current())?;
+        }
         if !matches!(*state, ScanState::Idle) {
-            state.enqueue(mode, outcome.changed_files, &outcome.removed_file_ids);
+            state.enqueue(
+                mode,
+                outcome.changed_files,
+                &outcome.removed_file_ids,
+                permit,
+            );
             activity.discard();
             return Ok(outcome.result);
         }
@@ -437,7 +646,11 @@ impl Daemon {
                 &outcome.changed_files,
                 false,
                 &activity,
+                &permit,
             )?;
+            if !permit.current() {
+                activity.discard();
+            }
         } else {
             // 富文档（PDF/Office 等）解析与远程向量化耗时较高：全部立即转入后台线程，
             // 确保 savaletd 启动和 workspace.scan 永不超时；纯文本大目录则先同步索引首批。
@@ -454,7 +667,12 @@ impl Daemon {
                     sync_batch,
                     false,
                     &activity,
+                    &permit,
                 )?;
+                if !permit.current() {
+                    activity.discard();
+                    return Ok(outcome.result);
+                }
             }
 
             let bg_catalog = Arc::clone(&self.catalog);
@@ -490,6 +708,7 @@ impl Daemon {
                             &bg_files,
                             true,
                             &activity,
+                            &permit,
                         ) {
                             Ok((ok, skipped, failed)) => eprintln!(
                                 "savaletd: 工作区 {} 后台索引完成：成功 {}，跳过 {}，失败 {}",
@@ -500,10 +719,14 @@ impl Daemon {
                                 bg_root.workspace_id, err
                             ),
                         }
+                        if !permit.current() {
+                            activity.discard();
+                        }
                         // Test for queued work and release ownership under the same lock.
                         let mut next = queue.lock().unwrap_or_else(|e| e.into_inner());
                         match &mut *next {
-                            ScanState::Refresh => {
+                            ScanState::Refresh(queued) if queued.current() => {
+                                permit = queued.clone();
                                 bg_files =
                                     match bg_catalog.list_pending_files(&bg_root.workspace_id) {
                                         Ok(files) => files,
@@ -515,7 +738,10 @@ impl Daemon {
                                         }
                                     };
                             }
-                            ScanState::Full(files) => bg_files = std::mem::take(files),
+                            ScanState::Full(files, queued) if queued.current() => {
+                                permit = queued.clone();
+                                bg_files = std::mem::take(files);
+                            }
                             _ => {
                                 if !matches!(*next, ScanState::Retired) {
                                     *next = ScanState::Idle;
@@ -578,8 +804,16 @@ impl Daemon {
             }
             "workspace.scan" => {
                 let params: WorkspaceScanParams = parse_params(params)?;
-                let result = self.scan_workspace(&params.workspace_id, params.mode)?;
+                let result = if params.background {
+                    self.scan(&params.workspace_id, params.mode, true)?
+                } else {
+                    self.scan_workspace(&params.workspace_id, params.mode)?
+                };
                 to_value(result)
+            }
+            "workspace.activity" => to_value(self.workspace_activity(parse_params(params)?)),
+            "workspace.set_activity" => {
+                to_value(self.set_workspace_activity(parse_params(params)?)?)
             }
             "workspace.register" => {
                 let params: WorkspaceRegisterParams = parse_params(params)?;
@@ -754,25 +988,30 @@ impl Daemon {
         };
         {
             let mut map = self.workspaces.write().unwrap();
-            self.catalog.register_workspace(&root, params.default_depth)?;
-            if let Some(watcher) = self.watcher.get() {
-                if let Err(err) = watcher.register(&root) {
-                    eprintln!("savaletd: 文件监听警告 {workspace_id}: {err}");
-                }
-            }
+            self.catalog
+                .register_workspace(&root, params.default_depth)?;
+            let activity = self
+                .catalog
+                .workspace_activity(Some(&workspace_id))?
+                .pop()
+                .ok_or_else(|| DaemonError::UnknownWorkspace(workspace_id.clone()))?;
             if let Some(old) = map.get(&workspace_id) {
+                old.active.store(false, Ordering::Release);
                 *old.scan.lock().unwrap_or_else(|e| e.into_inner()) = ScanState::Retired;
             }
-            map.insert(
-                workspace_id.clone(),
-                WorkspaceEntry {
-                    root,
-                    allow_owner_write: params.allow_owner_write,
-                    scan: Arc::default(),
-                },
-            );
+            let entry = WorkspaceEntry {
+                root,
+                allow_owner_write: params.allow_owner_write,
+                scan: Arc::default(),
+                active: Arc::new(AtomicBool::new(!activity.frozen)),
+                automatic: Arc::new(AtomicBool::new(activity.automatic())),
+                repair_due: Arc::new(AtomicBool::new(true)),
+                activity,
+            };
+            self.sync_watch(&entry);
+            map.insert(workspace_id.clone(), entry);
         }
-        let scanned = self.scan_workspace(&workspace_id, ScanMode::Incremental)?;
+        let scanned = self.scan_automatic(&workspace_id)?;
         Ok(WorkspaceRegisterResult {
             workspace_id,
             scanned_files: scanned.scanned_files,
@@ -788,6 +1027,9 @@ impl Daemon {
             let workspaces = self.workspaces.read().unwrap_or_else(|e| e.into_inner());
             let entry = workspaces.get(&params.workspace_id)
                 .ok_or_else(|| DaemonError::UnknownWorkspace(params.workspace_id.clone()))?;
+            if entry.activity.frozen {
+                return Err(DaemonError::WorkspaceFrozen);
+            }
             let _state = entry.scan.lock().unwrap_or_else(|e| e.into_inner());
             if entry.root.visibility == "blog-public"
                 || entry.root.visibility.starts_with("blog-public:")
@@ -821,6 +1063,7 @@ impl Daemon {
             let mut map = self.workspaces.write().unwrap();
             let file_ids = self.catalog.purge_workspace(&workspace_id)?;
             if let Some(old) = map.remove(&workspace_id) {
+                old.active.store(false, Ordering::Release);
                 *old.scan.lock().unwrap_or_else(|e| e.into_inner()) = ScanState::Retired;
             }
             if let Some(watcher) = self.watcher.get() {
@@ -910,6 +1153,8 @@ fn index_failure_state(err: &IndexError) -> (IndexState, String) {
 /// 数据面错误。
 #[derive(Debug, Error)]
 pub enum DaemonError {
+    #[error("工作区已冻结，请解冻后刷新")]
+    WorkspaceFrozen,
     #[error("工作区不存在: {0}")]
     UnknownWorkspace(String),
     #[error("未知 IPC 方法: {0}")]
@@ -929,6 +1174,7 @@ pub enum DaemonError {
 impl DaemonError {
     fn code(&self) -> &'static str {
         match self {
+            DaemonError::WorkspaceFrozen => "WORKSPACE_FROZEN",
             DaemonError::UnknownWorkspace(_) => "WORKSPACE_NOT_FOUND",
             DaemonError::UnknownMethod(_) => "METHOD_NOT_FOUND",
             DaemonError::InvalidParams(_) => "INVALID_PARAMS",
@@ -951,6 +1197,7 @@ impl DaemonError {
 
     fn reason_code(&self) -> Option<PolicyReasonCode> {
         match self {
+            DaemonError::WorkspaceFrozen => None,
             DaemonError::UnknownWorkspace(_) => Some(PolicyReasonCode::PolicyError),
             DaemonError::UnknownMethod(_) => None,
             DaemonError::InvalidParams(_) => Some(PolicyReasonCode::PolicyError),
@@ -997,8 +1244,7 @@ mod overlap_tests {
         }
     }
 
-    #[test]
-    fn overlapping_full_and_incremental_scans_drain_without_a_manual_rescan() {
+    fn paused_index() -> (Daemon, PathBuf, mpsc::Sender<()>, mpsc::Receiver<()>) {
         let temp =
             std::env::temp_dir().join(format!("savalet-overlap-{}", getrandom::u64().unwrap()));
         let docs = temp.join("docs");
@@ -1036,6 +1282,101 @@ workspaces:
         )
         .unwrap();
         wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        (daemon, temp, release, wait)
+    }
+
+    fn wait_for_idle(queue: &Mutex<ScanState>) {
+        let started = Instant::now();
+        while !matches!(*queue.lock().unwrap(), ScanState::Idle) {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn freeze_and_quick_thaw_cannot_revive_old_parser_or_queued_work() {
+        let (daemon, temp, release, wait) = paused_index();
+        let old = daemon.workspaces.read().unwrap()["demo"].scan.clone();
+        daemon.scan_workspace("demo", ScanMode::Full).unwrap();
+        for frozen in [true, false] {
+            daemon
+                .set_workspace_activity(WorkspaceSetActivityParams {
+                    workspace_id: "demo".into(),
+                    frozen: Some(frozen),
+                    auto_update: frozen.then_some(false),
+                })
+                .unwrap();
+        }
+        release.send(()).unwrap();
+        wait_for_idle(&old);
+        assert!(
+            daemon
+                .activities
+                .snapshot()
+                .jobs
+                .iter()
+                .all(|job| job.issue.is_none())
+        );
+        assert_eq!(daemon.catalog.list_pending_files("demo").unwrap().len(), 2);
+        daemon
+            .scan_workspace("demo", ScanMode::Incremental)
+            .unwrap();
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        release.send(()).unwrap();
+        wait_for_idle(&daemon.workspaces.read().unwrap()["demo"].scan);
+        assert!(
+            daemon
+                .catalog
+                .list_pending_files("demo")
+                .unwrap()
+                .is_empty()
+        );
+        drop(daemon);
+        fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn pausing_automatic_indexing_preserves_a_queued_manual_refresh() {
+        let (daemon, temp, release, wait) = paused_index();
+        daemon
+            .scan_workspace("demo", ScanMode::Incremental)
+            .unwrap();
+        daemon.scan_automatic("demo").unwrap();
+        daemon
+            .set_workspace_activity(WorkspaceSetActivityParams {
+                workspace_id: "demo".into(),
+                frozen: None,
+                auto_update: Some(false),
+            })
+            .unwrap();
+        release.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(daemon.catalog.list_pending_files("demo").unwrap().len(), 1);
+        release.send(()).unwrap();
+        wait_for_idle(&daemon.workspaces.read().unwrap()["demo"].scan);
+        assert!(
+            daemon
+                .catalog
+                .list_pending_files("demo")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            daemon
+                .activities
+                .snapshot()
+                .jobs
+                .iter()
+                .all(|job| job.issue.is_none())
+        );
+        drop(daemon);
+        fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn overlapping_full_and_incremental_scans_drain_without_a_manual_rescan() {
+        let (daemon, temp, release, _wait) = paused_index();
+        let docs = temp.join("docs");
         let pending = || daemon.catalog.list_pending_files("demo").unwrap();
         assert_eq!(pending().len(), 1);
         let running = daemon.activities.snapshot().jobs;
@@ -1050,12 +1391,8 @@ workspaces:
             .scan_workspace("demo", ScanMode::Incremental)
             .unwrap();
         release.send(()).unwrap();
-        let started = Instant::now();
         let queue = daemon.workspaces.read().unwrap()["demo"].scan.clone();
-        while !matches!(*queue.lock().unwrap(), ScanState::Idle) {
-            assert!(started.elapsed() < Duration::from_secs(5));
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_for_idle(&queue);
         assert!(pending().is_empty());
         drop(daemon);
         fs::remove_dir_all(temp).unwrap();

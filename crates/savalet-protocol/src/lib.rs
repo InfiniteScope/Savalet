@@ -366,6 +366,55 @@ pub enum IndexJobIssue {
 pub struct WorkspaceScanParams {
     pub workspace_id: String,
     pub mode: ScanMode,
+    #[serde(default)]
+    pub background: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceActivityParams {
+    pub workspace_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceSetActivityParams {
+    pub workspace_id: String,
+    #[serde(
+        default,
+        deserialize_with = "optional_flag",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub frozen: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "optional_flag",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub auto_update: Option<bool>,
+}
+
+// A missing member means "leave unchanged". Null is never a valid switch.
+fn optional_flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(d).map(Some)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceActivity {
+    pub workspace_id: String,
+    pub frozen: bool,
+    pub auto_update: bool,
+}
+
+impl WorkspaceActivity {
+    pub fn automatic(&self) -> bool {
+        self.auto_update && !self.frozen
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceActivityResult {
+    pub workspaces: Vec<WorkspaceActivity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

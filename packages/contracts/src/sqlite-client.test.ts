@@ -7,6 +7,7 @@ import test from "node:test";
 import { embeddingSpaceId } from "./embedding.ts";
 import { createHttpSavaletdClient, IpcClientError } from "./http-client.ts";
 import { createLocalKnowledgeClient } from "./knowledge-client.ts";
+import { createMockSavaletdClient } from "./mock-client.ts";
 import { resolveDocumentOutline } from "./outline.ts";
 import { searchWithReference } from "./evidence-order.ts";
 import {
@@ -365,6 +366,124 @@ function createFixtureDb(dir: string): string {
   db.close();
   return dbPath;
 }
+
+test("workspace freeze invalidates offline reads before ranking, including shared scopes and prior outlines", async t => {
+  const root = mkdtempSync(join(tmpdir(), "savalet-activity-"));
+  const sqlite_path = createFixtureDb(root);
+  const db = new DatabaseSync(sqlite_path);
+  t.after(() => {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const url = "http://127.0.0.1:11434/v1/embeddings";
+  db.exec(`
+    ALTER TABLE chunk_vectors ADD COLUMN space_id TEXT NOT NULL DEFAULT '';
+    UPDATE files SET visibility='shared';
+    UPDATE changes SET visibility='shared';
+  `);
+  db.prepare("UPDATE chunk_vectors SET space_id=?").run(embeddingSpaceId("openai", url, "test"));
+  let vectorCalls = 0;
+  const client = createSqliteReadonlySavaletdClient({
+    sqlite_path, embedding: { url, model: "test", dimensions: 4 },
+    fetch_impl: async () => {
+      vectorCalls++;
+      db.exec("UPDATE workspace_activity SET frozen=1 WHERE workspace_id='ws_notes'");
+      return Response.json({ data: [{ embedding: [0, 1, 0, 0] }] });
+    },
+  });
+  const visible_scopes = ["shared"];
+  const ws = { workspace_id: "ws_notes" };
+  const doc = { visible_scopes, doc_id: "doc_secret", start_line: 1, end_line: 2 };
+  const query = { visible_scopes, query: "Harness", top_k: 3, mode: "lexical" as const, adjacent_chunks: 2 };
+  const list = { visible_scopes, limit: 1, offset: 0 };
+  assert.deepEqual((await client.workspaceActivity!(ws)).workspaces, [{ ...ws, frozen: false, auto_update: true }]);
+  assert.equal((await client.getOutline!(doc)).outline.doc_id, doc.doc_id);
+  const snapshot = await client.catalogSummary!({ visible_scopes, include_snapshot: true });
+  assert.equal(snapshot.workspaces.length, 2);
+  db.exec(`
+    CREATE TABLE workspace_activity(workspace_id TEXT PRIMARY KEY, frozen INTEGER, auto_update INTEGER);
+    INSERT INTO workspace_activity VALUES ('ws_notes',0,0);
+  `);
+  assert.equal((await client.searchIndex(query)).hits.length, 1);
+  // Suspend while an embedding request is in flight. Its response cannot
+  // reopen a stale DB snapshot even with the same content hash and scope.
+  assert.deepEqual((await client.searchIndex({ ...query, ...ws, mode: "vector", vector_min_score: 0 })).hits, []);
+  assert.deepEqual((await client.workspaceActivity!(ws)).workspaces, [{ ...ws, frozen: true, auto_update: false }]);
+  await assert.rejects(client.setWorkspaceActivity!({ ...ws, frozen: false }), { code: "DAEMON_REQUIRED" });
+  for (const mode of ["lexical", "hybrid", "vector"] as const) {
+    assert.deepEqual((await client.searchIndex({ ...query, ...ws, mode, parent_child_enabled: true })).hits, []);
+  }
+  assert.equal(vectorCalls, 1);
+  assert.deepEqual((await client.searchIndex({ ...query, source_path: "harness.pdf" })).hits, []);
+  assert.equal((await client.listCatalog(list)).total, 1);
+  assert.equal((await client.listCatalog(list)).files[0]?.workspace_id, "ws_blog");
+  const reduced = await client.catalogSummary!({ visible_scopes, include_snapshot: true });
+  assert.equal(reduced.workspaces.length, 1);
+  assert.notEqual(reduced.source_snapshot, snapshot.source_snapshot);
+  await assert.rejects(client.getOutline!(doc), { code: "SCOPE_FORBIDDEN" });
+  await assert.rejects(client.sliceDocument(doc), { code: "SCOPE_FORBIDDEN" });
+  db.exec("UPDATE files SET index_state='pending' WHERE workspace_id='ws_notes'");
+  const recent = await client.recentChanges({ ...list, include_total: true });
+  assert.equal(recent.total, 0);
+  assert.equal(recent.pending_count, 0);
+  assert.equal((await client.health()).index_queue_depth, 0);
+  db.exec("UPDATE workspace_activity SET frozen=0");
+  assert.equal((await client.health()).index_queue_depth, 1);
+  assert.equal((await client.recentChanges(list)).changes.length, 1);
+  assert.equal((await client.sliceDocument(doc)).evidence.doc_id, doc.doc_id);
+  assert.equal((await client.catalogSummary!({ visible_scopes, include_snapshot: true })).source_snapshot, snapshot.source_snapshot);
+});
+
+test("workspace activity validates IPC identity and acknowledgments without falling back to an offline write", async () => {
+  const row = { workspace_id: "demo", frozen: false, auto_update: false };
+  const responses = [{ workspaces: [row] }, row, { ...row, workspace_id: "other" },
+    { workspaces: [row, row] }, { ...row, frozen: "true" }, { ...row, frozen: true }];
+  const methods: string[] = [];
+  const http_client = createHttpSavaletdClient("http://127.0.0.1", {
+    fetch_impl: async (_, init) => {
+      const request = JSON.parse(String(init?.body));
+      methods.push(request.method);
+      return Response.json({ protocol_version: "v1", request_id: request.request_id, ok: true, result: responses.shift() });
+    },
+  });
+  const client = createResilientSavaletdClient({ sqlite_path: "", http_client });
+  assert.deepEqual(await client.workspaceActivity!({}), { workspaces: [row] });
+  assert.deepEqual(await client.setWorkspaceActivity!(row), row);
+  await assert.rejects(client.setWorkspaceActivity!(row), { code: "INVALID_RESPONSE" });
+  await assert.rejects(client.workspaceActivity!({}), { code: "INVALID_RESPONSE" });
+  await assert.rejects(client.setWorkspaceActivity!(row), { code: "INVALID_RESPONSE" });
+  await assert.rejects(client.setWorkspaceActivity!(row), { code: "INVALID_RESPONSE" });
+  assert.deepEqual(methods, ["workspace.activity", "workspace.set_activity", "workspace.set_activity",
+    "workspace.activity", "workspace.set_activity", "workspace.set_activity"]);
+});
+
+test("mock distinguishes manual refresh from background work, and thaw never grants a new scope", async () => {
+  const workspace_id = "demo";
+  const scope = { visible_scopes: ["owner-private"] };
+  const client = createMockSavaletdClient({
+    workspaces: [{ workspace_id, auto_update: true, frozen: false }],
+    evidences: [{
+      doc_id: "doc", title: "note", text: "northwind", visibility: "owner-private",
+      evidence_id: "ev", content_version: "test", locator: { workspace_id }, source_type: "note", source_id: "note.md",
+    }],
+  });
+  const query = { ...scope, query: "northwind", top_k: 1, mode: "lexical" as const };
+  const read = { ...scope, doc_id: "doc", start_line: 1, end_line: 1 };
+  const scan = { workspace_id, mode: "incremental" as const };
+  await assert.rejects(client.setWorkspaceActivity!({ workspace_id: "unknown", frozen: true }), { code: "WORKSPACE_NOT_FOUND" });
+  await client.setWorkspaceActivity!({ workspace_id, auto_update: false });
+  await client.scanWorkspace(scan);
+  assert.equal((await client.searchIndex(query)).hits.length, 1);
+  await client.setWorkspaceActivity!({ workspace_id, frozen: true });
+  await assert.rejects(client.scanWorkspace(scan), { code: "WORKSPACE_FROZEN" });
+  assert.equal((await client.scanWorkspace({ ...scan, background: true })).scanned_files, 0);
+  assert.deepEqual((await client.searchIndex(query)).hits, []);
+  await assert.rejects(client.getOutline!(read));
+  await assert.rejects(client.sliceDocument(read));
+  assert.equal((await client.setWorkspaceActivity!({ workspace_id, frozen: false })).auto_update, false);
+  assert.equal((await client.searchIndex(query)).hits.length, 1);
+  assert.deepEqual((await client.searchIndex({ ...query, visible_scopes: ["blog-public"] })).hits, []);
+});
 
 test("offline catalog exposes only explicit exclusions and remains read-only", async t => {
   const dir = mkdtempSync(join(tmpdir(), "savalet-exclusions-"));

@@ -102,6 +102,226 @@ fn spawn_daemon(config_path: &Path, watch: bool, token: Option<&str>) -> (ChildG
     (child, endpoint)
 }
 
+#[test]
+fn freeze_retains_the_index_and_permissions_but_excludes_all_retrieval_paths() {
+    let temp = TempDir::new("freeze");
+    let a = temp.path.join("a");
+    let b = temp.path.join("b");
+    let config = temp.path.join("config.yaml");
+    write(&a.join("north.md"), "# North\nnorthwind\n");
+    write(&b.join("south.md"), "# South\nsouthwind\n");
+    write(
+        &config,
+        &format!(
+            r#"ipc:
+  endpoint: http://127.0.0.1:0
+storage:
+  sqlite_path: {}
+workspaces:
+  - id: a
+    path: {}
+    visibility: owner-private
+    allow_owner_write: true
+    default_depth: deep-index
+  - id: b
+    path: {}
+    visibility: owner-private
+    default_depth: deep-index
+embedding:
+  provider: hashing
+  dimensions: 64
+watcher:
+  enabled: true
+  debounce_ms: 100
+  reconcile_interval_secs: 0
+"#,
+            yaml_path(&temp.path.join("catalog.db")),
+            yaml_path(&a),
+            yaml_path(&b)
+        ),
+    );
+    let (guard, address) = spawn_daemon(&config, true, None);
+    let get = |endpoint: &str, method: &str, params: Value| {
+        ok_result(&call(endpoint, method, params)).clone()
+    };
+    let activity = |ep: &str| {
+        get(ep, "workspace.activity", json!({"workspace_id":"a"}))["workspaces"][0].clone()
+    };
+    let scan = |ep: &str, background: bool| {
+        call(
+            ep,
+            "workspace.scan",
+            json!({"workspace_id":"a","mode":"incremental","background":background}),
+        )
+    };
+    let visible = json!({"visible_scopes":["owner-private"]});
+    let catalog = |ep: &str| {
+        get(
+            ep,
+            "catalog.list",
+            json!({"visible_scopes":["owner-private"],"limit":10,"offset":0}),
+        )
+    };
+    let search = |ep: &str, query: &str| {
+        get(
+            ep,
+            "index.search",
+            json!({"visible_scopes":["owner-private"], "workspace_id":"a","mode":"lexical","query":query,"top_k":1}),
+        )
+    };
+    let wait_hit = |ep: &str, word: &str| {
+        let started = Instant::now();
+        while search(ep, word)["hits"].as_array().unwrap().is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(6), "missing {word}");
+            std::thread::sleep(Duration::from_millis(45));
+        }
+    };
+    assert_eq!(
+        activity(&address),
+        json!({"workspace_id":"a","frozen":false,"auto_update":true})
+    );
+    assert_eq!(catalog(&address)["total"], 2);
+    let doc = search(&address, "northwind")["hits"][0]["doc_id"].clone();
+    assert!(doc.is_string());
+    for bad in [
+        json!({"workspace_id":"a"}),
+        json!({"workspace_id":"a","frozen":false,"path":"b"}),
+        json!({"workspace_id":"a","auto_update":null}),
+        json!({"workspace_id":"a","frozen":"false"}),
+    ] {
+        assert_eq!(
+            call(&address, "workspace.set_activity", bad)["error"]["code"],
+            "INVALID_PARAMS"
+        );
+    }
+    assert_eq!(
+        call(
+            &address,
+            "workspace.set_activity",
+            json!({"workspace_id":"missing","frozen":true})
+        )["error"]["code"],
+        "WORKSPACE_NOT_FOUND"
+    );
+    let set = |ep: &str, patch| get(ep, "workspace.set_activity", patch);
+    set(&address, json!({"workspace_id":"a","auto_update":false}));
+    let frozen = set(&address, json!({"workspace_id":"a","frozen":true}));
+    assert_eq!(
+        frozen,
+        json!({"workspace_id":"a","frozen":true,"auto_update":false})
+    );
+    assert_eq!(catalog(&address)["total"], 1);
+    assert_eq!(catalog(&address)["files"][0]["workspace_id"], "b");
+    for method in ["catalog.summary", "index.embedding_status"] {
+        let status = get(&address, method, visible.clone());
+        assert_eq!(status["workspaces"].as_array().unwrap().len(), 1);
+        assert_eq!(status["workspaces"][0]["workspace_id"], "b");
+    }
+    for mode in ["vector", "lexical", "hybrid"] {
+        let rows = get(
+            &address,
+            "index.search",
+            json!({"visible_scopes":["owner-private"],"mode":mode,
+            "query":"northwind","top_k":10,"vector_min_score":0.0,"adjacent_chunks":2,"parent_child_enabled":true}),
+        );
+        assert!(
+            rows["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["locator"]["workspace_id"] == "b")
+        );
+    }
+    let exact = get(
+        &address,
+        "index.search",
+        json!({"visible_scopes":["owner-private"],"mode":"hybrid",
+        "source_path":"north.md","query":"northwind","top_k":3}),
+    );
+    assert!(exact["hits"].as_array().unwrap().is_empty());
+    let changes = get(
+        &address,
+        "changes.recent",
+        json!({"visible_scopes":["owner-private"],"limit":20,"include_total":true}),
+    );
+    assert_eq!(changes["total"], 1);
+    assert_eq!(changes["changes"][0]["workspace_id"], "b");
+    let slice =
+        json!({"visible_scopes":["owner-private"], "doc_id":doc,"start_line":1,"end_line":2});
+    assert_eq!(
+        call(&address, "index.slice", slice.clone())["error"]["code"],
+        "DOCUMENT_UNAVAILABLE"
+    );
+    assert_eq!(scan(&address, false)["error"]["code"], "WORKSPACE_FROZEN");
+    assert_eq!(ok_result(&scan(&address, true))["scanned_files"], 0);
+    for (scope, allowed) in [("owner-private", true), ("blog-public", false)] {
+        let check = get(
+            &address,
+            "security.check_path",
+            json!({"visible_scopes":[scope],"workspace_id":"a",
+            "rel_path":"other.md","op":"write_note"}),
+        );
+        assert_eq!(check["allowed"], allowed);
+    }
+    // Updating an existing write grant uses the same registration RPC as
+    // adding a root. It must never re-enable scanning or thaw that root.
+    for writable in [false, true] {
+        let registration = get(
+            &address,
+            "workspace.register",
+            json!({
+                "workspace_id": "a", "root_path": a.to_str().unwrap(),
+                "visibility": "owner-private", "default_depth": "deep-index",
+                "allow_owner_write": writable
+            }),
+        );
+        assert_eq!(registration["scanned_files"], 0);
+        assert_eq!(activity(&address), frozen);
+        assert_eq!(catalog(&address)["total"], 1);
+        let check = get(
+            &address,
+            "security.check_path",
+            json!({
+                "visible_scopes":["owner-private"],"workspace_id":"a",
+                "rel_path":"other.md","op":"write_note"
+            }),
+        );
+        assert_eq!(check["allowed"], writable);
+    }
+    // Next launch starts with an empty watcher. A restored root must
+    // rejoin it without restarting, leaving its neighbour untouched.
+    set(&address, json!({"workspace_id":"b","frozen":true}));
+    drop(guard);
+    write(&a.join("missed.md"), "midnight\n");
+    let (_guard, address) = spawn_daemon(&config, true, None);
+    assert_eq!(activity(&address), frozen);
+    assert_eq!(catalog(&address)["total"], 0);
+    set(&address, json!({"workspace_id":"b","frozen":false}));
+    assert_eq!(catalog(&address)["total"], 1);
+    let thawed = set(&address, json!({"workspace_id":"a","frozen":false}));
+    assert_eq!(thawed["auto_update"], false);
+    assert_eq!(catalog(&address)["total"], 2);
+    assert_eq!(
+        get(&address, "index.slice", slice)["evidence"]["doc_id"],
+        doc
+    );
+    assert_eq!(ok_result(&scan(&address, true))["scanned_files"], 0);
+    assert_eq!(catalog(&address)["total"], 2);
+    assert_eq!(ok_result(&scan(&address, false))["scanned_files"], 2);
+    assert_eq!(catalog(&address)["total"], 3);
+    set(
+        &address,
+        json!({"workspace_id":"a","frozen":true,"auto_update":true}),
+    );
+    write(&a.join("resume.md"), "sunrise\n");
+    assert_eq!(
+        set(&address, json!({"workspace_id":"a","frozen":false}))["auto_update"],
+        true
+    );
+    wait_hit(&address, "sunrise");
+    write(&a.join("watched.md"), "bluehour\n");
+    wait_hit(&address, "bluehour");
+}
+
 fn http_post(endpoint: &str, body: &str) -> Value {
     http_post_path(endpoint, "/ipc/v1", body)
 }

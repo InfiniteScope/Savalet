@@ -19,7 +19,7 @@ use savalet_index::{
     DocumentParser, EmbeddingProvider, HashingEmbedding, LoopbackHttpDocumentParser,
     LoopbackHttpEmbedding,
 };
-use savalet_protocol::{IndexConfigureParams, ScanMode};
+use savalet_protocol::IndexConfigureParams;
 use std::error::Error;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -225,7 +225,7 @@ fn start_watcher(
     runtime: &RuntimeConfig,
 ) -> Option<Arc<savalet_watcher::WatcherHandle>> {
     match savalet_watcher::start_watcher(
-        daemon.workspace_roots(),
+        daemon.automatic_roots(),
         policy,
         runtime.debounce_ms,
     ) {
@@ -245,10 +245,7 @@ fn start_watcher(
                             break;
                         };
                         // 监听只负责标脏；真正扫描与索引在这里串行执行。
-                        if let Err(err) = daemon.scan_workspace(
-                            &event.workspace_id,
-                            ScanMode::Incremental,
-                        ) {
+                        if let Err(err) = daemon.scan_automatic(&event.workspace_id) {
                             eprintln!(
                                 "savaletd: 监听事件触发扫描失败 {}: {err}",
                                 event.workspace_id
@@ -282,10 +279,10 @@ fn start_reconciler(daemon: Arc<Daemon>, runtime: &RuntimeConfig) {
         .name("savalet-reconciler".to_string())
         .spawn(move || loop {
             std::thread::sleep(interval);
-            let workspace_ids = daemon.workspace_ids();
-            for workspace_id in &workspace_ids {
+            for root in daemon.automatic_roots() {
+                let workspace_id = &root.workspace_id;
                 // 定期增量对账兜住监听漏事件；跳过已标 skipped/indexed 的未变更文件，避免重复派发全量重扫。
-                if let Err(err) = daemon.scan_workspace(workspace_id, ScanMode::Incremental) {
+                if let Err(err) = daemon.scan_automatic(workspace_id) {
                     eprintln!("savaletd: 定期对账失败 {workspace_id}: {err}");
                 }
             }

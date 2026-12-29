@@ -1,5 +1,6 @@
 import { buildDocumentOutline } from "./outline.ts";
 import { catalogSnapshot } from "./catalog-snapshot.ts";
+import { IpcClientError } from "./http-client.ts";
 import type {
   CatalogCount,
   CatalogListParams,
@@ -23,9 +24,11 @@ import type {
   SecurityCheckPathResult,
   WorkspaceScanParams,
   WorkspaceScanResult,
+  WorkspaceActivity,
 } from "./types.ts";
 
 export interface MockDataset {
+  workspaces?: WorkspaceActivity[];
   files?: FileRecord[];
   changes?: ChangeRecord[];
   evidences?: Evidence[];
@@ -40,18 +43,68 @@ export function createMockSavaletdClient(dataset: MockDataset = {}): SavaletdCli
   const files = dataset.files ?? [];
   const changes = dataset.changes ?? [];
   const evidences = dataset.evidences ?? [];
+  const activity = new Map<string, WorkspaceActivity>();
+  function register(id: string | null | undefined) {
+    if (id && !activity.has(id)) activity.set(id, { workspace_id: id, frozen: false, auto_update: true });
+  }
+  const removed = new Set<string>();
+  const infer = (id: string | null | undefined) => {
+    if (id && !dataset.workspaces && !removed.has(id)) register(id);
+  };
+  function syncDataset() {
+    for (const file of files) infer(file.workspace_id);
+    for (const change of changes) infer(change.workspace_id);
+    for (const ev of evidences) infer(ev.locator.workspace_id);
+  }
+  syncDataset();
+  for (const row of dataset.workspaces ?? []) activity.set(row.workspace_id, { ...row });
+  const active = (id: string) => {
+    infer(id);
+    return activity.get(id)?.frozen === false;
+  };
+  const available = (ev: Evidence) => {
+    const id = ev.locator.workspace_id ?? files.find(file => file.doc_id === ev.doc_id)?.workspace_id;
+    return id ? active(id) : !Array.from(activity.values()).some(row => row.frozen);
+  };
 
   return {
     async indexActivity() { return { jobs: [] }; },
     async health(): Promise<HealthResult> {
       return {
         version: "0.1.0-mock",
-        workspaces_ready: new Set(files.map((f) => f.workspace_id)).size,
+        workspaces_ready: activity.size,
         index_queue_depth: 0,
       };
     },
 
+    async workspaceActivity({ workspace_id }) {
+      // A server fixture can supply its registrations solely via config.
+      // Pass workspaces: [] to model an explicitly empty daemon.
+      if (workspace_id === undefined) syncDataset();
+      else infer(workspace_id);
+      return { workspaces: Array.from(activity.values())
+        .filter(row => workspace_id === undefined || row.workspace_id === workspace_id)
+        .map(row => ({ ...row })) };
+    },
+    async setWorkspaceActivity(patch) {
+      const row = activity.get(patch.workspace_id);
+      if (!row) throw new IpcClientError("WORKSPACE_NOT_FOUND", "目录不存在");
+      if ((patch.frozen === undefined && patch.auto_update === undefined) ||
+          (patch.frozen !== undefined && typeof patch.frozen !== "boolean") ||
+          (patch.auto_update !== undefined && typeof patch.auto_update !== "boolean") ||
+          Object.keys(patch).some(key => !["workspace_id", "auto_update", "frozen"].includes(key))) {
+        throw new IpcClientError("INVALID_PARAMS", "目录状态无效");
+      }
+      row.frozen = patch.frozen ?? row.frozen;
+      row.auto_update = patch.auto_update ?? row.auto_update;
+      return { ...row };
+    },
+
     async scanWorkspace(params: WorkspaceScanParams): Promise<WorkspaceScanResult> {
+      const state = activity.get(params.workspace_id);
+      if (params.background && (state?.frozen || state?.auto_update === false))
+        return { scanned_files: 0, changes_count: 0, dirty_dirs: [] };
+      if (state?.frozen) throw new IpcClientError("WORKSPACE_FROZEN", "工作区已冻结");
       const matched = files.filter((f) => f.workspace_id === params.workspace_id);
       return {
         scanned_files: matched.length,
@@ -62,7 +115,7 @@ export function createMockSavaletdClient(dataset: MockDataset = {}): SavaletdCli
 
     async catalogSummary(params) {
       if (!params.visible_scopes.length) return { workspaces: [] };
-      const visible = files.filter(file => file.index_state !== "deleted" &&
+      const visible = files.filter(file => active(file.workspace_id) && file.index_state !== "deleted" &&
         params.visible_scopes.includes(file.visibility) &&
         (params.workspace_id === undefined || file.workspace_id === params.workspace_id));
       const counts = new Map<string, CatalogCount>();
@@ -83,6 +136,7 @@ export function createMockSavaletdClient(dataset: MockDataset = {}): SavaletdCli
       const needle = fold(filters?.name_contains ?? "");
       const scoped = files.filter(
         (f) =>
+          active(f.workspace_id) &&
           params.visible_scopes.includes(f.visibility) &&
           (!params.workspace_id || f.workspace_id === params.workspace_id) &&
           (!filters?.processing_depth || f.processing_depth === filters.processing_depth) &&
@@ -99,6 +153,7 @@ export function createMockSavaletdClient(dataset: MockDataset = {}): SavaletdCli
     async recentChanges(params: ChangesRecentParams): Promise<ChangesRecentResult> {
       const time = (c: ChangeRecord) => Date.parse(c.source_time ?? c.detected_at);
       const scoped = changes.filter((c) =>
+        active(c.workspace_id) &&
         params.visible_scopes.includes(c.visibility) &&
         (!params.workspace_id || c.workspace_id === params.workspace_id) &&
         (!params.since || time(c) >= Date.parse(params.since)) &&
@@ -123,6 +178,7 @@ export function createMockSavaletdClient(dataset: MockDataset = {}): SavaletdCli
       const matched: Evidence[] = [];
       for (const ev of evidences) {
         if (
+          !available(ev) ||
           !params.visible_scopes.includes(ev.visibility) ||
           (params.workspace_id && ev.locator.workspace_id !== params.workspace_id)
         ) {
@@ -168,7 +224,7 @@ export function createMockSavaletdClient(dataset: MockDataset = {}): SavaletdCli
 
     async sliceDocument(params: IndexSliceParams): Promise<IndexSliceResult> {
       const found = evidences.find(
-        (ev) => ev.doc_id === params.doc_id && params.visible_scopes.includes(ev.visibility) &&
+        (ev) => ev.doc_id === params.doc_id && available(ev) && params.visible_scopes.includes(ev.visibility) &&
             (!params.workspace_id || ev.locator.workspace_id === params.workspace_id),
       );
       if (!found) {
@@ -182,11 +238,11 @@ export function createMockSavaletdClient(dataset: MockDataset = {}): SavaletdCli
 
     async getOutline(params: IndexOutlineParams): Promise<IndexOutlineResult> {
       const file = files.find(
-        (item) => item.doc_id === params.doc_id && params.visible_scopes.includes(item.visibility) &&
+        (item) => item.doc_id === params.doc_id && active(item.workspace_id) && params.visible_scopes.includes(item.visibility) &&
             (!params.workspace_id || item.workspace_id === params.workspace_id),
       );
       const matchedEvs = evidences.filter(
-        (ev) => ev.doc_id === params.doc_id && params.visible_scopes.includes(ev.visibility) &&
+        (ev) => ev.doc_id === params.doc_id && available(ev) && params.visible_scopes.includes(ev.visibility) &&
             (!params.workspace_id || ev.locator.workspace_id === params.workspace_id),
       );
       if (!file && matchedEvs.length === 0) {
@@ -226,6 +282,8 @@ export function createMockSavaletdClient(dataset: MockDataset = {}): SavaletdCli
     },
 
     async registerWorkspace(params) {
+      removed.delete(params.workspace_id);
+      register(params.workspace_id);
       return {
         workspace_id: params.workspace_id,
         scanned_files: 0,
@@ -234,6 +292,8 @@ export function createMockSavaletdClient(dataset: MockDataset = {}): SavaletdCli
     },
 
     async unregisterWorkspace(params) {
+      removed.add(params.workspace_id);
+      activity.delete(params.workspace_id);
       return {
         workspace_id: params.workspace_id,
         removed_files: 0,

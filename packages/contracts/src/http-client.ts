@@ -24,6 +24,8 @@ import type {
   SecurityCheckPathResult,
   WorkspaceListDirParams,
   WorkspaceListDirResult,
+  WorkspaceActivity,
+  WorkspaceActivityResult,
   WorkspaceRegisterParams,
   WorkspaceRegisterResult,
   WorkspaceScanParams,
@@ -31,6 +33,12 @@ import type {
   WorkspaceUnregisterParams,
   WorkspaceUnregisterResult,
 } from "./types.ts";
+
+function validActivity(row: WorkspaceActivity, id?: string): boolean {
+  return typeof row?.workspace_id === "string" && !!row.workspace_id.trim() &&
+    (id === undefined || row.workspace_id === id) &&
+    typeof row.frozen === "boolean" && typeof row.auto_update === "boolean";
+}
 
 /**
  * 本地 IPC 客户端错误。
@@ -452,6 +460,27 @@ export function createHttpSavaletdClient(
 
     async scanWorkspace(params: WorkspaceScanParams): Promise<WorkspaceScanResult> {
       return request<WorkspaceScanResult>("workspace.scan", params, scanTimeoutMs);
+    },
+
+    async workspaceActivity(params) {
+      const result = await request<WorkspaceActivityResult>("workspace.activity", params);
+      const ids = new Set<string>();
+      if (!Array.isArray(result?.workspaces) || result.workspaces.some(row => {
+        if (!validActivity(row, params.workspace_id) || ids.has(row.workspace_id)) return true;
+        ids.add(row.workspace_id);
+        return false;
+      })) throw new IpcClientError("INVALID_RESPONSE", "目录状态无效");
+      return result;
+    },
+
+    async setWorkspaceActivity(params) {
+      const row = await request<WorkspaceActivity>("workspace.set_activity", params, scanTimeoutMs);
+      if (!validActivity(row, params.workspace_id) ||
+          (params.frozen !== undefined && params.frozen !== row.frozen) ||
+          (params.auto_update !== undefined && params.auto_update !== row.auto_update)) {
+        throw new IpcClientError("INVALID_RESPONSE", "目录状态保存结果不一致");
+      }
+      return row;
     },
 
     async listDir(params: WorkspaceListDirParams): Promise<WorkspaceListDirResult> {

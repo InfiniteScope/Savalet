@@ -623,7 +623,7 @@ function loadAdjacentContext(
        FROM requested r JOIN chunks c ON c.id = r.chunk_id JOIN files f ON f.file_id = c.file_id
        WHERE c.file_id = r.file_id AND c.content_hash = r.content_hash AND c.workspace_id = r.workspace_id
          AND f.workspace_id = r.workspace_id AND f.content_hash = r.content_hash
-         AND f.visibility = r.visibility AND ${CURRENT_CHUNK}
+         AND f.visibility = r.visibility AND ${CURRENT_CHUNK} AND ${activeWorkspace(db, "f.")}
      )
      SELECT a.id AS anchor_id, n.id, n.start_line, n.text
      FROM anchors a CROSS JOIN chunks n
@@ -754,6 +754,14 @@ function tableExists(db: DatabaseSync, name: string): boolean {
   return row?.ok === 1;
 }
 
+// Early indexes have no activity table. Consult the current DB on every read,
+// including both sides of any asynchronous embedding request. Never cache grants.
+function activeWorkspace(db: DatabaseSync, prefix: "" | "f." = "") {
+  return tableExists(db, "workspace_activity")
+    ? prefix + "workspace_id NOT IN (SELECT workspace_id FROM workspace_activity WHERE frozen = 1)"
+    : "1";
+}
+
 // Pre-heading indexes can still be queried by text. Never synthesize a missing
 // authorization, identity, visibility or version column.
 function chunkSchema(db: DatabaseSync) {
@@ -832,7 +840,7 @@ export function createSqliteReadonlySavaletdClient(
         SELECT c.id, c.file_id, c.start_line, ${score} AS relevance
         FROM files f CROSS JOIN chunks c ON c.file_id = f.file_id
         WHERE f.visibility IN (${placeholders(scopes.length)}) ${workspaceId ? "AND f.workspace_id = ?" : ""}
-          AND ${target} = ? COLLATE NOCASE AND ${CURRENT_CHUNK} AND trim(c.text) != ''
+          AND ${target} = ? COLLATE NOCASE AND ${CURRENT_CHUNK} AND ${activeWorkspace(db, "f.")} AND trim(c.text) != ''
       ), ranked AS (
         SELECT id, relevance, row_number() OVER (
           PARTITION BY file_id ORDER BY relevance DESC, start_line, id
@@ -855,7 +863,7 @@ export function createSqliteReadonlySavaletdClient(
     docCap = 0,
   ): ChunkRow[] {
     if (scopes.length === 0 || limit <= 0) return [];
-    const filter = `f.visibility IN (${placeholders(scopes.length)})` + (workspaceId ? " AND f.workspace_id = ?" : "");
+    const filter = `f.visibility IN (${placeholders(scopes.length)}) AND ${activeWorkspace(db, "f.")}` + (workspaceId ? " AND f.workspace_id = ?" : "");
     const grants = workspaceId ? [...scopes, workspaceId] : [...scopes];
     const plan = workspaceId || scopes.length === 1 ? lexicalPlan(db, filter, grants) : "mixed";
     const join = plan === "small" ? "JOIN" : "CROSS JOIN";
@@ -974,7 +982,7 @@ export function createSqliteReadonlySavaletdClient(
     const visible = `f.visibility IN (${placeholders(scopes.length)})`;
     const scope = workspaceId ? `likely(${visible}) AND f.workspace_id = ?` : visible;
     const labels = workspaceId ? [...scopes, workspaceId] : scopes;
-    let where = `WHERE v.space_id = ? AND ${CURRENT_CHUNK} AND ${scope}`;
+    let where = `WHERE v.space_id = ? AND ${CURRENT_CHUNK} AND ${scope} AND ${activeWorkspace(db, "f.")}`;
     const args: Array<string | number> = [spaceId, ...labels];
     if (tableExists(db, "vector_binding")) {
       const active = db.prepare("SELECT space_id, dim FROM vector_binding WHERE id=1").get();
@@ -1075,7 +1083,7 @@ export function createSqliteReadonlySavaletdClient(
           : { cnt: 0 };
         const pendingRow = tableExists(db, "files")
           ? (db
-              .prepare("SELECT COUNT(*) AS cnt FROM files WHERE index_state = 'pending'")
+              .prepare("SELECT COUNT(*) AS cnt FROM files WHERE index_state = 'pending' AND " + activeWorkspace(db))
               .get() as { cnt?: number })
           : { cnt: 0 };
         return {
@@ -1090,13 +1098,30 @@ export function createSqliteReadonlySavaletdClient(
       return daemonRequired("workspace.scan");
     },
 
+    async workspaceActivity({ workspace_id }) {
+      return withDb(db => {
+        if (!tableExists(db, "workspaces")) return { workspaces: [] };
+        const configured = tableExists(db, "workspace_activity");
+        const columns = configured ? "COALESCE(a.frozen,0) frozen, COALESCE(a.auto_update,1) auto_update"
+          : "0 frozen, 1 auto_update";
+        const join = configured ? "LEFT JOIN workspace_activity a ON w.workspace_id = a.workspace_id" : "";
+        const rows = db.prepare(`SELECT w.workspace_id, ${columns} FROM workspaces w ${join}
+          WHERE ? IS NULL OR w.workspace_id = ? ORDER BY w.workspace_id`).all(workspace_id ?? null, workspace_id ?? null);
+        return { workspaces: rows.map(row => ({
+          workspace_id: String(row.workspace_id), frozen: row.frozen === 1, auto_update: row.auto_update === 1,
+        })) };
+      });
+    },
+
+    async setWorkspaceActivity() { return daemonRequired("workspace.set_activity"); },
+
     async catalogSummary(params) {
       const scopes = normalizeScopes(params.visible_scopes);
       if (!scopes.length) return { workspaces: [] };
       return withDb(db => {
         if (!tableExists(db, "files")) return { workspaces: [] };
         const values = [...scopes];
-        let where = `visibility IN (${placeholders(scopes.length)}) AND index_state != 'deleted'`;
+        let where = `visibility IN (${placeholders(scopes.length)}) AND index_state != 'deleted' AND ${activeWorkspace(db)}`;
         if (params.workspace_id !== undefined) {
           where += " AND workspace_id = ?";
           values.push(params.workspace_id);
@@ -1124,7 +1149,7 @@ export function createSqliteReadonlySavaletdClient(
 
       return withDb((db) => {
         if (!tableExists(db, "files")) return { files: [], total: 0 };
-        const clauses: string[] = [`visibility IN (${placeholders(scopes.length)})`];
+        const clauses: string[] = [`visibility IN (${placeholders(scopes.length)})`, activeWorkspace(db)];
         const values: Array<string | number> = [...scopes];
 
         if (params.workspace_id) {
@@ -1196,7 +1221,7 @@ export function createSqliteReadonlySavaletdClient(
 
       return withDb((db) => {
         if (!tableExists(db, "changes")) return empty;
-        const clauses: string[] = [`visibility IN (${placeholders(scopes.length)})`];
+        const clauses: string[] = [`visibility IN (${placeholders(scopes.length)})`, activeWorkspace(db)];
         const values: Array<string | number> = [...scopes];
         if (params.workspace_id) {
           clauses.push("workspace_id = ?");
@@ -1233,6 +1258,7 @@ export function createSqliteReadonlySavaletdClient(
           .all(...values, limit) as Array<Record<string, unknown>>;
 
         const pendingClauses = [
+          activeWorkspace(db),
           `visibility IN (${placeholders(scopes.length)})`,
           "index_state = 'pending'",
         ];
@@ -1539,7 +1565,7 @@ export function createSqliteReadonlySavaletdClient(
                     processing_depth, visibility, index_state, source_updated_at, indexed_at,
                     error_message
              FROM files
-             WHERE doc_id = ?`,
+             WHERE doc_id = ? AND ${activeWorkspace(db)}`,
           )
           .get(params.doc_id) as Record<string, unknown> | undefined;
 
@@ -1662,7 +1688,7 @@ export function createSqliteReadonlySavaletdClient(
                     processing_depth, visibility, index_state, source_updated_at, indexed_at,
                     error_message
              FROM files
-             WHERE doc_id = ?`,
+             WHERE doc_id = ? AND ${activeWorkspace(db)}`,
           )
           .get(params.doc_id) as Record<string, unknown> | undefined;
 
@@ -1903,6 +1929,9 @@ export function createResilientSavaletdClient(
     scanWorkspace(params) {
       return httpClient.scanWorkspace(params);
     },
+
+    ...(httpClient.workspaceActivity ? { workspaceActivity: (params) => httpClient.workspaceActivity!(params) } : {}),
+    ...(httpClient.setWorkspaceActivity ? { setWorkspaceActivity: (params) => httpClient.setWorkspaceActivity!(params) } : {}),
 
     checkPath(params) {
       return httpClient.checkPath(params);

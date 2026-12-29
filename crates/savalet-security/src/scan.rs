@@ -142,6 +142,18 @@ impl SecurityPolicy {
         &self,
         workspace: &WorkspaceRoot,
     ) -> Result<WorkspaceWalk, SecurityError> {
+        Ok(self
+            .walk_workspace_while(workspace, || true)?
+            .expect("uninterrupted walk"))
+    }
+
+    /// Cancellation drops the entire walk. A partial list must never be
+    /// interpreted as a set of deleted files by the catalog.
+    pub fn walk_workspace_while(
+        &self,
+        workspace: &WorkspaceRoot,
+        current: impl Fn() -> bool,
+    ) -> Result<Option<WorkspaceWalk>, SecurityError> {
         let root = canonical_workspace_root(workspace)?;
         let mut files = Vec::new();
         let mut incomplete_dirs = BTreeSet::new();
@@ -177,6 +189,9 @@ impl SecurityPolicy {
             });
 
         for entry in walker {
+            if !current() {
+                return Ok(None);
+            }
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(err) => {
@@ -238,10 +253,10 @@ impl SecurityPolicy {
         }
 
         incomplete_dirs.extend(failed_dirs);
-        Ok(WorkspaceWalk {
+        Ok(Some(WorkspaceWalk {
             files,
             incomplete_dirs: incomplete_dirs.into_iter().collect(),
-        })
+        }))
     }
 }
 

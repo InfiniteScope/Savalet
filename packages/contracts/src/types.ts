@@ -470,6 +470,23 @@ export interface IndexActivity {
 export interface WorkspaceScanParams {
   workspace_id: string;
   mode: ScanMode;
+  /** Omit for a deliberate manual scan. Background scans respect auto_update. */
+  background?: boolean;
+}
+
+/** A freeze suspends, but never overwrites, auto_update. */
+export interface WorkspaceActivity {
+  workspace_id: string;
+  frozen: boolean;
+  auto_update: boolean;
+}
+
+export interface WorkspaceActivityParams { workspace_id?: string }
+export interface WorkspaceActivityResult { workspaces: WorkspaceActivity[] }
+export interface WorkspaceSetActivityParams {
+  workspace_id: string;
+  frozen?: boolean;
+  auto_update?: boolean;
 }
 
 export interface WorkspaceScanResult {
@@ -716,6 +733,8 @@ export interface SavaletdClient {
   /** Live IPC only. An offline catalog has no authoritative activity information. */
   indexActivity?(): Promise<IndexActivity>;
   scanWorkspace(params: WorkspaceScanParams): Promise<WorkspaceScanResult>;
+  workspaceActivity?(params: WorkspaceActivityParams): Promise<WorkspaceActivityResult>;
+  setWorkspaceActivity?(params: WorkspaceSetActivityParams): Promise<WorkspaceActivity>;
   registerWorkspace?(params: WorkspaceRegisterParams): Promise<WorkspaceRegisterResult>;
   unregisterWorkspace?(params: WorkspaceUnregisterParams): Promise<WorkspaceUnregisterResult>;
   configureIndex?(params: IndexConfigureParams): Promise<IndexConfigureResult>;

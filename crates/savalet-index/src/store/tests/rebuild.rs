@@ -206,7 +206,7 @@ fn rebinds_never_relabel_vectors_and_exclusions_do_not_trigger_calls() {
     let doc = index.prepare_file(&import.root, &file, &binding).unwrap();
     let b = Recording::new("two", 2);
     index.replace_embedding(Some(b.clone()), false).unwrap();
-    index.commit_file(doc, &binding).unwrap();
+    index.commit_file(doc, &binding, || true).unwrap();
     assert!(import.stored().is_empty());
     import.rebuild();
     assert_eq!(b.take().len(), 3);

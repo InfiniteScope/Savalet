@@ -113,6 +113,8 @@ pub trait CatalogStore: Send + Sync {
 /// 编目错误。
 #[derive(Debug, Error)]
 pub enum CatalogError {
+    #[error("工作区扫描已停止")]
+    ScanCancelled,
     #[error("工作区未注册: {0}")]
     WorkspaceNotFound(String),
     #[error("安全检查失败: {0}")]

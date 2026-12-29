@@ -101,7 +101,7 @@ impl Activity {
     }
 
     // A scan that handed its work to another owner is not a finished import.
-    pub fn discard(self) {
+    pub fn discard(&self) {
         self.registry.lock().active.remove(&self.id);
     }
 }

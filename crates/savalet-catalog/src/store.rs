@@ -9,8 +9,9 @@ use crate::{
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension, Row, Transaction};
 use savalet_protocol::{
-    ChangesRecentParams, ChangesRecentResult, CatalogCount, CatalogFilters, CatalogSetExcludedParams, CatalogSummary, CatalogSummaryParams, ChangeRecord, ChangeType,
-    FileRecord, IndexState, ProcessingDepth, ScanMode, WorkspaceScanResult,
+    CatalogCount, CatalogFilters, CatalogSetExcludedParams, CatalogSummary, CatalogSummaryParams,
+    ChangeRecord, ChangeType, ChangesRecentParams, ChangesRecentResult, FileRecord, IndexState,
+    ProcessingDepth, ScanMode, WorkspaceActivity, WorkspaceScanResult, WorkspaceSetActivityParams,
 };
 use savalet_security::{
     dirty_ancestors, path_is_still_canonical, SecurityError, SecurityPolicy, WorkspaceRoot,
@@ -32,6 +33,11 @@ const CHANGE_COLUMNS: &str = "change_id, workspace_id, file_id, rel_path, change
      new_hash, source_time, detected_at, visibility";
 
 const MAX_QUERY_LIMIT: u32 = 1000;
+
+// This is a separate predicate from visibility. Several workspaces may share a
+// grant, so deriving it from the user's scope list would suppress too much.
+const ACTIVE: &str =
+    "workspace_id NOT IN (SELECT workspace_id FROM workspace_activity WHERE frozen = 1)";
 
 /// 扫描时从数据库读出的旧记录，额外保留 mtime 用于增量跳过。
 #[derive(Debug, Clone)]
@@ -257,6 +263,62 @@ impl SqliteCatalog {
         Ok(())
     }
 
+    /// Missing settings are the historical defaults. Registering a workspace
+    /// again (including on restart) never resets either preference.
+    pub fn workspace_activity(
+        &self,
+        id: Option<&str>,
+    ) -> Result<Vec<WorkspaceActivity>, CatalogError> {
+        let conn = self.read_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT w.workspace_id, COALESCE(a.frozen,0), COALESCE(a.auto_update,1)
+             FROM workspaces w LEFT JOIN workspace_activity a ON a.workspace_id=w.workspace_id
+             WHERE ?1 IS NULL OR w.workspace_id=?1 ORDER BY w.workspace_id",
+        )?;
+        let rows = stmt.query_map([id], |row| {
+            Ok(WorkspaceActivity {
+                workspace_id: row.get(0)?,
+                frozen: row.get(1)?,
+                auto_update: row.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn frozen_ids(&self) -> Result<HashSet<String>, CatalogError> {
+        let conn = self.read_conn()?;
+        let mut stmt =
+            conn.prepare("SELECT workspace_id FROM workspace_activity WHERE frozen = 1")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Atomic field-level updates also protect against concurrent clients
+    /// submitting different switches from the same initial state.
+    pub fn set_workspace_activity(
+        &self,
+        patch: &WorkspaceSetActivityParams,
+    ) -> Result<WorkspaceActivity, CatalogError> {
+        if patch.frozen.is_none() && patch.auto_update.is_none() {
+            return Err(CatalogError::InvalidData("缺少工作区状态".into()));
+        }
+        let conn = self.conn()?;
+        let row = conn.query_row(
+            "INSERT INTO workspace_activity(workspace_id, frozen, auto_update)
+             SELECT workspace_id, COALESCE(?2,0), COALESCE(?3,1) FROM workspaces WHERE workspace_id=?1
+             ON CONFLICT(workspace_id) DO UPDATE SET
+               frozen=COALESCE(?2, frozen), auto_update=COALESCE(?3, auto_update)
+             RETURNING workspace_id, frozen, auto_update",
+            params![patch.workspace_id, patch.frozen, patch.auto_update],
+            |row| Ok(WorkspaceActivity {
+                workspace_id: row.get(0)?,
+                frozen: row.get(1)?,
+                auto_update: row.get(2)?,
+            }),
+        ).optional()?;
+        row.ok_or_else(|| CatalogError::WorkspaceNotFound(patch.workspace_id.clone()))
+    }
+
     /// 找不到工作区时返回 `None`。
     pub fn find_workspace(&self, workspace_id: &str) -> Result<Option<WorkspaceRoot>, CatalogError> {
         let conn = self.read_conn()?;
@@ -319,7 +381,14 @@ impl SqliteCatalog {
             [workspace_id],
         )?;
         tx.execute("DELETE FROM files WHERE workspace_id = ?1", [workspace_id])?;
-        tx.execute("DELETE FROM workspaces WHERE workspace_id = ?1", [workspace_id])?;
+        tx.execute(
+            "DELETE FROM workspace_activity WHERE workspace_id = ?1",
+            [workspace_id],
+        )?;
+        tx.execute(
+            "DELETE FROM workspaces WHERE workspace_id = ?1",
+            [workspace_id],
+        )?;
         tx.commit()?;
 
         Ok(file_ids)
@@ -347,6 +416,7 @@ impl SqliteCatalog {
             "UPDATE files SET index_state = 'deleted', indexed_at = NULL, error_message = NULL
              WHERE file_id = ?1 AND workspace_id = ?2 AND visibility = ?3
                AND doc_id = ?4 AND rel_path = ?5
+               AND workspace_id NOT IN (SELECT workspace_id FROM workspace_activity WHERE frozen = 1)
                AND ((?6 AND index_state <> 'deleted')
                     OR file_id IN (SELECT file_id FROM catalog_exclusions))",
             params![
@@ -379,19 +449,46 @@ impl SqliteCatalog {
         workspace: &WorkspaceRoot,
         mode: ScanMode,
     ) -> Result<ScanOutcome, CatalogError> {
+        self.scan_inner(workspace, mode, || true, true)
+    }
+
+    /// The predicate checks a registration token and must not acquire locks.
+    pub fn scan_workspace_while(
+        &self,
+        workspace: &WorkspaceRoot,
+        mode: ScanMode,
+        current: impl Fn() -> bool,
+    ) -> Result<ScanOutcome, CatalogError> {
+        // Managed scans must never recreate a workspace unregistered in flight.
+        self.scan_inner(workspace, mode, current, false)
+    }
+
+    fn scan_inner(
+        &self,
+        workspace: &WorkspaceRoot,
+        mode: ScanMode,
+        current: impl Fn() -> bool,
+        allow_registration: bool,
+    ) -> Result<ScanOutcome, CatalogError> {
         let _scan_guard = self
             .scan_lock
             .lock()
             .map_err(|_| CatalogError::InvalidData("扫描锁已损坏".to_string()))?;
 
-        let (visibility, depth) = self.ensure_workspace(workspace)?;
+        if !current() || self.frozen_ids()?.contains(&workspace.workspace_id) {
+            return Err(CatalogError::ScanCancelled);
+        }
+        let (visibility, depth) = self.ensure_workspace(workspace, allow_registration)?;
         let scan_workspace = WorkspaceRoot {
             workspace_id: workspace.workspace_id.clone(),
             root_path: workspace.root_path.clone(),
             visibility: visibility.clone(),
         };
 
-        let mut walk = self.policy.walk_workspace_detailed(&scan_workspace)?;
+        let mut walk = self
+            .policy
+            .walk_workspace_while(&scan_workspace, &current)?
+            .ok_or(CatalogError::ScanCancelled)?;
         let excluded = {
             let conn = self.read_conn()?;
             let mut stmt = conn.prepare(
@@ -405,7 +502,7 @@ impl SqliteCatalog {
         if !excluded.is_empty() {
             walk.files.retain(|file| !excluded.contains(&file.rel_path));
         }
-        self.sync_workspace_files(workspace, mode, visibility, depth, walk)
+        self.sync_workspace_files(workspace, mode, visibility, depth, walk, current)
     }
 
     fn sync_workspace_files(
@@ -415,6 +512,7 @@ impl SqliteCatalog {
         visibility: String,
         depth: ProcessingDepth,
         walk: WorkspaceWalk,
+        current: impl Fn() -> bool,
     ) -> Result<ScanOutcome, CatalogError> {
         let catalog_only = depth == ProcessingDepth::CatalogOnly;
         let WorkspaceWalk {
@@ -454,6 +552,9 @@ impl SqliteCatalog {
         let mut consumed_paths: HashSet<String> = HashSet::new();
 
         for file in &walked {
+            if !current() {
+                return Err(CatalogError::ScanCancelled);
+            }
             let prior_at_path = prior.get(&file.rel_path).cloned();
             let mtime = mtime_nanos(file.modified);
             let mime = classify_mime(&file.rel_path);
@@ -654,9 +755,13 @@ impl SqliteCatalog {
             let tx = conn.transaction()?;
 
             // Discard a scan started before the access policy changed.
+            if !current() {
+                return Err(CatalogError::ScanCancelled);
+            }
             if !tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM workspaces
-                 WHERE workspace_id = ?1 AND visibility = ?2 AND default_depth = ?3)",
+                 WHERE workspace_id = ?1 AND visibility = ?2 AND default_depth = ?3
+                   AND workspace_id NOT IN (SELECT workspace_id FROM workspace_activity WHERE frozen = 1))",
                 params![workspace.workspace_id, visibility, depth_to_str(depth)],
                 |row| row.get::<_, bool>(0),
             )? {
@@ -710,7 +815,7 @@ impl SqliteCatalog {
 
     pub fn get_file_by_doc_id(&self, doc_id: &str) -> Result<Option<FileRecord>, CatalogError> {
         let conn = self.read_conn()?;
-        let sql = format!("SELECT {FILE_COLUMNS} FROM files WHERE doc_id = ?1");
+        let sql = format!("SELECT {FILE_COLUMNS} FROM files WHERE doc_id = ?1 AND {ACTIVE}");
         Ok(conn
             .query_row(&sql, [doc_id], row_to_file)
             .optional()?)
@@ -718,7 +823,7 @@ impl SqliteCatalog {
 
     pub fn get_file_by_id(&self, file_id: &str) -> Result<Option<FileRecord>, CatalogError> {
         let conn = self.read_conn()?;
-        let sql = format!("SELECT {FILE_COLUMNS} FROM files WHERE file_id = ?1");
+        let sql = format!("SELECT {FILE_COLUMNS} FROM files WHERE file_id = ?1 AND {ACTIVE}");
         Ok(conn
             .query_row(&sql, [file_id], row_to_file)
             .optional()?)
@@ -729,7 +834,7 @@ impl SqliteCatalog {
         let conn = self.read_conn()?;
         let sql = format!(
             "SELECT {FILE_COLUMNS} FROM files \
-             WHERE workspace_id = ?1 AND index_state = 'pending' ORDER BY rel_path"
+             WHERE workspace_id = ?1 AND index_state = 'pending' AND {ACTIVE} ORDER BY rel_path"
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([workspace_id], row_to_file)?;
@@ -753,7 +858,8 @@ impl SqliteCatalog {
         conn.execute(
             "UPDATE files SET index_state = ?2, indexed_at = ?3, error_message = ?4 \
              WHERE file_id = ?1 AND content_hash = ?5 AND rel_path = ?6
-               AND visibility = ?7 AND index_state = 'pending'",
+               AND visibility = ?7 AND index_state = 'pending'
+               AND workspace_id NOT IN (SELECT workspace_id FROM workspace_activity WHERE frozen = 1)",
             params![
                 file.file_id,
                 index_state_to_str(state),
@@ -778,7 +884,7 @@ impl SqliteCatalog {
         }
 
         let mut sql = format!(
-            "SELECT COUNT(*) FROM files WHERE visibility IN ({}) AND index_state = 'pending'",
+            "SELECT COUNT(*) FROM files WHERE visibility IN ({}) AND index_state = 'pending' AND {ACTIVE}",
             placeholders(visible_scopes.len())
         );
         let mut values: Vec<Value> = visible_scopes
@@ -800,7 +906,7 @@ impl SqliteCatalog {
     pub fn count_pending_all(&self) -> Result<u64, CatalogError> {
         let conn = self.read_conn()?;
         let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM files WHERE index_state = 'pending'",
+            &format!("SELECT COUNT(*) FROM files WHERE index_state = 'pending' AND {ACTIVE}"),
             [],
             |row| row.get(0),
         )?;
@@ -810,6 +916,7 @@ impl SqliteCatalog {
     fn ensure_workspace(
         &self,
         workspace: &WorkspaceRoot,
+        allow_registration: bool,
     ) -> Result<(String, ProcessingDepth), CatalogError> {
         let existing = {
             let conn = self.read_conn()?;
@@ -827,6 +934,9 @@ impl SqliteCatalog {
                 depth_from_str(&depth).unwrap_or(ProcessingDepth::DeepIndex),
             )),
             None => {
+                if !allow_registration {
+                    return Err(CatalogError::ScanCancelled);
+                }
                 self.register_workspace(workspace, ProcessingDepth::DeepIndex)?;
                 Ok((workspace.visibility.clone(), ProcessingDepth::DeepIndex))
             }
@@ -879,7 +989,7 @@ impl SqliteCatalog {
             return Ok(CatalogSummary::default());
         }
         let mut filter = format!(
-            "visibility IN ({}) AND index_state <> 'deleted'",
+            "visibility IN ({}) AND index_state <> 'deleted' AND {ACTIVE}",
             placeholders(params.visible_scopes.len())
         );
         let mut values: Vec<&str> = params.visible_scopes.iter().map(String::as_str).collect();
@@ -987,7 +1097,10 @@ impl CatalogStore for SqliteCatalog {
             return Ok((Vec::new(), 0));
         }
 
-        let mut where_clause = format!("visibility IN ({})", placeholders(visible_scopes.len()));
+        let mut where_clause = format!(
+            "visibility IN ({}) AND {ACTIVE}",
+            placeholders(visible_scopes.len())
+        );
         if filters.and_then(|f| f.index_state) == Some(IndexState::Deleted) {
             where_clause.push_str(" AND file_id IN (SELECT file_id FROM catalog_exclusions)");
         } else {
@@ -1101,7 +1214,10 @@ impl SqliteCatalog {
 
         let pending_count = self.count_pending(visible_scopes, workspace_id)?;
 
-        let mut where_clause = format!("visibility IN ({})", placeholders(visible_scopes.len()));
+        let mut where_clause = format!(
+            "visibility IN ({}) AND {ACTIVE}",
+            placeholders(visible_scopes.len())
+        );
         let mut values: Vec<Value> = visible_scopes
             .iter()
             .map(|scope| Value::Text(scope.clone()))
@@ -1167,6 +1283,12 @@ fn migrate(conn: &Connection) -> Result<(), rusqlite::Error> {
             visibility TEXT NOT NULL,
             default_depth TEXT NOT NULL,
             updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS workspace_activity (
+            workspace_id TEXT PRIMARY KEY NOT NULL,
+            frozen INTEGER NOT NULL DEFAULT 0 CHECK (frozen IN (0, 1)),
+            auto_update INTEGER NOT NULL DEFAULT 1 CHECK (auto_update IN (0, 1))
         );
 
         CREATE TABLE IF NOT EXISTS files (
@@ -1521,6 +1643,41 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_walk_cannot_mark_unseen_files_deleted_or_resurrect_a_detached_root() {
+        let temp = TempDir::new("cancelled-scan");
+        let ws = workspace(temp.path(), "owner-private");
+        for id in 0..8 {
+            write(&ws.root_path.join(format!("note-{id}.md")), "original");
+        }
+        let catalog = open_catalog();
+        let first = catalog
+            .scan_workspace_detailed(&ws, ScanMode::Full)
+            .unwrap();
+        let removed = &first.changed_files[0];
+        std::fs::remove_file(ws.root_path.join(&removed.rel_path)).unwrap();
+        let checks = std::cell::Cell::new(0);
+        let scan = catalog.scan_workspace_while(&ws, ScanMode::Incremental, || {
+            checks.set(checks.get() + 1);
+            checks.get() < 5
+        });
+        assert!(matches!(scan, Err(CatalogError::ScanCancelled)));
+        assert_eq!(
+            catalog.list_pending_files(&ws.workspace_id).unwrap().len(),
+            8
+        );
+        let next = catalog
+            .scan_workspace_while(&ws, ScanMode::Incremental, || true)
+            .unwrap();
+        assert_eq!(next.removed_file_ids, vec![removed.file_id.clone()]);
+        catalog.purge_workspace(&ws.workspace_id).unwrap();
+        assert!(matches!(
+            catalog.scan_workspace_while(&ws, ScanMode::Full, || true),
+            Err(CatalogError::ScanCancelled)
+        ));
+        assert!(catalog.list_workspaces().unwrap().is_empty());
+    }
+
+    #[test]
     fn explicit_exclusions_survive_restart_and_are_cleared_on_unlink() {
         let temp = TempDir::new("exclusions");
         let ws = workspace(&temp.path().join("notes"), "owner-private");
@@ -1582,12 +1739,31 @@ mod tests {
         catalog.register_workspace(&ws, depth).unwrap();
         write(&temp.path().join("blocked/nested/keep.md"), "same content");
         write(&temp.path().join("blocked-other/remove.md"), "deleted");
-        let initial = catalog.scan_workspace_detailed(&ws, ScanMode::Full).unwrap();
-        let kept = initial.changed_files.iter().find(|file| file.rel_path == "blocked/nested/keep.md").unwrap();
-        let removed = initial.changed_files.iter().find(|file| file.rel_path == "blocked-other/remove.md").unwrap();
-        let sync = |walk| catalog.sync_workspace_files(
-            &ws, ScanMode::Full, ws.visibility.clone(), depth, walk,
-        ).unwrap();
+        let initial = catalog
+            .scan_workspace_detailed(&ws, ScanMode::Full)
+            .unwrap();
+        let kept = initial
+            .changed_files
+            .iter()
+            .find(|file| file.rel_path == "blocked/nested/keep.md")
+            .unwrap();
+        let removed = initial
+            .changed_files
+            .iter()
+            .find(|file| file.rel_path == "blocked-other/remove.md")
+            .unwrap();
+        let sync = |walk| {
+            catalog
+                .sync_workspace_files(
+                    &ws,
+                    ScanMode::Full,
+                    ws.visibility.clone(),
+                    depth,
+                    walk,
+                    || true,
+                )
+                .unwrap()
+        };
 
         // Inject the read_dir failure instead of relying on platform ACLs in tests.
         let root_failed = sync(WorkspaceWalk { files: vec![], incomplete_dirs: vec![".".into()] });
