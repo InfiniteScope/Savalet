@@ -1050,7 +1050,7 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
               max_output_tokens: compactionConfig.max_summary_tokens,
               timeout_ms: 45_000,
             },
-            { temperature: 0.2 },
+            { temperature: 0.2, local_qwen_output: "text" },
           );
           const cleaned = redactText(response.text ?? "").trim();
           if (cleaned.length >= 30) {

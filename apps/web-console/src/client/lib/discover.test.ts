@@ -38,6 +38,29 @@ test("local reading filters separate interests, search across the cache and neve
   assert.deepEqual(search({ tab: "all", source: "blogs" }), ["post"]);
 });
 
+test("Chinese source filters intersect topics, keep publisher links and deduplicate community reposts", () => {
+  const journal: DiscoveryEntry = { ...entry, id: "journal", title: "光学与遥感", matches: ["光学", "遥感"],
+    blog: { source: "aas", name: "自动化学报", url: "https://www.aas.net.cn/article/doi/10.16383/j.aas.c001" } };
+  const blog: DiscoveryEntry = { ...entry, id: "blog", title: "前端设计", matches: ["设计"],
+    blog: { source: "meituan", name: "美团技术团队", url: "https://tech.meituan.com/2025/01/02/web.html" } };
+  const community: DiscoveryEntry = { ...entry, id: "community", title: "摄影与光线", matches: ["摄影"],
+    blog: { source: "sspai", name: "少数派", url: "https://sspai.com/post/23" } };
+  const related: DiscoveryEntry = { ...blog, id: "related",
+    blog: { source: "hackernews", name: "Hacker News", url: blog.blog!.url + "?utm_source=forum#topic" } };
+  const digest: DiscoveryState = { ...state, sources: ["arxiv", "meituan", "hackernews", "sspai", "aas"],
+    papers: [entry, journal, blog, community, related], other: [] };
+  const list = (source: string, topic = "") => readingList(digest, { ...initialFilters, source, topic }, new Map()).items.map(p => p.id);
+  assert.deepEqual(list("papers"), [entry.id, "journal"]);
+  assert.deepEqual(list("zh"), ["journal", "blog", "community"]);
+  assert.deepEqual(list("zh-journals", "遥感"), ["journal"]);
+  assert.deepEqual(list("zh-community"), ["community"]);
+  assert.deepEqual(list("zh-engineering", "光学"), []);
+  assert.deepEqual(list("blogs"), ["blog", "community"]);
+  assert.deepEqual(list("hackernews"), ["related"]);
+  blog.mark = "hidden";
+  assert.deepEqual(list(""), [entry.id, "journal", "community"]);
+});
+
 test("search uses only the selected translation, including when both caches contain the entry", () => {
   const papers = [{ ...entry, translation: { title: "模型译文", summary: "" } }];
   const device = new Map([[entry.id, { title: "本机译文", summary: "" }]]);

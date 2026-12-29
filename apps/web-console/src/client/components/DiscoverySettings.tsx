@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import type { DiscoveryAction, DiscoverySource, DiscoveryState } from "@savalet/contracts";
-import { availableSuggestions, inputTopics } from "../lib/discover.ts";
+import { availableSuggestions, includesSource, inputTopics, sourceGroups } from "../lib/discover.ts";
 import { CheckIcon, CloseIcon, PlusIcon } from "./icons.tsx";
 
 export function DiscoverySettings({ state, busy, en, onCancel, onSave }: {
@@ -13,6 +13,9 @@ export function DiscoverySettings({ state, busy, en, onCancel, onSave }: {
   const [show, setShow] = useState(state.show_suggestions);
   const [daily, setDaily] = useState(state.daily);
   const [sources, setSources] = useState<DiscoverySource[]>(state.sources);
+  const [group, setGroup] = useState("");
+  const choices = state.source_options.filter(({ id }) => includesSource(group, id));
+  const available = sourceGroups.filter(([key]) => state.source_options.some(({ id }) => includesSource(key, id)));
   const field = useRef<HTMLInputElement>(null);
   const replacements = inputTopics([], custom);
   const next = editing ? inputTopics(topics.flatMap(topic => topic === editing ? replacements : [topic]), "") : inputTopics(topics, custom);
@@ -42,11 +45,20 @@ export function DiscoverySettings({ state, busy, en, onCancel, onSave }: {
     <fieldset disabled={busy}>
       <div className="discover-bar">
         <strong>{t("阅读来源", "Sources")} <small>{sources.length} / {state.source_options.length}</small></strong>
-        <button type="button" className="v2-ghost-pill" onClick={() => setSources(state.source_options.map(s => s.id))}>{t("全选", "All")}</button>
-        <button type="button" className="v2-ghost-pill" onClick={() => setSources([])}>{t("清空", "Clear")}</button>
+        {available.length > 1 && <select className="select-input" aria-label={t("来源分类", "Source category")}
+          value={group} onChange={e => setGroup(e.target.value)}>
+          <option value="">{t("全部分类", "All categories")}</option>
+          {available.map(([key, zh, english]) => <option key={key} value={key}>{t(zh, english)}</option>)}
+        </select>}
+        <button type="button" className="v2-ghost-pill" disabled={choices.every(s => sources.includes(s.id))}
+          onClick={() => setSources([...new Set([...sources, ...choices.map(s => s.id)])])}>
+          {group ? t("全选本组", "Select group") : t("全选", "All")}</button>
+        <button type="button" className="v2-ghost-pill" disabled={!choices.some(s => sources.includes(s.id))}
+          onClick={() => setSources(sources.filter(id => !includesSource(group, id)))}>
+          {group ? t("清空本组", "Clear group") : t("清空", "Clear")}</button>
       </div>
       <div className="discover-grid">
-        {state.source_options.map(({ id, name }) => <button type="button" key={id} aria-pressed={sources.includes(id)}
+        {choices.map(({ id, name }) => <button type="button" key={id} aria-pressed={sources.includes(id)}
           onClick={() => setSources(sources.includes(id) ? sources.filter(s => s !== id) : [...sources, id])}>
           {sources.includes(id) ? <CheckIcon width={15} height={15}/> : <PlusIcon width={15} height={15}/>}
           {name}

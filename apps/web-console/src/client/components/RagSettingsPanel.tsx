@@ -440,7 +440,7 @@ export function RagSettingsPanel({
             <div className="v2-rag-row-info">
               <span className="v2-setting-label">{tr("分层文档大纲默认启用模型摘要（L0/L1）", "Summarize document outlines by default (L0/L1)")}</span>
               <span className="v2-setting-desc">
-                {tr("默认在本地解析章节和行号。开启后，首次打开长文大纲会调用快模型生成章节摘要，并在本地缓存。", "Sections and line numbers are parsed locally. When enabled, opening a long document’s outline for the first time calls the fast model to summarize sections and caches the summaries locally.")}
+                {tr("默认在本地解析章节和行号。开启后，首次打开长文大纲会将章节内容发给摘要模型，结果缓存在本机。", "Sections and line numbers are parsed locally. When enabled, opening a long outline for the first time sends section content to the summary model and caches the results locally.")}
               </span>
             </div>
             <button

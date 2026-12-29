@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { embeddingSpaceId, prepareEmbeddingInput } from "@savalet/contracts/embedding";
@@ -26,6 +27,8 @@ const EMBED_BODY_LIMIT = 2 * 1024 * 1024;
 const PARSE_BODY_LIMIT = 96 * 1024 * 1024;
 // Finish before the daemon's 30 s socket deadline.
 const DEFAULT_TIMEOUT_MS = 28_000;
+const HEALTH_WINDOW_MS = 10 * 60_000;
+export type EmbeddingHealth = "ok" | "failed" | "quota" | "missing_key";
 export interface EmbedBridgeOptions {
   config: SavaletAppConfig;
   env?: Record<string, string | undefined>;
@@ -49,6 +52,8 @@ export interface EmbedBridgeServer {
   server: Server;
   endpoint: string | null;
   parse_endpoint: string | null;
+  /** Passive, process-local observation. Never probes the model or exposes provider data. */
+  recentHealth(): EmbeddingHealth | undefined;
   listen(port?: number, host?: string): Promise<AddressInfo>;
   close(): Promise<void>;
 }
@@ -121,6 +126,33 @@ export function createEmbeddingBridgeServer(
   let quotaTrippedUntil = 0;
   let quotaTrippedFingerprint = "";
   let lastUpstreamWarnAt = 0;
+  let generation: {
+    fingerprint: string;
+    submitted: number;
+    completed: number;
+    result?: { at: number; status: EmbeddingHealth };
+  } | undefined;
+
+  function observe(target: ActiveEmbeddingTarget) {
+    // Distinct keys may share a suffix. Keep neither the key nor the input.
+    const fingerprint = createHash("sha256").update(JSON.stringify([
+      target.protocol, target.base_url, target.model_id, target.dimensions, target.weights_revision, target.api_key,
+    ])).digest("hex");
+    if (generation?.fingerprint !== fingerprint) generation = { fingerprint, submitted: 0, completed: 0 };
+    return generation;
+  }
+  function recentHealth(): EmbeddingHealth | undefined {
+    if (!generation) return;
+    try {
+      const service = observe(resolveTarget());
+      if (!service.result) return;
+      const age = Date.now() - service.result.at;
+      if (age >= 0 && age < HEALTH_WINDOW_MS) return service.result.status;
+      service.result = undefined;
+    } catch {
+      generation = undefined;
+    }
+  }
 
   async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     if (!isDirectLoopback(req)) {
@@ -131,6 +163,7 @@ export function createEmbeddingBridgeServer(
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     if (req.method === "GET" && url.pathname === "/health") {
       const active = resolveTarget();
+      observe(active);
       const activeParser = resolveParser().config;
       sendJson(res, 200, {
         status: "ok",
@@ -238,6 +271,7 @@ export function createEmbeddingBridgeServer(
         return;
       }
       const active = { ...resolveTarget() };
+      const service = observe(active);
       if (active.protocol === "local_hash" || active.protocol === "disabled") {
         sendJson(res, 503, { error: active.protocol === "disabled" ? "EMBED_DISABLED" : "EMBED_LOCAL_HASH_ONLY" });
         return;
@@ -250,12 +284,21 @@ export function createEmbeddingBridgeServer(
         sendJson(res, 409, { error: "EMBEDDING_MODEL_CHANGED" });
         return;
       }
-      const activeFingerprint = `${active.protocol}|${active.base_url}|${active.model_id}|${active.api_key.slice(-6)}`;
+      const activeFingerprint = service.fingerprint;
+      const requestId = ++service.submitted;
+      const record = (status: EmbeddingHealth) => {
+        // A slow response must not override a newer completed request. A
+        // cancelled request never takes precedence over a valid result.
+        if (res.destroyed || service !== generation || requestId <= service.completed) return;
+        service.completed = requestId;
+        service.result = { at: Date.now(), status };
+      };
       if (activeFingerprint !== quotaTrippedFingerprint) {
         quotaTrippedUntil = 0;
         quotaTrippedFingerprint = "";
       }
       if (quotaTrippedUntil > Date.now()) {
+        record("quota");
         sendJson(res, 402, {
           error: "EMBED_QUOTA_EXHAUSTED",
           detail: "Embedding API 余额不足或触发限流，已临时熔断并自动降级为本地 FTS5 词法索引（更换密钥后自动恢复）",
@@ -264,6 +307,7 @@ export function createEmbeddingBridgeServer(
       }
       const apiKey = active.api_key;
       if (!apiKey && !isLocalLoopbackUpstream) {
+        record("missing_key");
         sendJson(res, 503, { error: "EMBED_API_KEY_MISSING" });
         return;
       }
@@ -273,12 +317,7 @@ export function createEmbeddingBridgeServer(
       res.once("close", cancel);
       const preservePartial = Boolean(batchInputs && purpose === "document" && options.require_binding &&
         options.partial_batch_token && req.headers["x-savalet-partial-v1"] === options.partial_batch_token);
-      const stillCurrent = () => {
-        const current = resolveTarget();
-        return current.protocol === active.protocol && current.base_url === active.base_url &&
-          current.model_id === active.model_id && current.dimensions === active.dimensions &&
-          current.weights_revision === active.weights_revision;
-      };
+      const stillCurrent = () => service === observe(resolveTarget());
       try {
         const input = isSingle
           ? prepareEmbeddingInput(body.input as string, purpose, active.model_id)
@@ -289,11 +328,14 @@ export function createEmbeddingBridgeServer(
           return fetchImpl(url, init);
         };
         const vectors = await embedWithFallback(active, input, boundFetch, controller.signal, preservePartial);
+        if (res.destroyed) return;
+        controller.signal.throwIfAborted();
         if (!stillCurrent()) return sendJson(res, 409, { error: "EMBEDDING_MODEL_CHANGED" });
         const first = vectors[0]!;
         if (first.length !== active.dimensions) {
           throw new Error(`向量维度不匹配，当前配置 ${active.dimensions}，服务返回 ${first.length}。请重新测试并保存模型。`);
         }
+        record("ok");
         sendJson(res, 200, {
           object: "list",
           space_id: space,
@@ -304,8 +346,10 @@ export function createEmbeddingBridgeServer(
         });
       } catch (caught) {
         if (res.destroyed) return;
+        if (!stillCurrent()) return sendJson(res, 409, { error: "EMBEDDING_MODEL_CHANGED" });
         const partial = preservePartial && caught instanceof PartialEmbeddingError ? caught : null;
         const error = partial ? partial.cause : caught;
+        record(error instanceof EmbeddingHttpError && error.quota ? "quota" : "failed");
         const detail = controller.signal.aborted ? "向量服务请求超时" :
           error instanceof Error ? sanitizeSecretMessage(error.message) : "NETWORK_ERROR";
         if (error instanceof EmbeddingHttpError && error.quota) {
@@ -322,7 +366,6 @@ export function createEmbeddingBridgeServer(
             return;
           }
         }
-        if (!stillCurrent()) return sendJson(res, 409, { error: "EMBEDDING_MODEL_CHANGED" });
         if (partial) {
           sendJson(res, 200, {
             object: "list", space_id: space, dimensions: active.dimensions,
@@ -362,6 +405,7 @@ export function createEmbeddingBridgeServer(
 
   return {
     server,
+    recentHealth,
     get endpoint() {
       return currentEndpoint;
     },
@@ -378,6 +422,7 @@ export function createEmbeddingBridgeServer(
       return address;
     },
     async close(): Promise<void> {
+      generation = undefined;
       await new Promise<void>((resolve, reject) => {
         server.close((err) => {
           if (err) reject(err);

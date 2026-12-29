@@ -264,7 +264,7 @@ export async function reviewHistory(sessions: readonly ConversationProfileSource
     try {
       const answer = await options.model.generate(reviewPrompt(batch, recheck), {
         model_tier: "fast", max_steps: 0, max_input_tokens: 7800, max_output_tokens: 2400, timeout_ms: 45000,
-      }, { temperature: 0, disable_thinking: true, ...(options.signal ? { signal: options.signal } : {}) });
+      }, { temperature: 0, disable_thinking: true, local_qwen_output: "json_object", ...(options.signal ? { signal: options.signal } : {}) });
       usage.input_tokens += cost.input_tokens = answer.usage.input_tokens;
       usage.output_tokens += cost.output_tokens = answer.usage.output_tokens;
       if (!live()) return;
@@ -404,7 +404,7 @@ export async function reviewHistory(sessions: readonly ConversationProfileSource
           try {
             const answer = await options.model!.generate(prompt, {
               model_tier: "fast", max_steps: 0, max_input_tokens: 2400, max_output_tokens: 196, timeout_ms: 15000,
-            }, { temperature: 0, disable_thinking: true, ...(options.signal ? { signal: options.signal } : {}) });
+            }, { temperature: 0, disable_thinking: true, local_qwen_output: "json_object", ...(options.signal ? { signal: options.signal } : {}) });
             usage.input_tokens += cost.input_tokens = answer.usage.input_tokens;
             usage.output_tokens += cost.output_tokens = answer.usage.output_tokens;
             if (!answer.output_truncated && live() && sameBehaviorModel(get, endpoint)) return answer.text;

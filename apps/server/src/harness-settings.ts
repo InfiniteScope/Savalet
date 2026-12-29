@@ -1,7 +1,5 @@
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname } from "node:path";
 import type { ReasoningEffort } from "@savalet/contracts";
-import { writeLocalState } from "./local-state.ts";
+import { createSettingsFile } from "./local-state.ts";
 
 export type { ReasoningEffort } from "@savalet/contracts";
 
@@ -101,6 +99,7 @@ export type HarnessSettingsSection =
   | "all";
 
 export interface HarnessSettingsStore {
+  isStorageCurrent?(): boolean;
   getSnapshot(): HarnessSettingsSnapshot;
   update(patch: HarnessSettingsPatch): HarnessSettingsSnapshot;
   reset(section?: HarnessSettingsSection): HarnessSettingsSnapshot;
@@ -409,7 +408,7 @@ export function createHarnessSettingsStore(
   options: HarnessSettingsStoreOptions = {},
 ): HarnessSettingsStore {
   const clock = options.now ?? (() => new Date());
-  const filePath = options.file_path;
+  const storage = createSettingsFile(options.file_path);
   const assumeGettingStartedSeen = options.assume_getting_started_seen === true;
 
   function makeDefaults(): HarnessSettingsSnapshot {
@@ -428,9 +427,10 @@ export function createHarnessSettingsStore(
 
   let state: HarnessSettingsSnapshot = makeDefaults();
 
-  if (filePath && existsSync(filePath)) {
+  if (options.file_path) {
     try {
-      const parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
+      const content = storage.load();
+      const parsed: unknown = content === undefined ? undefined : JSON.parse(content);
       if (isRecord(parsed)) {
         const hasExplicitOnboarding =
           isRecord(parsed.onboarding) &&
@@ -460,10 +460,7 @@ export function createHarnessSettingsStore(
   }
 
   function persistSnapshot(candidate: HarnessSettingsSnapshot): void {
-    if (!filePath) return;
-    const dir = dirname(filePath);
-    if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-    writeLocalState(filePath, `${JSON.stringify(candidate, null, 2)}\n`);
+    storage.write(`${JSON.stringify(candidate, null, 2)}\n`);
   }
 
   function cloneState(): HarnessSettingsSnapshot {
@@ -479,6 +476,7 @@ export function createHarnessSettingsStore(
   }
 
   return {
+    isStorageCurrent: storage.isCurrent,
     getSnapshot(): HarnessSettingsSnapshot {
       return cloneState();
     },

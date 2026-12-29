@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { DiscoveryEntry, DiscoveryMark, DiscoveryTranslation, DiscoveryTranslationMode } from "@savalet/contracts";
-import { translationTitle } from "@savalet/contracts/discovery";
+import { discoveryFeedOnly, discoveryGroup, translationTitle } from "@savalet/contracts/discovery";
 import { TranslationPack, type useTranslationPack } from "./TranslationPack.tsx";
 import { ApiError, loadPaperAbstract, offlineTranslate, translateEntry } from "../lib/api.ts";
 import { deviceTranslate } from "../lib/discover.ts";
@@ -25,11 +25,12 @@ export function DiscoveryCard({ item, en, busy, offline, selected, device, trans
   const job = useRef<AbortController | null>(null);
   useEffect(() => () => job.current?.abort(), []);
   const hn = item.blog?.source === "hackernews";
-  const summarize = item.blog && !hn;
+  const summarize = item.blog && !discoveryFeedOnly(item.blog.source);
   const saved = item.mark === "saved";
   const hidden = item.mark === "hidden";
   const display = (!original && translation) || item;
-  const translatable = /[a-z]{2}/i.test(item.title + item.summary);
+  const translatable = /[a-z]{2}/i.test(item.title + item.summary) &&
+    (!item.blog || discoveryGroup(item.blog.source) === "international" || !/\p{Script=Han}/u.test(item.title + item.summary));
   async function getAbstract() {
     setAbstract("loading");
     setChoice(false);
@@ -70,7 +71,7 @@ export function DiscoveryCard({ item, en, busy, offline, selected, device, trans
       setError(code === "TRANSLATION_BUSY" || code === "RATE_LIMITED" ? t("有翻译正在处理，请稍后再试。", "Busy. Try again shortly.")
         : local && !installed && device === "downloadable" ? t("语言包下载或初始化失败，可重试。没有调用模型。", "Language pack setup failed. Retry when connected. No model request was sent.")
         : local ? t("本机翻译失败，未调用云端服务。", "Device translation failed. No model request was sent.")
-        : code === "LLM_GATEWAY_NOT_CONFIGURED" ? t("请先在设置中配置模型。", "Configure a model in Settings first.")
+        : code === "LLM_GATEWAY_NOT_CONFIGURED" ? t("请检查「模型与 RAG」中的 LLM 翻译模型。", "Check the LLM translation model in Models & RAG.")
         : t("翻译失败，请检查模型设置或稍后重试。", "Check your model settings or retry."));
       setChoice(true);
     } finally {

@@ -1,0 +1,28 @@
+.sa, .sa-plan { display: grid; gap: 12px; min-width: 0; font-size: .9rem; color: var(--ink-secondary); }
+.sa { grid-template-columns: minmax(0, 1fr); padding-bottom: 18px; }
+.sa-row, .sa-actions { display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; justify-content: space-between; }
+.sa h3, .sa b { color: var(--ink-primary); font-weight: 600; }
+.sa h3 { font-size: 1.03rem; }
+.sa p { margin: 0; line-height: 1.6; }
+.sa a, .sa-actions button, .sa-feedback { color: var(--accent-teal); }
+.sa .sa-alert { color: var(--accent-amber); }
+.sa-feedback:empty, .sa-actions:empty { display: none; }
+.sa { container-type: inline-size; }
+.sa-grid { display: grid; gap: 6px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@container (min-width: 720px) { .sa-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+@container (max-width: 340px) { .sa-grid { grid-template-columns: minmax(0, 1fr); } }
+.sa-grid button { display: grid; align-content: start; text-align: start; padding: 12px 14px; gap: 5px; background: var(--bg-panel); border-radius: 10px; overflow-wrap: anywhere; }
+.sa-grid button:hover { background: var(--bg-hover); }
+.sa-grid button span, .sa-plan > .sa-row:first-child span, .sa-actions { color: var(--ink-muted); font-size: .83rem; }
+.sa-plan, .sa details { border-radius: 13px; border: 1px solid var(--line-strong); padding: 16px; overflow-wrap: anywhere; }
+.sa .v2-seg-pills { justify-self: start; flex-wrap: wrap; }
+.sa .v2-seg-pills button { padding: 6px 11px; border-radius: 6px; }
+.sa .v2-seg-pills [aria-pressed=true] { background: var(--bg-surface); color: var(--accent-teal); }
+.sa select { background: var(--bg-surface); color: var(--ink-primary); padding: 7px; border: 1px solid var(--line-strong); border-radius: 8px; max-width: 100%; }
+.sa button, .sa summary, .sa select { cursor: pointer; }
+.sa button:disabled { cursor: default; opacity: .65; }
+.sa summary { color: var(--ink-primary); font-weight: 600; }
+.sa-check { display: flex; align-items: baseline; gap: 8px; }
+.sa-check input { accent-color: var(--accent-teal); }
+.sa details > :not(summary) { margin-top: 12px; }
+.sa .v2-btn-pill { white-space: normal; min-height: 34px; height: auto; }

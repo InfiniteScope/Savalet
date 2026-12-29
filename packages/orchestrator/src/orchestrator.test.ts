@@ -2265,6 +2265,18 @@ test("HarnessRuntimeConfig customizes owner prompt/temperature/steps and is stri
   );
 });
 
+test("fast chat requests text on local Qwen while Work keeps tool reasoning", async () => {
+  for (const mode of ["chat", "work"] as const) {
+    const llm = new MockLlmGateway({ handler: () => ({ text: "Tarjan 使用栈 [ev_pub]。" }) });
+    await handleRequest({ ...ownerCtx("解释一下我博客里的 Tarjan 算法"), interaction_mode: mode }, {
+      ipc: withFixedSearch(makeDataset()), llm, allowWorkEscalation: false,
+      harnessConfig: { enable_model_router_fallback: false },
+    });
+    assert.ok(llm.calls.length > 0);
+    assert.equal(llm.calls.at(-1)?.options.local_qwen_output, mode === "chat" ? "text" : undefined);
+  }
+});
+
 test("low and medium reasoning effort apply distinct guidance and gateway options", async () => {
   const dataset = withFixedSearch(makeDataset());
   for (const [effort, guidance] of [["low", "轻度"], ["medium", "适中"]] as const) {

@@ -1,6 +1,5 @@
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { storedPreferenceEmbeddingEnabled } from "@savalet/contracts/embedding";
-import { dirname } from "node:path";
+import { createSettingsFile } from "./local-state.ts";
 import type {
   ChunkingConfig,
   IndexConfigureParams,
@@ -280,6 +279,7 @@ export interface RagSettingsStoreOptions {
 }
 
 export interface RagSettingsStore {
+  isStorageCurrent?(): boolean;
   getPublicSnapshot(): PublicRagSettingsSnapshot;
   update(input: UpdateRagSettingsInput): PublicRagSettingsSnapshot;
   reset(): PublicRagSettingsSnapshot;
@@ -295,23 +295,10 @@ export interface RagSettingsStore {
   ): IndexConfigureParams;
 }
 
-function atomicWriteSecretJson(filePath: string, payload: unknown): void {
-  mkdirSync(dirname(filePath), { recursive: true });
-  const serialized = `${JSON.stringify(payload, null, 2)}\n`;
-  const tempPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  try {
-    writeFileSync(tempPath, serialized, { encoding: "utf8", mode: 0o600 });
-    renameSync(tempPath, filePath);
-  } catch (err) {
-    rmSync(tempPath, { force: true });
-    throw err;
-  }
-}
-
 export function createRagSettingsStore(options: RagSettingsStoreOptions): RagSettingsStore {
   const env = options.env ?? process.env;
   const now = options.now ?? Date.now;
-  const filePath = options.file_path;
+  const storage = createSettingsFile(options.file_path);
 
   const defaultDocParser = (): StoredDocumentParserSettings => ({
     provider: options.config.document_parser.provider,
@@ -330,10 +317,13 @@ export function createRagSettingsStore(options: RagSettingsStoreOptions): RagSet
     updated_at: new Date(now()).toISOString(),
   };
 
-  if (filePath) {
+  if (options.file_path) {
     try {
-      const parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
-      state.retrieval.preference_embedding_enabled = storedPreferenceEmbeddingEnabled(isRecord(parsed) ? parsed.retrieval : undefined);
+      const content = storage.load();
+      const parsed: unknown = content === undefined ? undefined : JSON.parse(content);
+      if (content !== undefined) {
+        state.retrieval.preference_embedding_enabled = storedPreferenceEmbeddingEnabled(isRecord(parsed) ? parsed.retrieval : undefined);
+      }
       if (isRecord(parsed)) {
         const dpRaw = isRecord(parsed.document_parser) ? parsed.document_parser : {};
         const dpBase = defaultDocParser();
@@ -366,7 +356,7 @@ export function createRagSettingsStore(options: RagSettingsStoreOptions): RagSet
   }
 
   function persist(candidate: PersistedRagSettingsFile): PublicRagSettingsSnapshot {
-    if (filePath) atomicWriteSecretJson(filePath, candidate);
+    storage.write(`${JSON.stringify(candidate, null, 2)}\n`);
     state = candidate;
     return getPublicSnapshot();
   }
@@ -403,6 +393,7 @@ export function createRagSettingsStore(options: RagSettingsStoreOptions): RagSet
   }
 
   return {
+    isStorageCurrent: storage.isCurrent,
     getPublicSnapshot,
 
     update(input: UpdateRagSettingsInput): PublicRagSettingsSnapshot {

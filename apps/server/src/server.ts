@@ -23,6 +23,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import { createAgentLearning } from "./agent-learning.ts";
 import { BackgroundTasks } from "./background-tasks.ts";
+import { OllamaManager, OllamaRequestError } from "./ollama-manager.ts";
 import { profileQueue } from "./profile-scheduler.ts";
 import { homedir, platform, release, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -232,11 +233,16 @@ import {
 } from "./attachments.ts";
 import {
   ModelRegistryError,
+  backgroundSlots,
+  type BackgroundSlot,
   createModelRegistryStore,
   embeddingRuntime,
   type EmbeddingProtocol,
   type ModelRegistryStore,
 } from "./model-registry.ts";
+import { createSetupAssistant, SetupError } from "./setup-assistant.ts";
+import { SettingsFileChanged } from "./local-state.ts";
+import { createBackgroundUsage } from "./background-usage.ts";
 import {
   createRagSettingsStore,
   normalizePartitionRagOverrides,
@@ -968,6 +974,9 @@ export interface SavaletServerOptions {
   models_path?: string;
   /** 可选注入共享模型注册表实例（供本机一体化启动器与 Embedding 桥共享实时配置）。 */
   model_registry?: ModelRegistryStore;
+  /** Tests inject a loopback fixture. Never resolve this from a browser or model provider. */
+  ollama_manager?: OllamaManager;
+  embedding_health?: import("./embed-bridge.ts").EmbedBridgeServer["recentHealth"];
   /** 本地 RAG 检索/分块/文档解析设置持久化路径；未传入时仅保存在内存中（测试隔离）。 */
   rag_settings_path?: string;
   /** 可选注入共享 RAG 设置实例（供本机一体化启动器与文档解析桥实时共享）。 */
@@ -1245,6 +1254,32 @@ export async function createSavaletServer(
   const llm =
     options.llm ??
     (modelRegistry.getRoutingSummary().configured ? dynamicLlm : createLlmGateway(config, env));
+  const backgroundUsage = createBackgroundUsage(now);
+  function backgroundGateway(slot: BackgroundSlot): LlmGateway | undefined {
+    const selected = modelRegistry.resolveBackgroundTarget(slot);
+    // A missing or retargeted explicit binding must not fall back to a different service.
+    if (selected === null) return undefined;
+    const service = selected ? createSingleTargetGateway(selected) :
+      options.llm ?? (modelRegistry.getRoutingSummary().configured ? dynamicLlm : llm);
+    return service && backgroundUsage.wrap(service, tier => {
+      const target = selected ?? modelRegistry.resolveLlmTarget(tier);
+      return !!target && localHistoryModel(new URL(target.baseUrl), target.model);
+    });
+  }
+  function backgroundDelegate(slot: BackgroundSlot): LlmGateway {
+    return {
+      generate(envelope, budget, settings) {
+        const gateway = backgroundGateway(slot);
+        if (!gateway) throw new LlmGatewayError("CONFIG_ERROR", "尚未配置可用模型");
+        // The user profile, corpus and atlas services all return structured objects.
+        return gateway.generate(envelope, budget, { local_qwen_output: "json_object", ...settings });
+      },
+    };
+  }
+  const compressionGateway = () => {
+    const gateway = backgroundGateway("summary_model_id");
+    return gateway ? { llm: gateway } : {};
+  };
   const isNodeTest = Boolean(process.env.NODE_TEST_CONTEXT);
   const sysTmp = resolve(tmpdir());
   const feedbackStore = createChatFeedbackStore({
@@ -1252,6 +1287,8 @@ export async function createSavaletServer(
   });
   const isIsolatedTestDataDir = isNodeTest && !insideTestDirectory(resolvedDataDir, sysTmp);
   const background = new BackgroundTasks(options.ipc, now);
+  const ollamaManager = deployment.mode === "local"
+    ? options.ollama_manager ?? (isNodeTest ? undefined : new OllamaManager()) : undefined;
   const toolVectors = new ToolVectorCache();
   const extensions = deployment.mode === "local" && !isIsolatedTestDataDir
     ? new ExtensionStore(resolvedDataDir, { home: options.agent_home_dir, env }) : undefined;
@@ -1398,9 +1435,9 @@ export async function createSavaletServer(
     ipc: options.ipc,
     sqlite_path: resolvedSqlitePath,
     ...(resolvedOutlineCachePath ? { cache_path: resolvedOutlineCachePath } : {}),
-    get_llm: () =>
-      options.llm ?? (modelRegistry.getRoutingSummary().configured ? dynamicLlm : llm),
-    get_model_label: () => modelRegistry.resolveLlmTarget("fast")?.model ?? config.llm.fast_model,
+    get_llm: () => backgroundGateway("summary_model_id"),
+    get_model_label: () => modelRegistry.resolveBackgroundTarget("summary_model_id")?.model ??
+      modelRegistry.resolveLlmTarget("fast")?.model ?? config.llm.fast_model,
     now: clock,
   });
   const folderPicker =
@@ -1722,21 +1759,9 @@ export async function createSavaletServer(
     }
     return { code: "IPC_ERROR", message: fallback };
   }
-  // 供 profile-user / corpus-profile 使用的实时委托网关：用户在 WebUI 动态添加模型后无需重启即可用于画像归纳。
-  const serviceLlm: LlmGateway | undefined =
-    options.llm ??
-    (modelRegistry.getRoutingSummary().configured
-      ? dynamicLlm
-      : {
-          generate(envelope, budget, reqOptions) {
-            if (!modelRegistry.getRoutingSummary().configured) {
-              throw new LlmGatewayError("CONFIG_ERROR", "尚未配置可用模型");
-            }
-            return dynamicLlm.generate(envelope, budget, reqOptions);
-          },
-        });
+  const summaryLlm = backgroundDelegate("summary_model_id");
   const services: AppServices = {
-    ...(await createDefaultAppServices(config, options.ipc, serviceLlm, cwd, env)),
+    ...(await createDefaultAppServices(config, options.ipc, summaryLlm, cwd, env, backgroundDelegate("preference_model_id"))),
     ...(options.services ?? {}),
   };
   // A loopback service can also offer explicitly cloud-backed model tags.
@@ -1756,24 +1781,29 @@ export async function createSavaletServer(
         hostWatch: options.history_host,
         locationEnv: options.agent_home_dir ? (options.env ?? {}) : process.env,
         model() {
-          if (options.llm && options.agent_home_dir) return {
+          const preference = modelRegistry.resolveBackgroundTarget("preference_model_id");
+          if (preference === null) return;
+          if (!preference && options.llm && options.agent_home_dir) return {
             id: createHash("sha256").update("test-model").digest("hex"),
             label: "test-model", host: "test.local", gateway: options.llm,
           };
           // Follow the same choice as the composer. Forcing the "fast" override
           // bypasses the user's default even when smart routing is disabled.
-          const target = modelRegistry.resolveLlmTarget("fast");
+          const target = preference ?? modelRegistry.resolveLlmTarget("fast");
           const routing = modelRegistry.getRoutingSummary();
           const fallback = !target && !routing.configured ? configuredLlm(config, env) : null;
-          const route = !target ? "config" : routing.smart_routing_enabled ? "simple" : "default";
+          const route = preference ? "preference" : !target ? "config" : routing.smart_routing_enabled ? "simple" : "default";
           const base = target?.baseUrl ?? fallback?.baseUrl;
           const label = target?.model ?? fallback?.fastModel;
           if (!base || !label) return;
           const url = new URL(base);
           if (url.username || url.password || !["http:", "https:"].includes(url.protocol)) return;
-          const id = createHash("sha256").update(JSON.stringify([target?.protocol ?? "openai", base, label])).digest("hex");
+          const epoch = modelRegistry.preferenceEpoch();
+          const id = createHash("sha256").update(JSON.stringify([
+            target?.protocol ?? "openai", base, label, ...(epoch ? [epoch] : []),
+          ])).digest("hex");
           const gateway = target ? createSingleTargetGateway(target) : createLlmGateway(config, env);
-          if (gateway) return { id, label, host: url.host, gateway, route,
+          if (gateway) return { id, label, host: url.host, gateway: backgroundUsage.wrap(gateway, () => localHistoryModel(url, label)), route,
             ...(localHistoryModel(url, label) && { behaviorEmbedding }) };
         },
         dataDir: resolvedDataDir, home: options.agent_home_dir ?? homedir(), now,
@@ -1781,6 +1811,11 @@ export async function createSavaletServer(
         service: services.profile_user, audit: activeAudit, track: trackProfileJob, background,
       })
     : undefined;
+  const setupAssistant = ollamaManager && createSetupAssistant({
+    registry: modelRegistry, rag: ragSettings, harness: harnessSettings, ollama: ollamaManager,
+    textOnlyCore: env.SAVALET_CORE_ATTACHED === "1",
+    usage: () => agentLearning?.status().usage, now,
+  });
   registerWebToolsOnRuntime(runtime.tools, services.web_tools);
   const defaultAtlasDir = join(resolvedDataDir, "knowledge-atlas");
   const atlasDir =
@@ -1790,13 +1825,8 @@ export async function createSavaletServer(
       : defaultAtlasDir);
   const knowledgeAtlas: KnowledgeAtlasService = createKnowledgeAtlasService({
     ipc: options.ipc,
-    llm: serviceLlm,
-    isLlmConfigured: () =>
-      Boolean(
-        options.llm ||
-          modelRegistry.getRoutingSummary().configured ||
-          createLlmGateway(config, env),
-      ),
+    llm: summaryLlm,
+    isLlmConfigured: () => Boolean(backgroundGateway("summary_model_id")),
     getPartitions: () => {
       knowledgeOrg.syncWithWorkspaces(config.workspaces);
       return partitionsToAtlasContexts(knowledgeOrg.list().partitions);
@@ -2572,7 +2602,7 @@ export async function createSavaletServer(
         if (!contextStart && projection.stats.needs_compaction && turnFolderEpoch === folderEpoch) {
           const compacted = await background.run("compression", () => sessionStore.compactSession(ctx.session_id, {
             mode: "auto",
-            ...(llm ? { llm } : {}),
+            ...compressionGateway(),
           }));
           if (compacted.compacted && compacted.checkpoint) {
             // Validation may still return a non-stream response. Writing here
@@ -4311,6 +4341,70 @@ export async function createSavaletServer(
     url: URL,
   ): Promise<void> {
     if (!requireOwner(req, res)) return;
+    if (url.pathname === "/api/admin/setup") {
+      if (!authenticateOwner(req, false).authenticated) return sendFailure(res, 403, "AUTH_REQUIRED");
+      if (!setupAssistant || !isLocalExtensionRequest(req)) return sendFailure(res, 403, "LOCAL_ONLY");
+      if (req.method === "GET") {
+        res.setHeader("Cache-Control", "no-store");
+        return sendJson(res, 200, { ...await setupAssistant.inspect(url.searchParams.get("mode") !== "api"),
+          background_usage: backgroundUsage.snapshot() });
+      }
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "GET, POST");
+      if (!req.headers.origin && !req.headers.referer && req.headers["sec-fetch-site"] !== "same-origin")
+        return sendFailure(res, 403, "ACTION_FORBIDDEN");
+      if (!/^application\/json(?:;|$)/i.test(req.headers["content-type"] ?? "")) return sendFailure(res, 415, "INVALID_BODY");
+      const body = await readJsonBody(req, 2048);
+      if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+      if (savingEmbedding) return sendFailure(res, 409, "EMBEDDING_SAVE_BUSY");
+      savingEmbedding = true;
+      try {
+        const previous = embeddingRuntime(modelRegistry.getActiveEmbeddingTarget());
+        const saved = await setupAssistant.apply(body.value,
+          () => !res.destroyed && authenticateOwner(req, false).authenticated);
+        agentLearning?.settingsChanged();
+        const embedding = embeddingRuntime(modelRegistry.getActiveEmbeddingTarget());
+        if (isDeepStrictEqual(previous, embedding) &&
+            (body.value.mode === "api" || body.value.action === "undo" || body.value.include_embedding === false))
+          return sendJson(res, 200, { ...saved, applied: true, embedding_unchanged: true });
+        let applied = false;
+        try {
+          const result = await options.ipc.configureIndex?.({ embedding });
+          applied = result?.ok === true && isDeepStrictEqual(result.embedding, embedding);
+        } catch { /* Keep persisted settings and distinguish a missing daemon acknowledgment. */ }
+        return sendJson(res, 200, { ...saved, applied });
+      } catch (error) {
+        if (error instanceof SetupError) return sendFailure(res, error.message === "INVALID_PARAMS" ? 400 : 409, error.message);
+        if (error instanceof ModelRegistryError) return sendFailure(res, 409, error.code);
+        return sendFailure(res, 503, "SETUP_UNAVAILABLE");
+      } finally {
+        savingEmbedding = false;
+      }
+    }
+    if (url.pathname === "/api/admin/ollama") {
+      // Managing a daemon or a multi-GB pull requires a verified owner
+      // token or session, even when tokenless loopback access is enabled.
+      if (!authenticateOwner(req, false).authenticated) return sendFailure(res, 403, "AUTH_REQUIRED");
+      if (!ollamaManager || !isLocalExtensionRequest(req)) return sendFailure(res, 403, "LOCAL_ONLY");
+      if (url.search) return sendFailure(res, 400, "INVALID_PARAMS");
+      try {
+        if (req.method === "GET") return sendJson(res, 200, await ollamaManager.getStatus());
+        if (req.method !== "POST") return sendMethodNotAllowed(res, "GET, POST");
+        if (!req.headers.origin && !req.headers.referer && req.headers["sec-fetch-site"] !== "same-origin") {
+          return sendFailure(res, 403, "ACTION_FORBIDDEN");
+        }
+        if (!/^application\/json(?:;|$)/i.test(req.headers["content-type"] ?? "")) {
+          return sendFailure(res, 415, "INVALID_BODY");
+        }
+        const body = await readJsonBody(req, 1024);
+        if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+        if (!authenticateOwner(req, false).authenticated) return sendFailure(res, 403, "AUTH_REQUIRED");
+        const result = await ollamaManager.request(body.value);
+        return sendJson(res, result.job?.state === "running" ? 202 : 200, result);
+      } catch (error) {
+        if (error instanceof OllamaRequestError) return sendFailure(res, error.status, error.message);
+        return sendFailure(res, 503, "OLLAMA_UNAVAILABLE");
+      }
+    }
     const method = req.method;
     let path = url.pathname;
     if (method === "POST" && /^\/api\/admin\/knowledge-partitions(?:\/[^/]+\/roots)?$/.test(path)) {
@@ -4510,7 +4604,7 @@ export async function createSavaletServer(
               return sendFailure(res, 502, "ABSTRACT_UNAVAILABLE");
             }
           }
-          const gateway = options.llm ?? (modelRegistry.getRoutingSummary().configured ? dynamicLlm : llm);
+          const gateway = backgroundGateway(translating ? "translation_model_id" : "summary_model_id");
           if (!gateway) return sendFailure(res, 503, "LLM_GATEWAY_NOT_CONFIGURED");
           if (!rateLimiter.check(translating ? "discovery:translate" : "discovery:summary", now()).allowed) return sendFailure(res, 429, "RATE_LIMITED");
           const abort = new AbortController();
@@ -6976,7 +7070,7 @@ export async function createSavaletServer(
         }
         const result = await background.run("compression", () => sessionStore.compactSession(sessionId, {
           mode: "manual",
-          ...(llm ? { llm } : {}),
+          ...compressionGateway(),
           force: true,
         }));
         sendJson(res, 200, {
@@ -7464,7 +7558,20 @@ export async function createSavaletServer(
         return;
       }
       try {
+        const extra: Partial<Record<BackgroundSlot, string | null>> = {};
+        for (const slot of backgroundSlots) {
+          if (!Object.hasOwn(body.value, slot)) continue;
+          if (deployment.mode !== "local" || !isLocalExtensionRequest(req)) return sendFailure(res, 403, "LOCAL_ONLY");
+          const value = body.value[slot];
+          if (value !== null && (typeof value !== "string" || !value.trim())) return sendFailure(res, 400, "INVALID_ARGUMENTS");
+          extra[slot] = value;
+        }
+        if (Object.keys(extra).length && body.value.expected_background_revision !== undefined &&
+            body.value.expected_background_revision !== modelRegistry.getSnapshot().background_revision) {
+          return sendFailure(res, 409, "BACKGROUND_MODEL_CHANGED");
+        }
         const routing = modelRegistry.updateRouting({
+          ...extra,
           ...(typeof body.value.smart_routing_enabled === "boolean"
             ? { smart_routing_enabled: body.value.smart_routing_enabled }
             : {}),
@@ -7506,8 +7613,10 @@ export async function createSavaletServer(
             different: item.different, unmarked: item.unmarked,
           }];
         });
+        const recent = expected.mode === "bridge" ? options.embedding_health?.() : undefined;
+        res.setHeader("Cache-Control", "no-store");
         sendJson(res, 200, {
-          updated_at: saved.updated_at, mode: expected.mode,
+          updated_at: saved.updated_at, mode: expected.mode, ...(recent && { recent_health: recent }),
           applied: status.runtime ? isDeepStrictEqual(status.runtime, expected) : null,
           workspaces,
         });
@@ -7702,6 +7811,7 @@ export async function createSavaletServer(
           section = requested;
         }
       }
+      if (harnessSettings.isStorageCurrent?.() === false) throw new SettingsFileChanged();
       if (section === "safety" || section === "all") agentLearning?.revokeAll();
       const settings = harnessSettings.reset(section);
       if (!isAutoProfileSyncEnabled()) stopProfileLearning();
@@ -7732,6 +7842,7 @@ export async function createSavaletServer(
         });
         return;
       }
+      if (harnessSettings.isStorageCurrent?.() === false) throw new SettingsFileChanged();
       if (parsedPatch.patch.safety?.auto_extract_profile_drafts === false) agentLearning?.revokeAll();
       const settings = harnessSettings.update(parsedPatch.patch);
       if (!isAutoProfileSyncEnabled()) stopProfileLearning();
@@ -8858,6 +8969,12 @@ export async function createSavaletServer(
   const server = createServer((req, res) => {
     inFlightRoutes++;
     route(req, res).catch((error) => {
+      if (error instanceof SettingsFileChanged ||
+          (error instanceof ModelRegistryError && error.code === "SETUP_STORAGE_CHANGED")) {
+        if (!res.headersSent) sendFailure(res, 409, "SETUP_STORAGE_CHANGED", { detail: "配置文件已变化，请重启后重新检查。" });
+        else if (!res.writableEnded) res.end();
+        return;
+      }
       if (error instanceof SessionStateUnavailable) {
         emitLog("error", "session_state_unavailable", "无法核对或保存会话状态");
         if (!res.headersSent) sendFailure(res, 500, "INTERNAL_ERROR", { detail: "无法核对或保存会话状态，请检查本机数据目录后重试。" });
@@ -8931,6 +9048,7 @@ export async function createSavaletServer(
       stopProfileLearning();
       agentLearning?.close();
       knowledgeAtlas.dispose();
+      ollamaManager?.close();
       if (ownedAnnotationStore) {
         try {
           annotationStore.close();

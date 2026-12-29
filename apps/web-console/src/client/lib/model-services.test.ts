@@ -1,6 +1,21 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { findService, providers, sameEmbeddingTarget, sameService, serviceSelection, singleModel, verifiedRevision } from "./model-services.ts";
+import { findService, providerKeyHint, providers, sameEmbeddingTarget, sameService, serviceSelection, singleModel, verifiedRevision } from "./model-services.ts";
+
+test("remote presets distinguish a Go subscription from Kimi China and DeepSeek API access", () => {
+  for (const [url, name] of [
+    ["https://opencode.ai/inference/go/openai/v1", "OpenCode Go 订阅"],
+    ["https://api.moonshot.cn/v1", "Kimi 国内 API"],
+    ["https://api.deepseek.com", "DeepSeek"],
+  ]) {
+    assert.equal(serviceSelection("llm", url, "openai"), name);
+    assert.equal(serviceSelection("embedding", url, "openai"), "custom");
+    assert.doesNotMatch(providerKeyHint(url, "openai", true)!, /\p{Script=Han}/u);
+    assert.match(providerKeyHint(url, "openai", false)!, /API Key/);
+    assert.equal(providerKeyHint(url, "anthropic", true), undefined);
+  }
+  assert.equal(providerKeyHint("https://opencode.ai/inference/openai/v1", "openai", false), undefined);
+});
 
 test("stored key hints only appear for a valid matching service origin", () => {
   const saved = "https://service.example/v1";

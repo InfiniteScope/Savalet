@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { DiscoveryAction, DiscoveryPaper, DiscoveryState, DiscoveryTranslation, DiscoveryTranslationMode } from "@savalet/contracts";
 import type { WorkspaceInfo } from "../lib/types.ts";
 import { discoveryRequest, markEntry, saveTranslationMode } from "../lib/api.ts";
-import { deviceTranslationStatus, initialFilters, readingList, type ReadingFilters, type ReadingTab } from "../lib/discover.ts";
+import { deviceTranslationStatus, includesSource, initialFilters, readingList, sourceGroups, type ReadingFilters, type ReadingTab } from "../lib/discover.ts";
 import { glossaryChanged, TranslationPack, useTranslationPack } from "./TranslationPack.tsx";
 import { DiscoveryCard } from "./DiscoveryCard.tsx";
 import { DiscoveryNote } from "./DiscoveryNote.tsx";
@@ -180,6 +180,10 @@ export function DiscoveryView({ en, onBack, workspaces, onSaved }: {
     all: t("全部", "All"), saved: t("稍后阅读", "Saved"), hidden: t("已隐藏", "Hidden") };
   const availableSources = state?.source_options.filter(source => state.sources.includes(source.id) ||
     state.papers.some(item => (item.blog?.source ?? "arxiv") === source.id)) ?? [];
+  const sourceSubset = (key: string) => {
+    const count = availableSources.filter(({ id }) => includesSource(key, id)).length;
+    return count > 0 && count < availableSources.length;
+  };
   const problem = {
     disabled: t("订阅源联网刷新已关闭，仍可查看本机收录的内容。", "Online feed updates are off. Cached items are available."),
     empty: t("arXiv 暂无更新。", "No updates from arXiv."),
@@ -266,8 +270,11 @@ export function DiscoveryView({ en, onBack, workspaces, onSaved }: {
             {(availableSources.length > 1 || !!filters.source) && <select className="select-input" aria-label={t("筛选来源", "Filter source")} value={filters.source}
               onChange={e => filter({ source: e.target.value })}>
               <option value="">{t("全部来源", "All sources")}</option>
-              {availableSources.some(s => s.id === "arxiv") && availableSources.length > 2 &&
-                <option value="blogs">{t("博客与社区", "Blogs & community")}</option>}
+              {sourceSubset("papers") && <option value="papers">{t("论文", "Papers")}</option>}
+              {sourceSubset("blogs") && <option value="blogs">{t("博客与社区", "Blogs & community")}</option>}
+              {sourceSubset("zh") && <option value="zh">{t("全部中文来源", "All Chinese sources")}</option>}
+              {sourceGroups.filter(([key]) => sourceSubset(key)).map(([key, zh, english]) =>
+                <option value={key} key={key}>{t(zh, english)}</option>)}
               {availableSources.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
             </select>}
             {!!state.topics.length && <select className="select-input" aria-label={t("筛选主题", "Filter topic")} value={filters.topic}

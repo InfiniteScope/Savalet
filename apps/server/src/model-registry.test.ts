@@ -371,7 +371,8 @@ test("saved embedding models survive restart, but changing deployment to offline
     writeFileSync(file_path, JSON.stringify(persisted));
     assert.equal(create("disabled").getActiveEmbeddingTarget().protocol, "disabled");
   }
-  await offline.saveEmbedding({ protocol: "disabled" });
+  await assert.rejects(offline.saveEmbedding({ protocol: "disabled" }), { code: "SETUP_STORAGE_CHANGED" });
+  await create("disabled").saveEmbedding({ protocol: "disabled" });
   assert.deepEqual(embeddingRuntime(create().getActiveEmbeddingTarget()), { mode: "disabled" });
   assert.equal(create().getActiveEmbeddingTarget().api_key, "");
 });
@@ -734,7 +735,29 @@ test("model registry enforces mandatory connectivity tests, masks local secrets,
     assert.equal(next.host, "api.anthropic.com");
     assert.equal(next.route, "default");
     assert.notEqual(first.id, next.id);
-    assert.equal((await route({ smart_routing_enabled: true })).id, first.id);
+    const restored = await route({ smart_routing_enabled: true });
+    assert.notEqual(restored.id, first.id, "a prior approval cannot silently resume after switching back");
+    const review = await route({ preference_model_id: mainClaude.id, summary_model_id: geminiModel.id });
+    assert.equal(review.route, "preference");
+    assert.equal(review.host, "api.anthropic.com");
+    assert.notEqual(review.id, next.id);
+    assert.equal((await route({ translation_model_id: fastOpenAi.id })).id, review.id);
+    for (const [patch, forwarded, status] of [
+      [{ preference_model_id: null }, true, 403],
+      [{ preference_model_id: null, expected_background_revision: "obsolete" }, false, 409],
+      [{ summary_model_id: "missing", preference_model_id: null }, false, 404],
+      [{ preference_model_id: 3 }, false, 400],
+    ] as const) {
+      const res = await fetch(server.url + "/api/admin/models/routing", {
+        method: "PATCH", headers: { ...authHeaders, ...(forwarded && { "x-forwarded-for": "127.0.0.1" }) },
+        body: JSON.stringify(patch),
+      });
+      assert.equal(res.status, status);
+      assert.equal((await historyTarget()).id, review.id);
+    }
+    const resumed = await route({ preference_model_id: null, summary_model_id: null, translation_model_id: null });
+    assert.equal(resumed.route, "simple");
+    assert.notEqual(resumed.id, restored.id);
 
     const favRes = await fetch(`${server.url}/api/admin/models/llm/${geminiModel.id}`, {
       method: "PATCH",

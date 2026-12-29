@@ -11,11 +11,12 @@ export interface Provider {
 // Only service endpoints are shipped. A provider can expose multiple types of model.
 export const providers: Array<Provider & { kinds: Kind[] }> = [
   { provider_name: "DeepSeek", protocol: "openai", base_url: "https://api.deepseek.com", kinds: ["llm"] },
+  { provider_name: "OpenCode Go 订阅", protocol: "openai", base_url: "https://opencode.ai/inference/go/openai/v1", kinds: ["llm"] },
   { provider_name: "OpenAI", protocol: "openai", base_url: "https://api.openai.com/v1", kinds: ["llm", "embedding"] },
   { provider_name: "Google Gemini", protocol: "gemini", base_url: "https://generativelanguage.googleapis.com", kinds: ["llm", "embedding"] },
   { provider_name: "Anthropic", protocol: "anthropic", base_url: "https://api.anthropic.com", kinds: ["llm"] },
   { provider_name: "通义千问 · 百炼", protocol: "openai", base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", kinds: ["llm", "embedding"] },
-  { provider_name: "Moonshot Kimi", protocol: "openai", base_url: "https://api.moonshot.cn/v1", kinds: ["llm"] },
+  { provider_name: "Kimi 国内 API", protocol: "openai", base_url: "https://api.moonshot.cn/v1", kinds: ["llm"] },
   { provider_name: "智谱 GLM", protocol: "openai", base_url: "https://open.bigmodel.cn/api/paas/v4", kinds: ["llm", "embedding"] },
   { provider_name: "SiliconFlow", protocol: "openai", base_url: "https://api.siliconflow.cn/v1", kinds: ["llm", "embedding", "rerank"] },
   { provider_name: "OpenRouter", protocol: "openai", base_url: "https://openrouter.ai/api/v1", kinds: ["llm"] },
@@ -77,6 +78,8 @@ export function singleModel(result: DiscoverModelsResult): string | undefined {
 
 // Keep provider IDs and saved names stable across language changes. Only label known presets.
 const providerLabels = new Map([
+  ["OpenCode Go 订阅", "OpenCode Go subscription"],
+  ["Kimi 国内 API", "Kimi API (China)"],
   ["通义千问 · 百炼", "Qwen · Model Studio"],
   ["智谱 GLM", "Zhipu GLM"],
   ["Ollama 本地", "Ollama (local)"],
@@ -93,6 +96,23 @@ const providerLabels = new Map([
 
 export function providerLabel(name: string, en: boolean): string {
   return en ? providerLabels.get(name) ?? name : name;
+}
+
+export function providerKeyHint(baseUrl: string, protocol: LlmProtocol, en: boolean): string | undefined {
+  switch (findService("llm", baseUrl, protocol)?.provider_name) {
+    case "OpenCode Go 订阅":
+      return en
+        ? "Use a Console key from a workspace subscribed to Go. Go is for coding agents. Requests include a random temporary ID. Check plan limits and model data policies."
+        : "请使用已订阅 Go 的 OpenCode 工作区 API Key。Go 面向编程 Agent，请求会附随机临时标识。请核对套餐限额和数据政策。";
+    case "Kimi 国内 API":
+      return en
+        ? "Use a Kimi Open Platform API key for China. Chat subscriptions and coding plan keys are separate."
+        : "请使用 Kimi 开放平台国内 API Key。聊天会员、编程套餐与开放平台的额度分开。";
+    case "DeepSeek":
+      return en
+        ? "Use a DeepSeek Platform API key. Testing and using a model may incur charges."
+        : "请使用 DeepSeek 开放平台 API Key。测试连接和调用模型可能产生费用。";
+  }
 }
 
 // The directory API currently returns warning text without a machine-readable reason.
@@ -129,7 +149,16 @@ export function modelDiagnostic(en: boolean, result: { error_code?: string; erro
   return code ? errorLabels.get(code) ?? `Request failed (${code}).` : "Request failed. Try again.";
 }
 
+export function settingsConflict(en: boolean, error: unknown): string | undefined {
+  if (error instanceof ApiError && error.code === "SETUP_STORAGE_CHANGED") {
+    return en ? "Settings changed outside this instance. Restart Savalet and review them again."
+      : "配置文件已在其他位置更改，请重启当前 Savalet 再确认。";
+  }
+}
+
 export function modelError(en: boolean, error: unknown, fallback: string): string {
+  const conflict = settingsConflict(en, error);
+  if (conflict) return conflict;
   if (error instanceof ApiError) {
     if (!en) return error.detail || `${fallback}（HTTP ${error.status} · ${error.code}）`;
     if (error.detail && !/\p{Script=Han}/u.test(error.detail)) return error.detail;

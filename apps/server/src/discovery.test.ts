@@ -13,6 +13,110 @@ import { createSavaletServer, normalizeAppConfig } from "./index.ts";
 const config = { enabled: true, timeout_ms: 4000, max_response_bytes: 524288, block_private_networks: true };
 const legacySettings = { action: "settings", topics: ["强化学习", "Agent 工程"], daily: false };
 const settings = { ...legacySettings, sources: ["arxiv"] };
+
+const journalFeed = (body: string) => '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" ' +
+  'xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns="http://purl.org/rss/1.0/">' + body + '</rdf:RDF>';
+const publication = (url: string, title = "遥感与农业", description = "稻田的光学反射") =>
+  '<item><title><![CDATA[' + title + ']]></title><link>' + url + '</link><dc:creator>甲，乙</dc:creator>' +
+  '<description><![CDATA[' + description + ']]></description><dc:source>测试期刊 2025 年第 1 期</dc:source></item>';
+
+test("Chinese journals retain DOI provenance and readable text from multilingual RDF without cover pages", () => {
+  const paper = "https://www.aas.net.cn/article/doi/10.16383/j.aas.c123";
+  const feed = journalFeed(publication(paper + "?pageType=en", "遥感", "") +
+    publication(paper + "?pageType=cn", "遥感与&amp;lt;i&amp;lt;AI&amp;lt;/i&amp;lt;",
+      "甲，乙 &lt;p&gt;水稻&lt;/p&gt;&amp;lt;italic&amp;lt;T&amp;lt;/italic&amp;lt;变异监测") +
+    publication(paper + "a", "2025 年 3 期目次") + publication(paper + "b", "封面") +
+    publication(paper + "?next=bad") + publication(paper.replace("10.16383", "10.1111")) +
+    publication(paper.replace("www.aas.net.cn", "www.aas.net.cn.example.org")));
+  const rows = parseBlogFeed("aas", feed);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]?.blog?.url, paper);
+  assert.equal(rows[0]?.title, "遥感与AI");
+  assert.deepEqual(rows[0]?.authors, ["甲", "乙"]);
+  assert.equal(rows[0]?.published, "2025");
+  assert.match(rows[0]!.summary, /^水稻\s*T变异监测$/);
+  assert.equal(rows[0]?.id, parseBlogFeed("aas", journalFeed(publication(paper.replace("aas.c", "aas.C"))))[0]?.id);
+  assert.throws(() => parseBlogFeed("aas", "<html>" + publication(paper) + "</html>"));
+});
+
+test("new publishers allow only their own article formats, and feed-only sources never request HTML", async () => {
+  const cases = {
+    hplpb: "https://www.hplpb.com.cn/article/doi/10.11884/HPLPB202510.001",
+    scau: "https://journal.scau.edu.cn/article/doi/10.7671/j.issn.1001-411X.123",
+    scnu: "https://journal-s.scnu.edu.cn/article/id/a1111111-3333-4444-5555-666666666666",
+    geophysics: "https://www.geophysics.cn/article/doi/10.12431/issn.2025.1",
+    oschina: "https://www.oschina.net/news/123",
+    sspai: "https://sspai.com/post/321",
+    meituan: "https://tech.meituan.com/2025/01/02/Index-Test.html",
+    zhangxinxu: "https://www.zhangxinxu.com/wordpress/2025/01/css-demo/",
+  };
+  let requests = 0;
+  const blocked = { dns_lookup: async () => { requests++; return ["127.0.0.1"]; } };
+  for (const key of Object.keys(cases) as (keyof typeof cases)[]) {
+    const url = cases[key];
+    const xml = "<rss><channel>" + publication(url) + publication(url.replace("https://", "https://name@")) +
+      publication(url + "?key=foreign") + publication(url.replace(/\/[^/]+\/?$/, "/extra/file.pdf")) + "</channel></rss>";
+    const rows = parseBlogFeed(key, xml);
+    assert.deepEqual(rows.map(r => r.blog?.url), [url]);
+    if (key !== "meituan" && key !== "zhangxinxu") {
+      await assert.rejects(fetchBlogDocument(config, key, url, blocked), { code: "INVALID_URL" });
+    }
+    await assert.rejects(fetchBlogDocument(config, key, new URL("/admin/", url).href, blocked), { code: "INVALID_URL" });
+  }
+  assert.equal(requests, 0);
+});
+
+test("Chinese feeds are opt-in, bounded and locally matched, and survive failure, restart and unsubscribe", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "discovery-zh-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "discovery.json");
+  const sources = ["aas", "sspai", "oschina", "meituan"];
+  const calls: string[] = [];
+  let inFlight = 0, peak = 0;
+  const d = new Discovery(config, file, undefined, (cfg, source) => fetchBlogDocument(cfg, source, undefined, {
+    dns_lookup: async () => ["8.8.8.8"],
+    fetch_impl: async url => {
+      calls.push(source);
+      assert.doesNotMatch(String(url), /agriculture|soil/i);
+      peak = Math.max(peak, ++inFlight);
+      await new Promise(resolve => setTimeout(resolve, 1));
+      inFlight--;
+      if (source === "oschina") throw new Error("unavailable");
+      const content = source === "aas"
+        ? Array.from({ length: 40 }, (_, i) => publication("https://www.aas.net.cn/article/doi/10.16383/j.aas.c" + i)).join("")
+        : source === "sspai" ? publication("https://sspai.com/post/53", "摄影技巧", "相机")
+        : publication("https://tech.meituan.com/2025/01/02/dev.html", "配送调度", "机器人");
+      return new Response(journalFeed(content), { headers: { "Content-Type": "application/rss+xml" } });
+    },
+  }));
+  await d.refresh();
+  assert.equal(calls.length, 0);
+  assert.deepEqual(d.view().sources, []);
+  assert.equal(d.update({ ...settings, sources: ["https://other.example.org"] }), false);
+  const prefs = { ...settings, topics: ["农业 | agriculture", "光学", "摄影"], sources };
+  assert.ok(d.update(prefs));
+  await d.refresh();
+  await d.refresh();
+  assert.deepEqual(calls, sources);
+  assert.equal(peak, 3);
+  const v = d.view();
+  assert.deepEqual(v.unavailable_sources, ["OSCHINA"]);
+  assert.equal(v.papers.length, 41);
+  assert.equal(v.other[0]?.blog?.source, "meituan");
+  const paper = v.papers.find(p => p.blog?.source === "aas")!;
+  assert.deepEqual(paper.matches, ["农业 | agriculture", "光学"]);
+  assert.equal(await d.summarize(paper.id, new MockLlmGateway(), false), null);
+  assert.equal(calls.length, 4);
+  assert.ok(d.update({ action: "mark", id: paper.id, mark: "saved" }));
+  assert.ok(d.update({ ...prefs, sources: ["sspai"] }));
+  d.close();
+  const restored = new Discovery(config, file);
+  assert.deepEqual(restored.view().sources, ["sspai"]);
+  assert.equal(restored.view().papers.find(p => p.id === paper.id)?.mark, "saved");
+  assert.equal(restored.view().papers.length, 2);
+  restored.close();
+});
+
 function entry(id: string, title: string) {
   return `<entry><id>http://arxiv.org/abs/${id}</id><title>${title}</title>
     <summary>Machine learning</summary><author><name>Example</name></author></entry>`;

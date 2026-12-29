@@ -7,6 +7,7 @@
  */
 
 import { lazy, Suspense, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { settingsConflict } from "../lib/model-services.ts";
 import type { ReactNode, Ref } from "react";
 import { SettingLabel } from "./SettingHelp.tsx";
 import { TranslationSettings } from "./TranslationPack.tsx";
@@ -45,6 +46,7 @@ import { DesktopPreferences, type DesktopController } from "./DesktopShell.tsx";
 import { PluginsSettingsPanel, pluginPageFor, type PluginPage } from "./PluginsSettingsPanel.tsx";
 import { LogsPanel } from "./LogsPanel.tsx";
 import { ModelConfigPanel, type ModelConfigSubTab } from "./ModelConfigPanel.tsx";
+import { SetupAssistant } from "./SetupAssistant.tsx";
 import type { GuideTarget } from "../lib/handbook.ts";
 import type { HelpPosition, UsageHelpProps } from "./UsageHelp.tsx";
 import {
@@ -71,6 +73,7 @@ import {
 
 export type SettingsTab =
   | "general"
+  | "setup"
   | "appearance"
   | "shortcuts"
   | "models"
@@ -199,6 +202,15 @@ const NAV_GROUPS: SettingsNavGroup[] = [
     id: "agent",
     titleKey: "settings.group.agent",
     items: [
+      {
+        id: "setup",
+        labelKey: "settings.tab.setup",
+        headingKey: "settings.tab.setup",
+        subtitleKey: "settings.setup.subtitle",
+        ownerOnly: true,
+        keywords: "setup assistant 配置助手 推荐 满血 一键 本地下载 远程 API 订阅 Kimi DeepSeek OpenCode Go 健康检查 ollama qwen 预算 费用 health",
+        icon: s => <HelpCircleIcon width={s} height={s} />,
+      },
       {
         id: "models",
         labelKey: "settings.tab.models",
@@ -419,6 +431,7 @@ export function SettingsModal({
   const [helpPosition, setHelpPosition] = useState<HelpPosition>();
   const [helpKey, setHelpKey] = useState(0);
   const [returnToHelp, setReturnToHelp] = useState(false);
+  const [setupOrigin, setSetupOrigin] = useState<"add-api" | "manual" | null>(null);
   const en = language === "en";
   const dialogRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -439,6 +452,7 @@ export function SettingsModal({
 
   useEffect(() => {
     setModelSubTab(initialModelSubTab);
+    setSetupOrigin(null);
   }, [initialModelSubTab, open]);
 
   useEffect(() => {
@@ -491,17 +505,17 @@ export function SettingsModal({
   // 若当前处于访客视角但 activeTab 指向仅主人可见栏目，安全回落至「外观」。
   const activeMeta = useMemo(() => {
     const found = ALL_NAV_ITEMS.find((item) => item.id === activeTab);
-    if (!found || (found.ownerOnly && !canManage)) {
+    if (!found || (found.ownerOnly && !canManage) || (activeTab === "setup" && !local)) {
       return ALL_NAV_ITEMS.find((item) => item.id === "appearance")!;
     }
     return found;
-  }, [activeTab, canManage]);
+  }, [activeTab, canManage, local]);
 
   const filteredGroups = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return NAV_GROUPS.map((group) => {
       const items = group.items.filter((item) => {
-        if (item.ownerOnly && !canManage) return false;
+        if ((item.ownerOnly && !canManage) || (item.id === "setup" && !local)) return false;
         if (!q) return true;
         return settingsMatch(q,
           t(language, item.labelKey), t(language, item.headingKey), t(language, item.subtitleKey), item.keywords,
@@ -509,7 +523,7 @@ export function SettingsModal({
       });
       return { ...group, items };
     }).filter((g) => g.items.length > 0);
-  }, [canManage, language, searchQuery]);
+  }, [canManage, language, searchQuery, local]);
 
   // Desktop events must use the same draft checks, search reset and focus
   // handling as clicks inside Settings. Reopening Models keeps its current form.
@@ -536,8 +550,8 @@ export function SettingsModal({
       onHarnessSettingsUpdated(res.settings);
       onNotify?.(language === "en" ? "Shortcut updated" : "快捷键已更新");
     } catch (err) {
-      onNotify?.(en ? "Could not save the shortcut. Try again."
-        : err instanceof Error ? `保存快捷键失败：${err.message}` : "保存快捷键失败，请重试。");
+      onNotify?.(settingsConflict(en, err) ?? (en ? "Could not save the shortcut. Try again."
+        : err instanceof Error ? `保存快捷键失败：${err.message}` : "保存快捷键失败，请重试。"));
     }
   }
 
@@ -548,8 +562,8 @@ export function SettingsModal({
       onHarnessSettingsUpdated(res.settings);
       onNotify?.(language === "en" ? "Shortcuts reset to defaults" : "已恢复全部快捷键为默认");
     } catch (err) {
-      onNotify?.(en ? "Could not reset shortcuts. Try again."
-        : err instanceof Error ? `恢复默认失败：${err.message}` : "恢复默认快捷键失败，请重试。");
+      onNotify?.(settingsConflict(en, err) ?? (en ? "Could not reset shortcuts. Try again."
+        : err instanceof Error ? `恢复默认失败：${err.message}` : "恢复默认快捷键失败，请重试。"));
     }
   }
 
@@ -561,8 +575,8 @@ export function SettingsModal({
       onHarnessSettingsUpdated(res.settings);
       onNotify?.(toastText);
     } catch (err) {
-      onNotify?.(en ? "Could not save this setting. Try again."
-        : err instanceof Error ? `更新设置失败：${err.message}` : "更新安全设置失败，请重试。");
+      onNotify?.(settingsConflict(en, err) ?? (en ? "Could not save this setting. Try again."
+        : err instanceof Error ? `更新设置失败：${err.message}` : "更新安全设置失败，请重试。"));
     } finally {
       setSavingSafety(false);
     }
@@ -623,6 +637,7 @@ export function SettingsModal({
     setSearchQuery("");
     setHelpPosition(undefined);
     setReturnToHelp(false);
+    setSetupOrigin(null);
     if (hit?.tab === "models") setModelSubTab(hit.id);
     if (hit?.tab === "interop") setInteropView(hit.id);
     if (tab === "plugins" && (hit || tab !== resolvedTab)) setPluginPage(pluginPageFor(hit?.id));
@@ -841,6 +856,10 @@ export function SettingsModal({
             {returnToHelp && canManage && resolvedTab !== "help" && <button className="v2-return-help"
               type="button" onClick={() => openHelp(helpPosition)}>
               <ChevronLeftIcon width={16} height={16}/>{en ? "Help" : "帮助"}
+            </button>}
+            {setupOrigin && local && resolvedTab === "models" && <button className="v2-return-help"
+              type="button" onClick={() => navigate("setup")}>
+              <ChevronLeftIcon width={16} height={16}/>{en ? "Setup" : "配置助手"}
             </button>}
             <div className="v2-modal-header-text">
               <h3 id="settings-modal-heading">{t(language, activeMeta.headingKey)}</h3>
@@ -1163,6 +1182,23 @@ export function SettingsModal({
             ) : null}
 
             {/* ---------- 4. 模型与 RAG ---------- */}
+            {resolvedTab === "setup" && local && (
+              <SetupAssistant en={en} confirmLeave={leavePanel}
+                openTab={tab => {
+                  if (tab === "models" || tab === "add-api" || tab === "embedding") {
+                    leavePanel(() => {
+                      selectTab("models");
+                      setModelSubTab(tab === "embedding" ? "embedding" : "llm");
+                      setSetupOrigin(tab === "add-api" ? "add-api" : "manual");
+                    });
+                  } else navigate(tab);
+                }}
+                onSaved={saved => {
+                onModelRegistryUpdated(saved.registry);
+                onHarnessSettingsUpdated(saved.harness);
+                onRagSettingsUpdated?.(saved.rag);
+              }}/>
+            )}
             {resolvedTab === "models" && canManage && modelRegistry ? (
               <ModelConfigPanel
                 registry={modelRegistry}
@@ -1171,6 +1207,7 @@ export function SettingsModal({
                 partitions={partitions}
                 ragSettings={ragSettings}
                 subTab={modelSubTab}
+                startAdding={setupOrigin === "add-api"}
                 onSubTabChange={next => { if (next !== modelSubTab) leavePanel(() => setModelSubTab(next), true); }}
                 onDiscardChanges={leave => setDiscard({ leave })}
                 language={language}

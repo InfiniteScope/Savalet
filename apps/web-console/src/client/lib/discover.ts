@@ -1,5 +1,5 @@
-import { topicKey, topicTerms, translationTitle } from "@savalet/contracts/discovery";
-import type { DiscoveryEntry, DiscoveryState, DiscoveryTranslation } from "@savalet/contracts";
+import { discoveryGroup, topicKey, topicTerms, translationTitle } from "@savalet/contracts/discovery";
+import type { DiscoveryEntry, DiscoverySource, DiscoveryState, DiscoveryTranslation } from "@savalet/contracts";
 
 const normalize = (s: string) => s.normalize("NFKC").toLowerCase().trim().replace(/\s+/g, " ");
 
@@ -21,15 +21,43 @@ export type ReadingTab = "recommended" | "all" | "saved" | "hidden";
 export type ReadingFilters = { tab: ReadingTab; query: string; source: string; topic: string; newest: boolean };
 export const initialFilters: ReadingFilters = { tab: "recommended", query: "", source: "", topic: "", newest: false };
 
+export const sourceGroups = [
+  ["zh-journals", "中文期刊", "Chinese journals"],
+  ["zh-engineering", "中文技术博客", "Chinese engineering blogs"],
+  ["zh-community", "中文社区", "Chinese communities"],
+  ["international", "国际来源", "International sources"],
+] as const;
+
+export function includesSource(filter: string, id: DiscoverySource) {
+  const group = discoveryGroup(id);
+  const paper = id === "arxiv" || group === "zh-journals";
+  if (filter === "papers") return paper;
+  if (filter === "blogs") return !paper;
+  if (filter === "zh") return group !== "international";
+  return !filter || filter === group || filter === id;
+}
+
+function canonicalLink(entry: DiscoveryEntry) {
+  if (!entry.blog || !URL.canParse(entry.blog.url)) return entry.id;
+  const link = new URL(entry.blog.url);
+  link.hash = "";
+  for (const key of [...link.searchParams.keys()]) if (/^utm_/i.test(key)) link.searchParams.delete(key);
+  return link.href;
+}
+
 export function readingList(state: DiscoveryState, filters: ReadingFilters, translations: Map<string, DiscoveryTranslation>) {
   const { source, topic, tab, query, newest } = filters;
   const words = normalize(query).match(/"[^"]+"|[^\s"]+/g)?.map(w => w.startsWith('"') ? [w.slice(1, -1)] : topicTerms(w)) ?? [];
   const rows: { item: DiscoveryEntry; score: number }[] = [];
   const counts = { recommended: 0, all: 0, saved: 0, hidden: 0 };
   const active = new Set(state.sources);
-  for (const item of [...state.papers, ...state.other]) {
+  const entries = [...state.papers, ...state.other];
+  // Do not re-suggest a link already saved or hidden via another feed.
+  const seen = new Set(entries.filter(item => item.mark !== "none" &&
+    includesSource(source, item.blog?.source ?? "arxiv")).map(canonicalLink));
+  for (const item of entries) {
     const id = item.blog?.source ?? "arxiv";
-    if (source && (source === "blogs" ? !item.blog : id !== source)) continue;
+    if (!includesSource(source, id)) continue;
     if (topic && !item.matches.includes(topic)) continue;
     let score = 0;
     if (words.length) {
@@ -39,6 +67,13 @@ export function readingList(state: DiscoveryState, filters: ReadingFilters, tran
         ...item.matches, item.summary, translated?.summary].join(" "));
       if (!words.every(group => group.some(word => title.includes(word) || fields.includes(word)))) continue;
       score = words.filter(group => group.some(word => title.includes(word))).length;
+    }
+    // A community and the publisher can link to the same article. Keep the
+    // original entries for per-source filtering and never merge marked records.
+    if (item.mark === "none" && active.has(id)) {
+      const link = canonicalLink(item);
+      if (seen.has(link)) continue;
+      seen.add(link);
     }
     const recommended = item.mark === "none" && active.has(id) && (!state.topics.length || !!item.matches.length);
     const all = item.mark !== "hidden" && (active.has(id) || item.mark === "saved");

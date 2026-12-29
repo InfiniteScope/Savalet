@@ -426,7 +426,11 @@ async function startLocal() {
   const activeEmbed = modelRegistry.getActiveEmbeddingTarget();
   const embedding = embeddingRuntime(activeEmbed);
   const activeParser = ragSettings.getEffectiveDocumentParserConfig().config;
+  // The local owner can add a provider after startup, even on a new profile
+  // with parser and semantic search disabled. Keep the bridge available for
+  // index.configure without contacting a provider until the owner enables it.
   const needsEmbedBridge =
+    local ||
     embedding.mode === "bridge" ||
     config.embedding.provider === "remote_openai_compat" ||
     config.embedding.provider === "loopback_http" ||
@@ -445,7 +449,7 @@ async function startLocal() {
     const endpoint = new URL(config.embedding.bridge_endpoint);
     await listenLocal(bridge.listen, {
       host: endpoint.hostname.replace(/^\[|\]$/g, ""),
-      port: packaged ? 0 : Number(endpoint.port || 8789),
+      port: packaged || (local && embedding.mode !== "bridge" && !needsParseBridge) ? 0 : Number(endpoint.port || 8789),
       defaultPort: 8789,
       local,
       label: "解析桥",
@@ -492,6 +496,7 @@ async function startLocal() {
     env: process.env,
     savalet_logger: savaletLogger,
     model_registry: modelRegistry,
+    embedding_health: () => bridge?.recentHealth(),
     rag_settings: ragSettings,
     ...(configPath ? { config_path: configPath } : {}),
   });

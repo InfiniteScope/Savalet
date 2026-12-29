@@ -316,10 +316,11 @@ export function AgentLearning({ en, launch, onReviewSuggestions }: {
           <small>{status.model.route === "simple"
             ? (en ? "Smart routing is on. Uses the model for simple questions." : "智能路由已开启，跟随「简单问答」模型。")
             : status.model.route === "default" ? (en ? "Follows your default chat model." : "跟随对话中的默认模型。")
+            : status.model.route === "preference" ? (en ? "Uses the preference model in Models & RAG." : "使用「模型与 RAG」中单独指定的偏好归纳模型。")
             : (en ? "Uses the configured fallback model." : "使用服务配置中的备用模型。")}
             {!modelEnabled && (en ? " All sources are local. No messages are sent." : "当前均为仅本机，未向模型发送消息。")}</small></>
-        : (en ? "Local only. Check the default or simple questions model under Models & RAG to use Smart or Deep."
-          : "当前仅本机分析。请在「模型与 RAG」中检查默认模型或「简单问答」模型，再选择智能或深度模式。")}</p>}
+        : (en ? "Local only. Check preference review and chat routing in Models & RAG to use Smart or Deep."
+          : "当前仅本机分析。请在「模型与 RAG」中检查偏好归纳和对话模型，再选择智能或深度模式。")}</p>}
       {status?.usage && (!!status.usage.requests || modelEnabled) && <ModelUsage usage={status.usage} en={en} />}
     </div>}
     <div className="agent-learning-clients">

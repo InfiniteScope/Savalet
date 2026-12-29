@@ -7998,6 +7998,10 @@ select:disabled { opacity: .6; cursor: not-allowed; }
   gap: 16px;
 }
 
+.v2-mc-route-grid.v2-background-models {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+}
+
 .v2-mc-field {
   display: flex;
   flex-direction: column;
@@ -14006,7 +14010,9 @@ pre code.syntax-code { font-family: inherit; color: inherit; font-size: inherit;
 .discover-form fieldset { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); padding: 0 0 16px; border: 0; border-bottom: 1px solid var(--line-subtle); min-width: 0; margin: 0; }
 .discover-form strong { margin-right: auto; display: inline-flex; align-items: baseline; gap: 8px; }
 .discover-form strong small { font-weight: 400; color: var(--ink-muted); }
-.discover-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.discover-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 196px), 1fr)); gap: 8px; }
+.discover-form .select-input { min-width: 0; max-width: 100%; }
+.discover-grid button svg { flex-shrink: 0; }
 .discover-grid button { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 10px; background: var(--bg-stage);
   border: 1px solid var(--line-subtle); border-radius: 10px; color: var(--ink-secondary); cursor: pointer; font-size: 13px; text-align: left; }
 .discover-grid button[aria-pressed=true], .discover-topic { background: var(--accent-teal-soft); color: var(--accent-teal); font-weight: 550; }

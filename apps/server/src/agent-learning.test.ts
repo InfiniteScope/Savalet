@@ -252,6 +252,46 @@ test("model review needs local owner confirmation for this reader, model and his
   assert.equal(existsSync(cursor), false);
 });
 
+test("a background slot cannot upgrade Local or reuse a client grant when switching away and back", async t => {
+  const requests: string[] = [];
+  const models = createModelRegistryStore({ config: normalizeAppConfig({}, {}), env: {}, fetch_impl: async (_, init) => {
+    requests.push(JSON.parse(String(init?.body)).model);
+    return Response.json({ choices: [{ message: { content: '{"rules":[]}' } }] });
+  } });
+  const local = await models.saveLlmModel({ base_url: "http://127.0.0.1:11434/v1",
+    provider_name: "Local", protocol: "openai", model_id: "qwen3.5:0.8b" });
+  const remote = await models.saveLlmModel({ base_url: "https://service.invalid/v1", api_key: "fixture-only",
+    provider_name: "Fixture", protocol: "openai", model_id: "remote" });
+  requests.length = 0;
+  const f = await fixture(t, () => {}, undefined, { model_registry: models });
+  const route = async (id: string) => {
+    const result = await fetch(f.base + "/api/admin/models/routing", { method: "PATCH", headers,
+      body: JSON.stringify({ preference_model_id: id }) });
+    assert.equal(result.status, 200);
+    return f.idle();
+  };
+  await f.set("codex", true, true);
+  assert.equal(codexGrant(await route(remote.id)).mode, "local");
+  const granted = modeRequest(await route(local.id));
+  assert.equal((await f.post(granted)).status, 200);
+  await f.idle();
+  assert.equal(codexGrant(await route(remote.id)).model_changed, true);
+  assert.equal(codexGrant(await route(local.id)).model_changed, true);
+  await f.restart();
+  await f.idle();
+  jsonl(codexFile(f.home), [header, event(habit)]);
+  assert.equal((await f.post({ action: "scan" })).status, 200);
+  const changed = await f.idle();
+  assert.equal(codexGrant(changed).model_changed, true);
+  assert.equal((await f.post(granted)).status, 409);
+  assert.deepEqual(requests, []);
+  assert.equal((await f.post(modeRequest(changed))).status, 200);
+  await f.idle();
+  assert.equal((await f.post({ action: "scan" })).status, 200);
+  assert.equal(codexGrant(await f.idle()).model_changed, false);
+  assert.deepEqual(requests, [local.model_id]);
+});
+
 async function behaviorFixture(t: TestContext) {
   const config = normalizeAppConfig({ workspaces: [] }, {});
   const models = createModelRegistryStore({ config, env: {} });

@@ -1,3 +1,20 @@
+import type { DiscoverySource } from "./types.ts";
+
+// Source IDs are stable local settings. A category is a view, never an opt-in.
+export function discoveryGroup(source: DiscoverySource) {
+  switch (source) {
+    case "aas": case "hplpb": case "geophysics": case "scau": case "scnu": return "zh-journals";
+    case "meituan": case "zhangxinxu": return "zh-engineering";
+    case "sspai": case "oschina": return "zh-community";
+    default: return "international";
+  }
+}
+
+export function discoveryFeedOnly(source: DiscoverySource) {
+  const group = discoveryGroup(source);
+  return source === "hackernews" || group === "zh-journals" || group === "zh-community";
+}
+
 // Optional search aliases for exact topic names. Never use this dictionary
 // to infer, enumerate or preselect the reader's interests.
 export const discoveryAliases = new Map([

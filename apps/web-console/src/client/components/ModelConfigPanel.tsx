@@ -9,9 +9,10 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ConfirmAction } from "./ActionMenu.tsx";
+import { BackgroundModelSlots } from "./BackgroundModelSlots.tsx";
 import { ModelDirectory, ServicePicker } from "./ModelDirectory.tsx";
 import type { UiLanguage } from "../lib/theme.ts";
-import { findService, modelDiagnostic, modelError, providerLabel, sameEmbeddingTarget, sameService, verifiedRevision } from "../lib/model-services.ts";
+import { findService, modelDiagnostic, modelError, providerKeyHint, providerLabel, sameEmbeddingTarget, sameService, verifiedRevision } from "../lib/model-services.ts";
 import { composerModel } from "../lib/composer-choices.ts";
 import {
   ApiError,
@@ -56,6 +57,7 @@ export interface ModelConfigPanelProps {
   onPartitionUpdated?: () => Promise<void> | void;
   onOpenPartition?: ((id: string) => void) | undefined;
   subTab: ModelConfigSubTab;
+  startAdding?: boolean;
   onSubTabChange: (next: ModelConfigSubTab) => void;
   initialRecallPartitionId?: string | null;
   onNotify?: (message: string) => void;
@@ -73,6 +75,7 @@ export function ModelConfigPanel({
   onPartitionUpdated,
   onOpenPartition,
   subTab,
+  startAdding = false,
   onSubTabChange: setSubTab,
   initialRecallPartitionId = null,
   onNotify,
@@ -86,7 +89,7 @@ export function ModelConfigPanel({
   };
 
   // ---------- LLM 表单状态 ----------
-  const [formOpen, setShowLlmForm] = useState<boolean | null>(null);
+  const [formOpen, setShowLlmForm] = useState<boolean | null>(startAdding ? true : null);
   const llmForm = useRef<HTMLDivElement>(null);
   const [editingModelId, setEditingModelId] = useState<string | null>(null);
   const [editingProviderId, setEditingProviderId] = useState<string | undefined>(undefined);
@@ -530,6 +533,7 @@ export function ModelConfigPanel({
     ? [["fast_model_id", tr("简单问答", "Simple questions"), registry.routing.fast_model_id], ["main_model_id", tr("复杂任务", "Complex tasks"), registry.routing.main_model_id]] as const
     : [["default_model_id", tr("默认模型", "Default model"), composerModel(registry?.routing)]] as const;
   const editingProvider = registry?.providers.find(provider => provider.id === editingProviderId);
+  const keyHint = providerKeyHint(baseUrl, protocol, en);
   const embeddingChanged = embedTestResult?.ok && (embedTestResult.changes_index ??
     (registry && (registry.embedding.model_id !== embedTestResult.model_id ||
       registry.embedding.dimensions !== embedTestResult.dimensions)));
@@ -621,7 +625,7 @@ export function ModelConfigPanel({
                 <div className="v2-mc-card-desc">
                   {registry?.routing.smart_routing_enabled
                     ? tr("按问题复杂度自动选择模型。手动选定模型后，将关闭自动选择。", "Savalet chooses a model based on task complexity. Picking a model manually turns off automatic selection.")
-                    : tr("所有任务都使用默认模型。开启后可按任务复杂度自动选择。", "All tasks use the default model. Turn this on to select models by task complexity.")}
+                    : tr("对话使用默认模型。开启后可按问题复杂度自动选择。", "Chats use the default model. Turn this on to select by complexity.")}
                 </div>
               </div>
               <button
@@ -660,6 +664,8 @@ export function ModelConfigPanel({
             </div>
           </div>}
 
+          {registry && <BackgroundModelSlots registry={registry} localOwner={localOwner} en={en}
+            onRegistryUpdated={onRegistryUpdated} onBusy={setRoutingBusy} onNotify={onNotify} />}
           {!showLlmForm && <div className="v2-mc-section-bar">
             <span className="v2-mc-section-title">
               {verifiedModels.length ? tr(`已接入的模型（${verifiedModels.length}）`, `Connected models (${verifiedModels.length})`) : tr("接入对话模型", "Connect a chat model")}
@@ -714,6 +720,7 @@ export function ModelConfigPanel({
                   className="v2-mc-input"
                   disabled={!baseUrl.trim()}
                   value={apiKey}
+                  aria-describedby={keyHint ? "llm-key-help" : undefined}
                   autoComplete="off"
                   onChange={(event) => {
                     setApiKey(event.target.value);
@@ -729,6 +736,7 @@ export function ModelConfigPanel({
               </label>
               </div>
               {selectedUrl !== null && <>
+              {keyHint && <p className="v2-mc-card-desc" id="llm-key-help">{keyHint}</p>}
               <details className="v2-provider-options" open={!findService("llm", baseUrl, protocol) || undefined}>
                 <summary>{tr("连接设置", "Connection settings")} · {protocolLabels[protocol]}</summary>
               <div className="v2-mc-proto-row">

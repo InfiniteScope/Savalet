@@ -780,7 +780,8 @@ export interface ContextBriefRequest {
 
 /** 仅本地主人可见的发现页。反馈不授予写入工作区或画像的权限。 */
 export type DiscoverySource = "arxiv" | "hackernews" | "github" | "cloudflare" | "huggingface"
-  | "simon" | "jvns" | "rust" | "go" | "mozilla";
+  | "simon" | "jvns" | "rust" | "go" | "mozilla"
+  | "aas" | "hplpb" | "geophysics" | "scau" | "scnu" | "meituan" | "zhangxinxu" | "oschina" | "sspai";
 export interface DiscoveryTranslation {
   title: string;
   summary: string;

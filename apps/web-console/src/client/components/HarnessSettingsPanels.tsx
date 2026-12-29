@@ -5,6 +5,7 @@
  */
 
 import { JSON_AGENT_CLIENTS, jsonAgentSnippet, type JsonAgentId } from "@savalet/contracts/agent-clients";
+import { settingsConflict } from "../lib/model-services.ts";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useScenarios } from "./ProfileScenarios.tsx";
 import { settingsMessage } from "../lib/settings-feedback.ts";
@@ -289,8 +290,8 @@ export function InstructionsSettingsPanel({
       clearDraft();
       onNotify?.(en ? "Instructions saved for your next chat turn." : "指令已保存，下一轮对话生效");
     } catch (err) {
-      onNotify?.(en ? "Could not save instructions. Try again." :
-        err instanceof Error ? `保存失败：${err.message}` : "保存指令设置失败");
+      onNotify?.(settingsConflict(en, err) ?? (en ? "Could not save instructions. Try again." :
+        err instanceof Error ? `保存失败：${err.message}` : "保存指令设置失败"));
     } finally {
       setSaving(false);
     }
@@ -305,8 +306,8 @@ export function InstructionsSettingsPanel({
       clearDraft();
       onNotify?.(en ? "Default instructions restored." : "已重置指令与性格为默认设置");
     } catch (err) {
-      onNotify?.(en ? "Could not reset instructions. Try again." :
-        err instanceof Error ? `重置失败：${err.message}` : "重置失败");
+      onNotify?.(settingsConflict(en, err) ?? (en ? "Could not reset instructions. Try again." :
+        err instanceof Error ? `重置失败：${err.message}` : "重置失败"));
     } finally {
       setSaving(false);
     }
@@ -585,8 +586,8 @@ export function OrchestrationSettingsPanel({
       clearDraft();
       onNotify?.(en ? "Orchestration settings saved." : "已保存 Agent 编排与预算参数");
     } catch (err) {
-      onNotify?.(en ? "Could not save orchestration settings. Try again." :
-        err instanceof Error ? `保存失败：${err.message}` : "保存编排参数失败");
+      onNotify?.(settingsConflict(en, err) ?? (en ? "Could not save orchestration settings. Try again." :
+        err instanceof Error ? `保存失败：${err.message}` : "保存编排参数失败"));
     } finally {
       setSaving(false);
     }
@@ -601,8 +602,8 @@ export function OrchestrationSettingsPanel({
       clearDraft();
       onNotify?.(en ? "Default orchestration settings restored." : "已恢复编排与预算参数为默认值");
     } catch (err) {
-      onNotify?.(en ? "Could not reset orchestration settings. Try again." :
-        err instanceof Error ? `恢复默认失败：${err.message}` : "恢复默认失败");
+      onNotify?.(settingsConflict(en, err) ?? (en ? "Could not reset orchestration settings. Try again." :
+        err instanceof Error ? `恢复默认失败：${err.message}` : "恢复默认失败"));
     } finally {
       setSaving(false);
     }

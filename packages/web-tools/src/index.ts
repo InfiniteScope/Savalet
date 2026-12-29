@@ -92,6 +92,7 @@ export {
   fetchArxivFeed,
   fetchArxivAbstract,
   BLOG_FEEDS,
+  publisherArticle,
   fetchBlogDocument,
   type BlogSource,
   htmlToMarkdown,

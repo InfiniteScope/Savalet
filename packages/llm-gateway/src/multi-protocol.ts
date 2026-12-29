@@ -1090,7 +1090,7 @@ export async function testLlmConnection(
         max_output_tokens: 64,
         timeout_ms: target.timeout_ms ?? 15_000,
       },
-      { temperature: 0 },
+      { temperature: 0, local_qwen_output: "text" },
     );
     const preview = (result.text || result.reasoning || "OK").trim().slice(0, 80);
     return {

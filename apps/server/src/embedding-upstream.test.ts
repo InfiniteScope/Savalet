@@ -166,6 +166,7 @@ test("partial document results require a managed bridge capability and never for
   assert.equal(body.space_id, space_id);
   assert.deepEqual(body.data, [0, 2, 3, 4].map(index => ({ index, embedding: [index, 1] })));
   assert.deepEqual(body.missing, [1, 5, 6]);
+  assert.equal(bridge.recentHealth(), "quota");
   // The first four workers had already been dispatched. No further call or retry.
   assert.deepEqual(calls, ["batch", "0", "1", "2", "3", "4"]);
   assert.equal((await send(token)).status, 402);
@@ -201,6 +202,7 @@ test("one batch deadline preserves earlier single successes and schedules no wor
   const body = await response.json();
   assert.deepEqual(body.data, [{ index: 0, embedding: [1, 0] }]);
   assert.deepEqual(body.missing, [1, 2, 3, 4, 5]);
+  assert.equal(bridge.recentHealth(), "failed");
   assert.deepEqual(calls, ["batch", "a", "b", "c", "d", "e"]);
 });
 

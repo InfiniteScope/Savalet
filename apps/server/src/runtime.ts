@@ -82,6 +82,7 @@ export async function createDefaultAppServices(
   llm: LlmGateway | undefined,
   cwd: string = process.cwd(),
   env: Record<string, string | undefined> = process.env,
+  profileLlm: LlmGateway | undefined = llm,
 ): Promise<AppServices> {
   const services: AppServices = {};
   const rawDataDir = resolve(cwd, config.storage.data_dir);
@@ -127,7 +128,7 @@ export async function createDefaultAppServices(
           core?: CoreClient;
         }) => UserProfileService
       )({
-        ...(llm ? { llm } : {}),
+        ...(profileLlm ? { llm: profileLlm } : {}),
         storage_path: storagePath,
         ...(env.SAVALET_CORE_ATTACHED === "1"
           ? { core: createCoreClient(config.ipc.endpoint, env.SAVALET_IPC_TOKEN ?? "") }

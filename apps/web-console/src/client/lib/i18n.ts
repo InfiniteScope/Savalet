@@ -100,6 +100,8 @@ export const I18N_MESSAGES = {
     "settings.tab.general": "常规",
     "settings.tab.appearance": "外观与语言",
     "settings.tab.shortcuts": "快捷键",
+    "settings.tab.setup": "配置助手",
+    "settings.setup.subtitle": "选择 API 或本地模型，检查检索和后台用量。",
     "settings.tab.models": "模型与 RAG",
     "settings.tab.instructions": "指令与性格",
     "settings.tab.orchestration": "编排与预算",
@@ -303,6 +305,9 @@ export const I18N_MESSAGES = {
     "settings.tab.general": "General",
     "settings.tab.appearance": "Appearance",
     "settings.tab.shortcuts": "Shortcuts",
+    "settings.tab.setup": "Setup assistant",
+    "settings.setup.subtitle": "Choose an API or local model and check search and background usage."
+    ,
     "settings.tab.models": "Models & RAG",
     "settings.tab.instructions": "Instructions",
     "settings.tab.orchestration": "Orchestration",

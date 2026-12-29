@@ -2,6 +2,8 @@
 
 ## 准备配置
 
+桌面端可直接从[配置助手](setup-assistant.md)开始。已有密钥或订阅可以只用 API。选择在本机运行时，再按需下载模型。
+
 在仓库根目录执行[本地试用命令](../README.md)。Node.js 24 可直接加载项目的 TypeScript 入口。需要桌面窗口时选用[桌面命令](../apps/desktop/README.md)，无需再开一份 `pnpm start`。
 
 1. 需要自定义目录时，将 [savalet.example.yaml](../config/savalet.example.yaml) 复制为 `config/savalet.local.yaml`。已有本机配置请保留。只登记指定目录，区分 `blog-public` 和私人作用域。也可通过 `SAVALET_CONFIG` 指定配置路径。

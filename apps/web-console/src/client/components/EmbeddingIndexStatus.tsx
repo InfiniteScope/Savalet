@@ -96,6 +96,14 @@ export function EmbeddingStatusCard({ en, saved, partitions, onOpenPartition }: 
             disabled={loading} onClick={() => setRefresh(n => n + 1)}><RefreshIcon width={15} height={15} /></button>
         </div>
       </div>
+      {!loading && applied && status?.recent_health && <div role="status"
+        className={status.recent_health === "ok" ? "v2-mc-card-desc" : "v2-mc-banner err"}>
+        {status.recent_health === "ok" ? tr("最近一次向量请求成功。", "The latest embedding request succeeded.")
+          : status.recent_health === "quota" ? tr("向量服务限流或额度不足，请核对用量，稍后重试。", "Rate or quota limit reached. Check your usage and try later.")
+          : status.recent_health === "missing_key" ? tr("缺少向量服务密钥，请补充并测试。", "Add an embedding API key and test the connection.")
+          : tr("最近一次向量请求失败，请检查服务和模型设置。", "The last embedding request failed. Check the service and model settings.")}
+        {" "}{tr("仅显示近 10 分钟内的记录，刷新不会请求模型。", "Shows the past 10 minutes. Refreshing does not call the model.")}
+      </div>}
       {applied && !disabled && groups.length > 0 && (
         <details className="mc-index-details">
           <summary>{stale ? tr(`${format(stale)} 条向量已跳过 · 查看受影响分区`, `Skipped vectors (${format(stale)}) · View affected partitions`) : tr("按分区查看", "View by partition")}</summary>

@@ -24,7 +24,7 @@ const week = 7 * 86400000;
 type Review = { mode: "hybrid" | "deep"; model_id: string; epoch: string };
 type Consent = { location_id?: string; source_epoch?: string; since: number; handled: string[]; review?: Review };
 type Model = {
-  route?: "simple" | "default" | "config"; id: string; host: string; label: string; gateway: LlmGateway;
+  route?: "simple" | "default" | "config" | "preference"; id: string; host: string; label: string; gateway: LlmGateway;
   behaviorEmbedding?: () => SqliteEmbeddingEndpoint | null;
 };
 type ReadStats = { sessions: number; messages: number; limited: boolean; invalid?: true; deferred?: number; distinct_messages?: number };

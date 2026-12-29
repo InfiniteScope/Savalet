@@ -1936,6 +1936,10 @@ test("settings search locates individual controls, routes models and respects gu
   assert.deepEqual(settingsDestinations("版本更新", "zh", false, true), []);
   assert.deepEqual(settingsDestinations("context pack", "en", false), []);
   assert.equal(settingsDestinations("Dark", "en", false)[0]?.id, "theme");
+  for (const term of ["偏好归纳", "摘要", "LLM 翻译", "Background models", "Preference review", "summaries"]) {
+    assert.ok(settingsDestinations(term, "en", true).some(hit => hit.tab === "models" && hit.id === "llm"), term);
+    assert.deepEqual(settingsDestinations(term, "en", false), []);
+  }
   for (const term of ["画像", "联网", "只读", "rerank", "embedding", "notify", "LLM"]) {
     assert.deepEqual(settingsDestinations(term, "zh", false), []);
   }

@@ -4,6 +4,7 @@
 
 | 任务 | 先查这里 | 实现与核对点 |
 |---|---|---|
+| 首次接入、API 与本机推荐、使用量 | [配置助手](setup-assistant.md) · [后台模型](background-models.md) · [Ollama 管理](ollama-management.md) | [推荐与撤销](../apps/server/src/setup-assistant.ts) · [交互](../apps/web-console/src/client/components/SetupAssistant.tsx) |
 | 知侍的语气、追问和检索选择 | [回答流程](init/architecture.md#dialogue) · [对话评测](../eval/runners/reports/dialogue-2026-12-15.md) | [角色和本轮指引](../packages/orchestrator/src/dialogue.ts) · [路由](../packages/router/src/index.ts) |
 | 个人兴趣、每日论文、反馈 | [发现与记忆](discovery.md) · D031 | [匹配与更新](../apps/server/src/discovery.ts) · [测试](../apps/server/src/discovery.test.ts) |
 | 项目决定、经验与跨会话复用 | [使用示例与边界](discovery.md#experience) · [筛选与实测](../eval/runners/reports/transfer-2026-12-14.md) | [经验提炼](../packages/profile-user/src/lessons.ts) · [任务意图](../packages/profile-user/src/practice.ts) |

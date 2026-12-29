@@ -19,7 +19,7 @@ const fields = [
 ] as const;
 
 const models = [
-  ["llm", "大语言模型", "Chat models", "language models llm api key apikey provider connection routing 密钥 模型目录 添加模型 模型连接 接口 服务商 路由 提供商 Ollama DeepSeek Claude Gemini Anthropic OpenAI"],
+  ["llm", "大语言模型", "Chat models", "language models llm api key apikey provider connection routing 密钥 模型目录 添加模型 模型连接 接口 服务商 路由 提供商 Ollama DeepSeek Claude Gemini Anthropic OpenAI 后台任务模型 偏好归纳 摘要 LLM 翻译 background models preference review summaries translation"],
   ["embedding", "向量模型", "Embeddings", "embedding vector index keyword search local hashing dimensions 嵌入 索引 重建 关键词 本地哈希 维度"],
   ["rerank", "重排模型", "Reranker", "rerank 排序"],
   ["rag", "RAG 参数", "RAG settings", "rag 分块 检索 top-k 父子块 语义匹配偏好 偏好向量 embedding parent child retrieval chunking parser mineru semantic preferences"],

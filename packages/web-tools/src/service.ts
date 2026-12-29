@@ -3,6 +3,7 @@ import { englishChinesePack } from "./translation-pack.ts";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import type { Evidence, RequestContext } from "@savalet/contracts";
+import { discoveryFeedOnly } from "@savalet/contracts/discovery";
 import type {
   WebFetchOptions,
   WebFetchResult,
@@ -1598,13 +1599,50 @@ export const BLOG_FEEDS = {
   huggingface: { name: "Hugging Face", feed: "https://huggingface.co/blog/feed.xml", prefix: "/blog/" },
   cloudflare: { name: "Cloudflare", feed: "https://blog.cloudflare.com/rss/", prefix: "/" },
   github: { name: "GitHub", feed: "https://blog.github.com/feed/", prefix: "/" },
+  aas: { name: "自动化学报", feed: "https://www.aas.net.cn/rss/current.xml", prefix: "/article/doi/" },
+  hplpb: { name: "强激光与粒子束", feed: "https://www.hplpb.com.cn/rss/current.xml", prefix: "/article/doi/" },
+  geophysics: { name: "石油物探", feed: "https://www.geophysics.cn/rss/current.xml", prefix: "/article/doi/" },
+  scau: { name: "华南农业大学学报", feed: "https://journal.scau.edu.cn/rss/current.xml", prefix: "/article/doi/" },
+  scnu: { name: "华南师范大学学报（社会科学版）", feed: "https://journal-s.scnu.edu.cn/rss/current.xml", prefix: "/article/id/" },
+  meituan: { name: "美团技术团队", feed: "https://tech.meituan.com/rss.xml", prefix: "/" },
+  zhangxinxu: { name: "张鑫旭的博客", feed: "https://www.zhangxinxu.com/wordpress/feed/", prefix: "/wordpress/" },
+  oschina: { name: "OSCHINA", feed: "https://www.oschina.net/news/rss", prefix: "/" },
+  sspai: { name: "少数派", feed: "https://sspai.com/feed", prefix: "/post/" },
 } as const;
 
 export type BlogSource = keyof typeof BLOG_FEEDS;
 
+const articleFormats: Partial<Record<BlogSource, RegExp>> = {
+  aas: /^10\.16383\/[\w.-]+$/,
+  hplpb: /^10\.11884\/[\w.-]+$/,
+  geophysics: /^10\.12431\/[\w.-]+$/,
+  scau: /^10\.7671\/[\w.-]+$/,
+  scnu: /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i,
+  meituan: /^\d{4}\/\d{2}\/\d{2}\/[\w.-]+\.html$/,
+  zhangxinxu: /^\d{4}\/\d{2}\/[\w-]+\/$/,
+  oschina: /^(?:news|doc)\/\d+$/,
+  sspai: /^\d+$/,
+};
+
+/** Only recognised publisher landing pages. The feed itself is not a URL grant. */
+export function publisherArticle(source: BlogSource, href: string): string | undefined {
+  if (!Object.hasOwn(BLOG_FEEDS, source) || source === "hackernews" || !href || href.length > 1024) return;
+  const site = BLOG_FEEDS[source];
+  let url: URL;
+  try { url = new URL(href); } catch { return; }
+  if (url.origin !== new URL(site.feed).origin || url.username || url.password ||
+      !url.pathname.startsWith(site.prefix) || url.pathname === site.prefix) return;
+  // Link to the publisher's DOI page, independent of RSS language.
+  if (url.search && !(source === "aas" && /^\?pageType=(?:en|cn)$/.test(url.search))) return;
+  const format = articleFormats[source];
+  if (format && !format.test(url.pathname.slice(site.prefix.length))) return;
+  return url.origin + url.pathname;
+}
+
 /** 仅允许固定订阅源或同站文章。沿用 DNS、响应大小、超时检查并拒绝跳转。 */
 export async function fetchBlogDocument(config: WebToolsConfig, source: BlogSource, article?: string, options: WebToolsOptions = {}) {
-  if (!Object.hasOwn(BLOG_FEEDS, source) || (source === "hackernews" && article !== undefined)) {
+  if (!Object.hasOwn(BLOG_FEEDS, source) || (article !== undefined &&
+      (discoveryFeedOnly(source) || publisherArticle(source, article) !== article))) {
     throw new WebToolsError("INVALID_URL", "该来源只支持订阅");
   }
   const site = BLOG_FEEDS[source];

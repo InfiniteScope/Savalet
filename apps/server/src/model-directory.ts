@@ -63,6 +63,11 @@ export async function fetchModelDirectory(
     if (key) headers["x-api-key"] = key;
   } else {
     endpoint.pathname = cohere ? "/v1/models" : base + "/models";
+    if (kind === "llm" && endpoint.origin === "https://opencode.ai" && base === "/inference/go/openai/v1") {
+      // Go's inference list is plan-scoped and sits outside the OpenAI adapter.
+      endpoint.pathname = "/inference/go/v1/models";
+      headers["user-agent"] = "Savalet";
+    }
     if (cohere) endpoint.searchParams.set("endpoint", "rerank");
     if (key) headers.Authorization = "Bearer " + key;
   }

@@ -1,7 +1,7 @@
 import type { UiLanguage } from "./theme.ts";
 
 export type GuideScene = "models" | "library" | "citations" | "profile" | "interop" | "discovery" | "plugins" | "desktop";
-export type GuideTarget = "models" | "library" | "chat" | "profile" | "interop" | "discovery" | "plugins" |
+export type GuideTarget = "models" | "library" | "chat" | "profile" | "interop" | "discovery" | "plugins" | "setup" |
   "general" | "desktop" | "archive" | "storage" | "security" | "shortcuts" | "orchestration" | "help" | "recall" | "logs" | "atlas" | "annotations";
 export interface GuideEnvironment {
   language: UiLanguage;
@@ -33,8 +33,13 @@ export function guideTopics({ language, local, desktop }: GuideEnvironment): Gui
       title: t("你好，我是知侍", "Welcome to Savalet"),
       summary: t("把常用资料留在电脑上，随时问我，也能让你常用的 Agent 来查。想先聊聊，接入一个对话模型就好。",
         "Keep your files on your computer. Ask me about them or connect the agents you use. To chat, start with a language model."),
-      action: t("配置模型", "Set up a model"), destination: "models",
-      steps: [
+      action: local ? t("一键推荐配置", "Open setup assistant") : t("配置模型", "Set up a model"),
+      destination: local ? "setup" : "models",
+      steps: local ? [
+        t("打开「配置助手」。已有 API Key 或订阅就选「使用 API」，接入一个模型即可，不用下载本地模型。", "Open Setup assistant. Have a provider key or subscription? Choose Use an API and connect one model. No model download required."),
+        t("日常问答可以选快速模型，复杂任务保留主模型。远程服务可能收到相关资料并计费。想在电脑上处理，选「在本机运行」。", "Pick a fast model for quick questions and a main model for complex tasks. Remote providers may receive excerpts and charge for use. For on-device inference, choose Run locally."),
+        t("添加常用资料后，换个说法提问，点引用核对原文。向量模型和重排都可以以后再配。", "Add a folder. Ask in your own words and check the citations. Embeddings and reranking can wait."),
+      ] : [
         t("打开「模型与 RAG」，选择服务商。使用云端模型时粘贴 API Key，使用本地模型时先启动服务。",
           "Open Models & RAG and pick a provider. Paste the API key for a hosted model or start your local service."),
         t("从模型目录选择可用模型，测试连接后保存并启用。目录没有列出时，填入服务商给出的模型 ID。",
@@ -114,8 +119,8 @@ export function guideTopics({ language, local, desktop }: GuideEnvironment): Gui
           "Choose Read-only preferences, Library & tools or Preference suggestions. Preview the changes and confirm."),
         t("展开「从本机 Agent 对话学习偏好」，逐个开启客户端。默认只整理新消息。「近 7 天」会自动保存，只影响之后开启的客户端。已开启的可单独选「补读近 7 天」。若 Codex 只读到部分记录，可展开「检查长对话」。点「查看待审建议」核对结果。",
           "Enable learning for each client. By default, only new messages are processed. The 7-day default autosaves and applies to future grants. For an existing client, choose Read the last 7 days. For partial Codex results, open Check longer conversations. Select Review suggestions to check drafts."),
-        t("本机记录默认用「仅本机」，不调用模型。「智能」先在本机筛选，「深度」会分析更多片段。关闭智能路由时使用默认模型，开启时使用「简单问答」模型。两种模式都要逐个客户端授权，模型或地址变动后暂停发送，可能产生费用。切回「仅本机」或关闭来源可停止后续发送。",
-          "Local history defaults to Local, which makes no model calls. Smart selects likely preferences on your device. Deep reviews more excerpts. Review follows your default model, or the simple questions model when smart routing is on. Both modes require approval per client. Model or endpoint changes pause sending. Charges may apply. Choose Local or disable the source to stop future sends."),
+        t("本机记录默认用「仅本机」，不调用模型。「智能」先在本机筛选，「深度」会分析更多片段。优先使用「后台任务」里的「偏好归纳」模型，未指定时随默认或智能路由的「简单问答」模型。两种模式都要逐个客户端授权，模型或地址变动后暂停发送，可能产生费用。切回「仅本机」或关闭来源可停止后续发送。",
+          "Local history defaults to Local, which makes no model calls. Smart selects likely preferences on your device. Deep reviews more excerpts. Review uses the preference model under Background tasks, otherwise the default or smart routing’s simple questions model. Both modes require approval per client. Model or endpoint changes pause sending. Charges may apply. Choose Local or disable the source to stop future sends."),
         t("重启客户端并新建对话，问「按我的习惯总结上次评审」。检查工具调用是否有 Savalet。远程模型可能收到查询结果。",
           "Restart the client and ask in a new chat, “Summarize the last review in my usual style.” Check for a Savalet tool call. Remote models may receive the results."),
       ] : [
@@ -193,6 +198,20 @@ export function helpTopics(env: GuideEnvironment): HelpTopic[] {
     ...guideTopics(env).map(topic => topic.id === "models" ? {
       ...topic, title: t("怎样接入第一个对话模型？", "How do I connect a language model?"),
     } : topic),
+    ...(env.local ? [{
+      id: "setup", label: t("配置助手", "Setup assistant"),
+      title: t("怎样让 Savalet 充分利用这台电脑？", "How do I get the most out of Savalet?"),
+      summary: t("分配模型，检查检索与后台用量", "Model routing, search and background usage"),
+      destination: "setup" as const, action: t("查看配置建议", "Review setup"), tags: "满血 一键 推荐 自检 健康 费用 预算 Ollama Qwen3.5 embedding",
+      steps: [
+        t("有 Kimi、DeepSeek 的 API Key 或 OpenCode Go 订阅，先选「使用 API」。在「模型与 RAG」测试保存，再回助手选简单问答和复杂任务的模型。两档可以用同一个模型。", "For Kimi, DeepSeek or OpenCode Go, choose Use an API. Test and save a model in Models & RAG, then select it for quick or complex tasks, or both."),
+        t("Kimi K3.2 Flash 等快速模型适合日常问题。订阅可用模型和用途以服务商为准。远程处理会发送相关资料，可能产生费用。", "Fast models like Kimi K3.2 Flash suit everyday questions. Check your subscription for supported models and uses. Remote services may receive data and charge for usage."),
+        t("想在电脑上运行，选「在本机运行」。安装 Ollama 后核对推荐模型和下载量。可保留已验证的主模型。更换向量模型后，按索引提示重建需要的目录。", "For on-device inference, choose Run locally. Install Ollama and check model sizes. You can keep a verified main model. After changing embeddings, rebuild only the folders you need."),
+        t("长任务用 Work，步数选自动。归纳、摘要和翻译可在「模型与 RAG」分别调整。发现页仍需自行选择翻译方式。", "Use Work with automatic steps. Adjust the three background models in Models & RAG. Choose your translation method separately in Discover."),
+        t("到「跨端接入」逐个授权可信客户端，检查「用户画像」待审建议。修改归纳模型后，重新确认需要的来源。", "Authorize trusted clients individually in Interop. Review suggestions in Profile and reconfirm sources after switching the review model."),
+        t("仅有关键词结果时，检查向量服务、索引和目录设置。API 方案保留原检索设置。重排可选。助手不改变冻结状态或写入权限。", "If only keyword results appear, check embeddings, index and folder settings. API setup preserves search settings. Reranking is optional. Folder freezes and write permissions are unchanged."),
+      ],
+    }] : []),
     {
       id: "atlas", label: t("图谱", "Graph"), title: t("哪些资料在谈同一件事？", "Which documents are related?"),
       summary: t("从文档关系返回原文", "Explore links back to sources"),

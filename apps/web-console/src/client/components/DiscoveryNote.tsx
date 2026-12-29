@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { DiscoveryPaper } from "@savalet/contracts";
+import { discoveryFeedOnly, discoveryGroup } from "@savalet/contracts/discovery";
 import type { WorkspaceInfo } from "../lib/types.ts";
 import { ApiError, confirmNote, fetchCatalog, scanWorkspace, summarizeArticle } from "../lib/api.ts";
 import { Markdown } from "./Markdown.tsx";
@@ -24,8 +25,9 @@ export function DiscoveryNote({ item, en, workspaces, onClose, onIndexed }: {
   const t = (zh: string, english: string) => en ? english : zh;
   const dialog = useRef<HTMLDialogElement>(null);
   const [workspace, setWorkspace] = useState((workspaces.find(w => w.is_default_notes) ?? workspaces[0])?.id ?? "");
-  const [path, setPath] = useState((item.blog ? "articles/" : "arxiv/") + item.id + ".md");
-  const summary = item.blog && item.blog.source !== "hackernews";
+  const journal = item.blog && discoveryGroup(item.blog.source) === "zh-journals";
+  const [path, setPath] = useState((journal ? "papers/" : item.blog ? "articles/" : "arxiv/") + item.id + ".md");
+  const summary = item.blog && !discoveryFeedOnly(item.blog.source);
   const [content, setContent] = useState<string | null>(summary ? null : draft(item));
   const [preview, setPreview] = useState(false);
   const [partial, setPartial] = useState(false);
@@ -55,7 +57,7 @@ export function DiscoveryNote({ item, en, workspaces, onClose, onIndexed }: {
     }).catch(err => {
       if (controller.signal.aborted) return;
       const code = err instanceof ApiError ? err.code : "";
-      setError(code === "LLM_GATEWAY_NOT_CONFIGURED" ? t("请先在设置中配置模型。", "Configure a model in Settings first.")
+      setError(code === "LLM_GATEWAY_NOT_CONFIGURED" ? t("请检查「模型与 RAG」中的摘要模型。", "Check the summary model in Models & RAG.")
         : code === "SUMMARY_BUSY" || code === "RATE_LIMITED" ? t("模型繁忙，请稍后重试。", "Busy. Try again shortly.")
         : t("无法生成总结，请检查原文访问和模型配置。", "Check article access and model settings.") + " " + code);
     });
@@ -92,7 +94,7 @@ export function DiscoveryNote({ item, en, workspaces, onClose, onIndexed }: {
   return <dialog className="discovery-note" ref={dialog} aria-labelledby="note-title"
     onCancel={e => { e.preventDefault(); if (!busy) onClose(); }}>
     <div className="discover-bar">
-      <h2 id="note-title">{summary ? t("AI 总结", "AI summary") : item.blog ? t("链接笔记", "Link note") : t("论文笔记", "Paper note")}</h2>
+      <h2 id="note-title">{summary ? t("AI 总结", "AI summary") : item.blog && !journal ? t("链接笔记", "Link note") : t("论文笔记", "Paper note")}</h2>
       <button className="v2-ghost-pill" disabled={busy} aria-label={t("关闭", "Close")} onClick={onClose}><CloseIcon width={16} height={16}/></button>
     </div>
     <a href={articleUrl(item)} target="_blank" rel="noopener noreferrer">{item.title} <ArrowOutIcon width={16} height={16}/></a>

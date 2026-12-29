@@ -283,7 +283,8 @@ async function generateConversationalAnswer(
     decision.budget,
     meter,
     warnings,
-    canEscalate ? WORK_ESCALATION_OPTIONS : undefined,
+    canEscalate ? WORK_ESCALATION_OPTIONS : ctx.interaction_mode !== "work" && decision.budget.model_tier === "fast"
+      ? { local_qwen_output: "text" } : undefined,
   );
   if (!response) {
     return {
@@ -752,7 +753,8 @@ export async function handleLocalRag(
     decision.budget,
     meter,
     warnings,
-    canEscalate ? WORK_ESCALATION_OPTIONS : undefined,
+    canEscalate ? WORK_ESCALATION_OPTIONS : ctx.interaction_mode !== "work" && decision.budget.model_tier === "fast"
+      ? { local_qwen_output: "text" } : undefined,
   );
   if (!response) {
     return {

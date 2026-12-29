@@ -1,8 +1,6 @@
 import { fetchModelDirectory } from "./model-directory.ts";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { writeLocalState } from "./local-state.ts";
-import { dirname } from "node:path";
+import { createSettingsFile } from "./local-state.ts";
 import type { EmbeddingRuntime } from "@savalet/contracts";
 import { isDeepStrictEqual } from "node:util";
 import { embeddingSpaceId, useSavedEmbedding, validDimensions, validWeightsRevision } from "@savalet/contracts/embedding";
@@ -63,7 +61,9 @@ export interface StoredLlmModel {
   updated_at: string;
 }
 
-export interface LlmRoutingConfig {
+export const backgroundSlots = ["preference_model_id", "summary_model_id", "translation_model_id"] as const;
+export type BackgroundSlot = typeof backgroundSlots[number];
+export interface LlmRoutingConfig extends Partial<Record<BackgroundSlot, string | null>> {
   smart_routing_enabled: boolean;
   fast_model_id: string | null;
   main_model_id: string | null;
@@ -106,6 +106,8 @@ interface PersistedRegistryFile {
   providers: StoredProvider[];
   llm_models: StoredLlmModel[];
   routing: LlmRoutingConfig;
+  background_bindings?: Partial<Record<BackgroundSlot, string>>;
+  preference_epoch?: string;
   embedding: StoredEmbeddingConfig;
   /** Last explicit revision per original space. No endpoint or key in this map. */
   embedding_revisions?: Record<string, string>;
@@ -175,6 +177,8 @@ export interface PublicRerankConfig {
 }
 
 export interface ModelRegistryPublicSnapshot {
+  background_revision?: string;
+  unavailable_background?: BackgroundSlot[];
   providers: PublicModelProvider[];
   llm_models: PublicLlmModel[];
   routing: LlmRoutingConfig;
@@ -225,12 +229,7 @@ export interface PatchLlmModelInput {
   favorite?: boolean;
 }
 
-export interface UpdateRoutingInput {
-  smart_routing_enabled?: boolean;
-  fast_model_id?: string | null;
-  main_model_id?: string | null;
-  default_model_id?: string | null;
-}
+export type UpdateRoutingInput = Partial<LlmRoutingConfig>;
 
 export interface EmbeddingTestInput {
   mark_weights_changed?: boolean;
@@ -320,16 +319,28 @@ export interface ModelRegistryStoreOptions {
   now?: () => number;
 }
 
+/** Trusted local setup only. Never taken from an HTTP request body. */
+type ProbeOptions = { local_keyless: true };
+
 export interface ModelRegistryStore {
+  isStorageCurrent?(): boolean;
   getSnapshot(): ModelRegistryPublicSnapshot;
   getVerifiedLlmModels(): PublicLlmModel[];
-  testLlm(input: LlmTestInput): Promise<LlmTestOutput>;
+  testLlm(input: LlmTestInput, options?: ProbeOptions): Promise<LlmTestOutput>;
   saveLlmModel(input: SaveLlmModelInput): Promise<PublicLlmModel>;
   patchLlmModel(id: string, patch: PatchLlmModelInput): PublicLlmModel;
   deleteLlmModel(id: string): boolean;
   discoverModels(input: DiscoverModelsInput): Promise<DiscoverModelsOutput>;
   updateRouting(input: UpdateRoutingInput): LlmRoutingConfig;
-  testEmbedding(input: EmbeddingTestInput): Promise<EmbeddingTestOutput>;
+  /** undefined follows the existing route, null is explicitly paused. */
+  resolveBackgroundTarget(slot: BackgroundSlot): LlmTargetConfig | null | undefined;
+  preferenceEpoch(): string;
+  applyLocalSetup(
+    chat: (SaveLlmModelInput & { test_token: string }) | undefined,
+    embedding: (SaveEmbeddingInput & { test_token: string }) | undefined,
+    routing: UpdateRoutingInput,
+  ): { snapshot: ModelRegistryPublicSnapshot; chat_id?: string; rollback: () => void };
+  testEmbedding(input: EmbeddingTestInput, options?: ProbeOptions): Promise<EmbeddingTestOutput>;
   saveEmbedding(input: SaveEmbeddingInput): Promise<PublicEmbeddingConfig>;
   testRerank(input: RerankTestInput): Promise<RerankTestOutput>;
   saveRerank(input: SaveRerankInput): Promise<PublicRerankConfig>;
@@ -603,7 +614,11 @@ export function createModelRegistryStore(
 
   const seed = buildSeedState(options.config, env, new Date(now()).toISOString());
   const defaultEmbedding = seed.embedding;
+  const storage = createSettingsFile(filePath);
+  let writes = 0;
   let state: PersistedRegistryFile = loadOrSeed();
+  ensureValidRoutingPointers(state);
+  let activePreference = preferenceIdentity(state);
   let embeddingEpoch = 0;
 
   function staleEmbedding(): never {
@@ -648,9 +663,10 @@ export function createModelRegistryStore(
   }
 
   function loadOrSeed(): PersistedRegistryFile {
-    if (!filePath || !existsSync(filePath)) return seed;
     try {
-      const raw = JSON.parse(readFileSync(filePath, "utf8")) as Partial<PersistedRegistryFile>;
+      const payload = storage.load();
+      if (payload === undefined) return seed;
+      const raw = JSON.parse(payload) as Partial<PersistedRegistryFile>;
       if (!raw || raw.version !== 1 || !Array.isArray(raw.providers) || !Array.isArray(raw.llm_models)) {
         return seed;
       }
@@ -679,6 +695,14 @@ export function createModelRegistryStore(
         default_model_id:
           typeof raw.routing?.default_model_id === "string" ? raw.routing.default_model_id : null,
       };
+      const bindings: PersistedRegistryFile["background_bindings"] = {};
+      for (const slot of backgroundSlots) {
+        const id = raw.routing?.[slot];
+        if (typeof id !== "string" || !id) continue;
+        routing[slot] = id;
+        const digest = raw.background_bindings?.[slot];
+        if (typeof digest === "string") bindings[slot] = digest;
+      }
       const embedding = restoredEmbedding(raw.embedding);
       const revisions = storedRevisions(raw.embedding_revisions);
       if (embedding.source === "user" && (embedding.protocol === "openai" || embedding.protocol === "gemini")) {
@@ -737,27 +761,32 @@ export function createModelRegistryStore(
         }
       }
       return { version: 1, providers, llm_models: llmModels, routing, embedding, rerank,
+        ...(Object.keys(bindings).length ? { background_bindings: bindings } : {}),
+        ...(typeof raw.preference_epoch === "string" ? { preference_epoch: raw.preference_epoch } : {}),
         ...(Object.keys(revisions).length ? { embedding_revisions: revisions } : {}) };
     } catch {
       return seed;
     }
   }
 
-  function persist(next: PersistedRegistryFile): void {
+  function persist(next: PersistedRegistryFile, setup = false): void {
+    // Keep an invalid slot visible as paused, but forget its prior consent.
+    // Editing a record back to the same service must not resume it silently.
+    if (next.background_bindings) {
+      const bindings = { ...next.background_bindings };
+      for (const slot of backgroundSlots) {
+        if (bindings[slot] && !boundModel(next, slot)) delete bindings[slot];
+      }
+      next = { ...next, background_bindings: bindings };
+    }
+    // A → B → A must not resurrect a grant for A. Cosmetic edits leave it alone.
+    const nextPreference = preferenceIdentity(next);
+    if (nextPreference !== activePreference) next = { ...next, preference_epoch: randomBytes(16).toString("hex") };
     if (!filePath) {
       state = next;
+      activePreference = nextPreference;
+      writes++;
       return;
-    }
-    mkdirSync(dirname(filePath), { recursive: true });
-    // A different registry instance may have advanced a model while this one
-    // was testing it or editing an unrelated LLM. Never overwrite that marker.
-    if (existsSync(filePath)) {
-      let latest: unknown;
-      try { latest = JSON.parse(readFileSync(filePath, "utf8"))?.embedding_revisions; }
-      catch (error) { if (!(error instanceof SyntaxError)) throw error; }
-      for (const [key, revision] of Object.entries(storedRevisions(latest))) {
-        if (revision !== state.embedding_revisions?.[key]) staleEmbedding();
-      }
     }
     // 调整收藏或路由时，环境变量中的密钥不应随注册表一起落盘。
     const persisted = {
@@ -765,8 +794,23 @@ export function createModelRegistryStore(
       providers: next.providers.map((p) => p.source === "env_default" ? { ...p, api_key: "" } : p),
       embedding: next.embedding.source === "env_default" ? { ...next.embedding, api_key: "" } : next.embedding,
     };
-    writeLocalState(filePath, `${JSON.stringify(persisted, null, 2)}\n`);
+    const encoded = `${JSON.stringify(persisted, null, 2)}\n`;
+    storage.write(encoded, payload => {
+      // Preserve the more specific error for a changed embedding space.
+      if (!setup && payload !== undefined) {
+        let latest: unknown;
+        try { latest = JSON.parse(payload)?.embedding_revisions; }
+        catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+        for (const [key, revision] of Object.entries(storedRevisions(latest))) {
+          if (revision !== state.embedding_revisions?.[key]) staleEmbedding();
+        }
+      }
+      return new ModelRegistryError(409, setup ? "LOCAL_SETUP_STALE" : "SETUP_STORAGE_CHANGED",
+        "配置文件已变化，请重启后重新检查");
+    });
     state = next;
+    activePreference = nextPreference;
+    writes++;
   }
 
   function pruneTickets(): void {
@@ -807,8 +851,17 @@ export function createModelRegistryStore(
     return ticket;
   }
 
-  function embeddingInput(input: SaveEmbeddingInput, saving: boolean): Omit<ActiveEmbeddingTarget, "dimensions"> & { dimensions?: number } {
+  function requireKeylessLocal(protocol: string, baseUrl: string, modelId: string, key?: string) {
+    const url = new URL(baseUrl);
+    if (protocol !== "openai" || key || !isLoopbackUrl(baseUrl) || url.search || url.hash || !modelId ||
+        /(?:^|[-:./_])cloud(?:$|[-:./_])/i.test(modelId)) {
+      throw new ModelRegistryError(400, "INVALID_LOCAL_MODEL", "只能使用免密的本机模型");
+    }
+  }
+
+  function embeddingInput(input: SaveEmbeddingInput, saving: boolean, localKeyless = false): Omit<ActiveEmbeddingTarget, "dimensions"> & { dimensions?: number } {
     const protocol = normalizeEmbeddingProtocol(input.protocol);
+    if (localKeyless && protocol !== "openai") throw new ModelRegistryError(400, "INVALID_LOCAL_MODEL", "本机模型协议无效");
     const marked = input.mark_weights_changed === true;
     if (marked ? (protocol !== "openai" && protocol !== "gemini") ||
           (saving ? !validWeightsRevision(input.weights_revision) : input.weights_revision !== undefined)
@@ -834,7 +887,8 @@ export function createModelRegistryStore(
         revision = saving ? input.weights_revision : randomBytes(16).toString("hex");
       }
     }
-    const api_key = local ? "" : retrievalApiKey(input.api_key, active, base_url, protocol);
+    if (localKeyless) requireKeylessLocal(protocol, base_url, model_id, input.api_key);
+    const api_key = local || localKeyless ? "" : retrievalApiKey(input.api_key, active, base_url, protocol);
     return { protocol, base_url, api_key, model_id,
       ...(revision ? { weights_revision: revision } : {}),
       ...(input.dimensions === undefined ? {} : { dimensions: input.dimensions }) };
@@ -980,6 +1034,58 @@ export function createModelRegistryStore(
     }
   }
 
+  function modelIdentity(source: PersistedRegistryFile, id: string | null | undefined): string | undefined {
+    const model = source.llm_models.find(m => m.id === id && m.verified);
+    const provider = model && source.providers.find(p => p.id === model.provider_id);
+    return model && provider ? fingerprintOf([JSON.stringify([
+      id, provider.id, provider.protocol, provider.base_url, provider.api_key, model.model_id,
+    ])]) : undefined;
+  }
+
+  function boundModel(source: PersistedRegistryFile, slot: BackgroundSlot): StoredLlmModel | undefined {
+    const id = source.routing[slot];
+    const digest = source.background_bindings?.[slot];
+    if (!id || !digest || digest !== modelIdentity(source, id)) return undefined;
+    return source.llm_models.find(model => model.id === id);
+  }
+
+  function preferenceIdentity(source: PersistedRegistryFile): string | undefined {
+    const { preference_model_id, smart_routing_enabled, default_model_id, fast_model_id, main_model_id } = source.routing;
+    if (preference_model_id) return modelIdentity(source, boundModel(source, "preference_model_id")?.id);
+    return modelIdentity(source, (smart_routing_enabled
+      ? fast_model_id ?? main_model_id
+      : default_model_id ?? main_model_id ?? fast_model_id) ?? source.llm_models.find(m => m.verified)?.id);
+  }
+
+  function withRouting(base: PersistedRegistryFile, input: UpdateRoutingInput, chatId?: string): PersistedRegistryFile {
+    const routing = { ...base.routing };
+    const bindings = { ...base.background_bindings };
+    if (typeof input.smart_routing_enabled === "boolean") routing.smart_routing_enabled = input.smart_routing_enabled;
+    const verify = (value: string | null, slot: boolean) => {
+      if (value === null || (!slot && value === "")) return null;
+      const id = value === "$chat" && chatId ? chatId : value;
+      const model = base.llm_models.find(m => m.id === id);
+      if (!model) throw new ModelRegistryError(404, "MODEL_NOT_FOUND", "找不到指定的模型");
+      if (!model.verified || !modelIdentity(base, model.id)) {
+        throw new ModelRegistryError(400, "MODEL_NOT_VERIFIED", "模型未通过连通性测试，无法启用");
+      }
+      return model.id;
+    };
+    for (const field of ["fast_model_id", "main_model_id", "default_model_id"] as const) {
+      if (input[field] !== undefined) routing[field] = verify(input[field], false);
+    }
+    for (const slot of backgroundSlots) {
+      if (input[slot] === undefined) continue;
+      const id = verify(input[slot], true);
+      routing[slot] = id;
+      if (id) bindings[slot] = modelIdentity(base, id)!;
+      else delete bindings[slot];
+    }
+    const next = { ...base, routing, background_bindings: bindings };
+    ensureValidRoutingPointers(next);
+    return next;
+  }
+
   function currentRerank(): StoredRerankConfig {
     if (!state.rerank) {
       state.rerank = {
@@ -1015,9 +1121,18 @@ export function createModelRegistryStore(
   }
 
   return {
+    isStorageCurrent: storage.isCurrent,
     getSnapshot(): ModelRegistryPublicSnapshot {
       ensureValidRoutingPointers(state);
+      const unavailable = backgroundSlots.filter(slot => state.routing[slot] && !boundModel(state, slot));
       return {
+        // Optimistic check for old confirmation dialogs. Never expose credential fingerprints.
+        background_revision: fingerprintOf([JSON.stringify([
+          state.routing, unavailable,
+          state.llm_models.map(m => [m.id, m.provider_id, m.model_id, m.verified, m.updated_at]),
+          state.providers.map(p => [p.id, p.protocol, p.base_url, p.updated_at]),
+        ])]),
+        ...(unavailable.length ? { unavailable_background: unavailable } : {}),
         providers: state.providers.map(toPublicProvider),
         llm_models: state.llm_models.map(toPublicModel),
         routing: { ...state.routing },
@@ -1030,17 +1145,27 @@ export function createModelRegistryStore(
       return state.llm_models.filter((m) => m.verified).map(toPublicModel);
     },
 
-    async testLlm(input: LlmTestInput): Promise<LlmTestOutput> {
+    resolveBackgroundTarget(slot) {
+      if (!state.routing[slot]) return undefined;
+      const model = boundModel(state, slot);
+      return model ? buildTargetForModel(model) : null;
+    },
+
+    preferenceEpoch() { return state.preference_epoch ?? ""; },
+
+    async testLlm(input: LlmTestInput, probe): Promise<LlmTestOutput> {
       const protocol = normalizeProtocol(input.protocol);
       const baseUrl = normalizeHttpUrl(input.base_url, "LLM 接口");
       const modelId = typeof input.model_id === "string" ? input.model_id.trim() : "";
       if (!modelId) {
         throw new ModelRegistryError(400, "INVALID_MODEL_ID", "模型 ID 不能为空");
       }
-      const apiKey = resolveApiKey(input.api_key, input.provider_id, protocol, baseUrl);
+      if (probe?.local_keyless) requireKeylessLocal(protocol, baseUrl, modelId, input.api_key);
+      const apiKey = probe?.local_keyless ? "" : resolveApiKey(input.api_key, input.provider_id, protocol, baseUrl);
       const result = await testLlmConnection({
         protocol,
         baseUrl,
+        ...(probe?.local_keyless && { timeout_ms: 90_000 }),
         ...(apiKey.length > 0 ? { apiKey } : {}),
         model: modelId,
         fetch_impl: fetchImpl,
@@ -1275,41 +1400,80 @@ export function createModelRegistryStore(
       return fetchModelDirectory(fetchImpl, { kind, protocol, base_url, api_key });
     },
 
-    updateRouting(input: UpdateRoutingInput): LlmRoutingConfig {
-      const checkVerified = (modelId: string | null | undefined, label: string): string | null | undefined => {
-        if (modelId === undefined) return undefined;
-        if (modelId === null || modelId === "") return null;
-        const found = state.llm_models.find((m) => m.id === modelId);
-        if (!found) {
-          throw new ModelRegistryError(404, "MODEL_NOT_FOUND", `${label} 对应的模型不存在`);
-        }
-        if (!found.verified) {
-          throw new ModelRegistryError(400, "MODEL_NOT_VERIFIED", `${label} 尚未通过连通性测试，无法启用`);
-        }
-        return found.id;
-      };
-
-      const nextFast = checkVerified(input.fast_model_id, "简单/快速模型");
-      const nextMain = checkVerified(input.main_model_id, "复杂/深度模型");
-      const nextDefault = checkVerified(input.default_model_id, "默认模型");
-
-      const routing = { ...state.routing };
-      if (typeof input.smart_routing_enabled === "boolean") {
-        routing.smart_routing_enabled = input.smart_routing_enabled;
-      }
-      if (nextFast !== undefined) routing.fast_model_id = nextFast;
-      if (nextMain !== undefined) routing.main_model_id = nextMain;
-      if (nextDefault !== undefined) routing.default_model_id = nextDefault;
-
-      const next = { ...state, routing };
-      ensureValidRoutingPointers(next);
-      persist(next);
+    updateRouting(input) {
+      persist(withRouting(state, input));
       return { ...state.routing };
     },
 
-    async testEmbedding(input: EmbeddingTestInput): Promise<EmbeddingTestOutput> {
+    applyLocalSetup(chat, embedding, routing) {
+      // Only cached, single-use probe tickets. No network or intermediate save here.
+      const previous = state;
+      const next = structuredClone(state);
+      const stamp = new Date(now()).toISOString();
+      let chatId: string | undefined;
+      if (chat) {
+        const baseUrl = normalizeHttpUrl(chat.base_url, "LLM");
+        const modelId = chat.model_id.trim();
+        requireKeylessLocal(chat.protocol, baseUrl, modelId, chat.api_key);
+        const ticket = chat.protocol === "openai" && !chat.api_key && !chat.id && !chat.provider_id &&
+          consumeTicket(chat.test_token, "llm", fingerprintOf(["openai", baseUrl, "", modelId]));
+        if (!ticket) throw new ModelRegistryError(409, "MODEL_TEST_STALE", "请重新测试本机模型");
+        let provider = next.providers.find(p => p.source === "user" && p.protocol === "openai" &&
+          p.base_url === baseUrl && !p.api_key);
+        if (!provider) {
+          provider = { id: `prov_local_${randomBytes(8).toString("hex")}`,
+            name: chat.provider_name?.trim().slice(0, 64) || "Ollama", protocol: "openai", base_url: baseUrl,
+            api_key: "", source: "user", created_at: stamp, updated_at: stamp };
+          next.providers.push(provider);
+        }
+        const found = next.llm_models.find(m => m.provider_id === provider.id && m.model_id === modelId);
+        if (found) {
+          chatId = found.id;
+          Object.assign(found, { verified: true, last_tested_at: stamp, last_latency_ms: ticket.latency_ms,
+            last_error: null, updated_at: stamp });
+        } else {
+          chatId = `llm_local_${randomBytes(8).toString("hex")}`;
+          next.llm_models.push({ id: chatId, provider_id: provider.id, model_id: modelId,
+            display_name: chat.display_name?.trim().slice(0, 80) || modelId,
+            capabilities: { ...inferCapabilities(modelId), ...chat.capabilities },
+            favorite: Boolean(chat.favorite), source: "user", verified: true, last_tested_at: stamp,
+            last_latency_ms: ticket.latency_ms, last_error: null, created_at: stamp, updated_at: stamp });
+        }
+        next.routing.fast_model_id ??= chatId;
+        next.routing.main_model_id ??= chatId;
+        next.routing.default_model_id ??= chatId;
+      }
+      if (embedding) {
+        if (embedding.protocol !== "openai" || embedding.mark_weights_changed || embedding.api_key) staleEmbedding();
+        const target = embeddingInput(embedding, true, true);
+        const fp = fingerprintOf(["openai", target.base_url, "", target.model_id, target.weights_revision ?? "", "current"]);
+        const ticket = consumeTicket(embedding.test_token, "embedding", fp);
+        if (!ticket?.dimensions || (target.dimensions !== undefined && target.dimensions !== ticket.dimensions)) staleEmbedding();
+        next.embedding = { ...target, dimensions: ticket.dimensions, configured_provider: options.config.embedding.provider,
+          provider_name: embedding.provider_name?.trim().slice(0, 64) || "Ollama", verified: true,
+          last_tested_at: stamp, last_latency_ms: ticket.latency_ms, last_error: null, source: "user", updated_at: stamp };
+      }
+      const applied = withRouting(next, routing, chatId);
+      const invalidate = () => {
+        if (!embedding) return;
+        embeddingEpoch++;
+        for (const [token, old] of tickets) if (old.kind === "embedding") tickets.delete(token);
+      };
+      persist(applied, true);
+      invalidate();
+      const committed = writes;
+      return { snapshot: this.getSnapshot(), ...(chatId ? { chat_id: chatId } : {}), rollback() {
+        if (writes !== committed) {
+          throw new ModelRegistryError(409, "LOCAL_SETUP_STALE", "配置已变更，请先刷新");
+        }
+        persist(previous, true);
+        invalidate();
+      } };
+    },
+
+    async testEmbedding(input: EmbeddingTestInput, settings): Promise<EmbeddingTestOutput> {
       const epoch = embeddingEpoch;
-      const target = embeddingInput(input, false);
+      const target = embeddingInput(input, false, settings?.local_keyless);
       const { protocol, base_url: baseUrl, model_id: modelId, api_key: apiKey } = target;
       const probe = await runEmbeddingProbe(target, fetchImpl);
       if (epoch !== embeddingEpoch) staleEmbedding();

@@ -215,7 +215,7 @@ export function createOutlineService(options: OutlineServiceOptions): OutlineSer
           max_output_tokens: 1800,
           timeout_ms: 25_000,
         },
-        signal ? { signal } : undefined,
+        { local_qwen_output: "json_object", ...(signal ? { signal } : {}) },
       );
       signal?.throwIfAborted();
       const parsed = parseJsonPayload(response.text);

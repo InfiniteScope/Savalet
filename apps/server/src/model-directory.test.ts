@@ -4,6 +4,28 @@ import { fetchModelDirectory } from "./model-directory.ts";
 
 const base = { base_url: "https://models.example", api_key: "demo-secret" };
 
+test("OpenCode Go lists only its subscription catalog, without changing other providers or following links", async () => {
+  for (const [base_url, list, go] of [
+    ["https://opencode.ai/inference/go/openai/v1", "https://opencode.ai/inference/go/v1/models", true],
+    ["https://opencode.ai/inference/go/openai/v1/chat/completions", "https://opencode.ai/inference/go/v1/models", true],
+    ["https://api.moonshot.cn/v1", "https://api.moonshot.cn/v1/models", false],
+    ["https://api.deepseek.com", "https://api.deepseek.com/models", false],
+    ["https://proxy.invalid/inference/go/openai/v1", "https://proxy.invalid/inference/go/openai/v1/models", false],
+  ] as const) {
+    const result = await fetchModelDirectory(async (url, init) => {
+      assert.equal(String(url), list);
+      assert.equal(init?.method, "GET");
+      assert.equal(init.redirect, "error");
+      const headers = new Headers(init.headers);
+      assert.equal(headers.get("authorization"), "Bearer " + base.api_key);
+      assert.equal(headers.get("user-agent"), go ? "Savalet" : null);
+      assert.equal(headers.get("x-opencode-session"), null);
+      return Response.json({ data: [{ id: "new-text-model" }, { id: "vector-embed" }] });
+    }, { ...base, base_url, protocol: "openai", kind: "llm" });
+    assert.deepEqual(result, { models: ["new-text-model"], others: ["vector-embed"] });
+  }
+});
+
 test("model discovery classifies and sorts IDs without limiting the directory to 24", async () => {
   const data = [
     { id: "new-text", created: 1932000123 }, { id: "custom-rank", type: "rerank" },

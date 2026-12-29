@@ -1730,7 +1730,7 @@ export async function deleteLlmModel(
 }
 
 export async function updateModelRouting(
-  patch: Partial<LlmRoutingConfig>,
+  patch: Partial<LlmRoutingConfig> & { expected_background_revision?: string },
 ): Promise<{ routing: LlmRoutingConfig; registry: ModelRegistrySnapshot }> {
   return requestJson<{ routing: LlmRoutingConfig; registry: ModelRegistrySnapshot }>(
     "/api/admin/models/routing",
@@ -1764,6 +1764,59 @@ export interface SaveEmbeddingPayload extends TestEmbeddingPayload {
   provider_name?: string;
   test_token?: string;
   weights_revision?: string;
+}
+
+export interface LocalModels {
+  service: "ready" | "stopped" | "not_found" | "unavailable";
+  version?: string;
+  models: Array<{ name: string; kind: "embedding" | "chat"; installed: boolean; loaded: boolean; download_bytes: number }>;
+  job?: {
+    id: string; action: "start" | "pull" | "load"; model?: string;
+    state: "running" | "succeeded" | "failed" | "cancelled";
+    phase: "starting" | "pulling" | "verifying" | "loading" | "done";
+    completed?: number; total?: number; error?: string;
+  };
+}
+
+export interface SetupSettings {
+  registry: ModelRegistrySnapshot;
+  harness: HarnessSettingsSnapshot;
+  rag: RagSettingsSnapshot;
+}
+
+export interface SetupPreview extends SetupSettings {
+  remote_ids: string[];
+  text_only_core?: boolean;
+  hardware?: { memory_mib: number; vram_mib: number | null; unified: boolean };
+  recommended?: string;
+  runtime?: LocalModels;
+  main_id?: string;
+  revision: string;
+  can_undo: boolean;
+  review_usage?: { tokens: number; requests: number };
+  background_usage: { calls: number; tokens: number; nonlocal: number };
+}
+
+export async function inspectSetup(signal: AbortSignal, local = false) {
+  const inspect = () => requestJson<SetupPreview>(local ? "/api/admin/setup" : "/api/admin/setup?mode=api", { signal, cache: "no-store" });
+  try { return await inspect(); } catch (error) {
+    if (!(error instanceof ApiError) || error.code !== "AUTH_REQUIRED") throw error;
+    await requestJson("/api/auth/local-bootstrap", { signal });
+    return inspect();
+  }
+}
+
+export function manageOllama(signal: AbortSignal, action?: { action: "start" } |
+    { action: "pull" | "load"; model: string } | { action: "cancel"; job_id: string }) {
+  return requestJson<LocalModels>("/api/admin/ollama",
+    { signal, cache: "no-store", ...(action && { method: "POST", body: JSON.stringify(action) }) });
+}
+
+export function saveSetup(signal: AbortSignal, input: { action: "undo"; revision: string } |
+    { action: "apply"; revision: string; mode: "api"; fast_id: string; main_id: string; background: boolean } |
+    { action: "apply"; revision: string; chat: string; mode: "local" | "balanced"; include_embedding: boolean; main_id?: string }) {
+  return requestJson<SetupSettings & { applied: boolean }>("/api/admin/setup",
+    { method: "POST", signal, body: JSON.stringify(input) });
 }
 
 export async function getEmbeddingStatus(signal: AbortSignal): Promise<EmbeddingIndexStatus> {
@@ -2284,7 +2337,7 @@ export interface AgentLearningStatus {
   available: boolean;
   running: boolean;
   recent_default: boolean;
-  model?: { id: string; label: string; host: string; route?: "simple" | "default" | "config" };
+  model?: { id: string; label: string; host: string; route?: "simple" | "default" | "config" | "preference" };
   usage?: {
     month: string; requests: number; input_tokens: number; output_tokens: number; analyzed: number; suggestions: number;
   };

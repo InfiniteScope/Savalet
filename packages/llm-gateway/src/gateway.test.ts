@@ -120,10 +120,91 @@ test("only a local Qwen3 extraction asks to skip reasoning", async () => {
         payloads.push(JSON.parse(String(init?.body)));
         return Response.json({ choices: [{ message: {content: "ok"} }] });
       }});
-    await gateway.generate(ENVELOPE, budget(), { disable_thinking });
+    await gateway.generate(ENVELOPE, budget(), { disable_thinking, ...(disable_thinking && { local_qwen_output: "json_object" as const }) });
   }
   assert.deepEqual(payloads.map(p => p.reasoning_effort), ["none",undefined,undefined,undefined]);
   assert.deepEqual(payloads.map(p => p.response_format), [{ type: "json_object" },undefined,undefined,undefined]);
+});
+
+test("Qwen3.5 text and extraction use distinct local requests, preserving Work and opted-in reasoning", async () => {
+  const bodies: Record<string, unknown>[] = [];
+  const fetch_impl: typeof fetch = async (_url, init) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    return Response.json({ choices: [{ message: { content: "ok" } }] });
+  };
+  const target = { protocol: "openai" as const, baseUrl: "http://127.0.0.1:11434/v1",
+    model: "library/qwen3.5:0.8b", capabilities: { reasoning: true }, fetch_impl };
+  const gateway = createSingleTargetGateway(target);
+  const text = { local_qwen_output: "text" } as const;
+  await testLlmConnection(target);
+  await gateway.generate(ENVELOPE, budget(), text);
+  await gateway.generate(ENVELOPE, budget(), { local_qwen_output: "json_object" });
+  await gateway.generate(ENVELOPE, budget(), { disable_thinking: true });
+  await gateway.generate(ENVELOPE, budget(), { ...text, reasoning_effort: "high" });
+  await gateway.generate(ENVELOPE, budget(), { ...text,
+    tools: [{ name: "kb_lookup", description: "Read a document", parameters: { type: "object", properties: {} } }] });
+  await gateway.generate(ENVELOPE, budget({ model_tier: "main" }));
+  for (const model of ["qwen3.5:cloud", "qwen3.5:9b-cloud", "qwen3.5-other", "qwen3.50:2b"]) {
+    await createSingleTargetGateway({ ...target, model }).generate(ENVELOPE, budget(), text);
+  }
+  await createSingleTargetGateway({ ...target, baseUrl: "https://provider.invalid/v1" }).generate(ENVELOPE, budget(), text);
+  assert.deepEqual(bodies.map(body => body.reasoning_effort), ["none", "none", "none", "none", "high",
+    undefined, undefined, undefined, undefined, undefined, undefined, undefined]);
+  assert.deepEqual(bodies.flatMap((body, i) => body.response_format ? [i] : []), [2]);
+  assert.deepEqual(bodies[2]!.response_format, { type: "json_object" });
+  assert.ok(bodies.every(body => !Object.hasOwn(body, "local_qwen_output")));
+});
+
+test("OpenCode Go identifies Savalet with an anonymous request nonce only on its own endpoint", async () => {
+  const requests: { url: string; headers: Headers; body: Record<string, unknown> }[] = [];
+  const fetch_impl: typeof fetch = async (url, init) => {
+    requests.push({ url: String(url), headers: new Headers(init?.headers), body: JSON.parse(String(init?.body)) });
+    return Response.json({ choices: [{ message: { content: "ok" } }] });
+  };
+  const baseUrl = "https://opencode.ai/inference/go/openai/v1";
+  const target = { protocol: "openai" as const, baseUrl, apiKey: "fake-subscription", model: "catalog-response-id", fetch_impl };
+  assert.equal((await testLlmConnection(target)).ok, true);
+  const gateway = createSingleTargetGateway(target);
+  const signal = new AbortController().signal;
+  for (const current of [signal, signal, new AbortController().signal]) {
+    await gateway.generate(ENVELOPE, budget(), { signal: current });
+  }
+  const tokens = requests.map(({ url, headers, body }) => {
+    assert.equal(url, baseUrl + "/chat/completions");
+    assert.equal(headers.get("user-agent"), "Savalet");
+    assert.equal(headers.get("authorization"), "Bearer fake-subscription");
+    assert.equal(body.model, target.model);
+    const value = headers.get("x-opencode-session");
+    assert.match(value!, /^ses_[0-9a-f]{32}$/);
+    return value;
+  });
+  assert.notEqual(tokens[0], tokens[1]);
+  assert.equal(tokens[1], tokens[2]);
+  assert.notEqual(tokens[1], tokens[3]);
+  for (const baseUrl of ["https://opencode.ai/inference/openai/v1", "https://opencode.ai.example/inference/go/openai/v1",
+    "https://api.deepseek.com", "https://api.moonshot.cn/v1"]) {
+    await testLlmConnection({ ...target, baseUrl });
+    assert.equal(requests.at(-1)!.headers.has("x-opencode-session"), false);
+  }
+});
+
+test("Moonshot fixed-temperature families omit sampling overrides during probes and real requests", async () => {
+  const payloads: Record<string, unknown>[] = [];
+  const fetch_impl: typeof fetch = async (_url, init) => {
+    payloads.push(JSON.parse(String(init?.body)));
+    return Response.json({ choices: [{ message: { content: "ok" } }] });
+  };
+  const api = "https://api.moonshot.cn/v1";
+  const go = "https://opencode.ai/inference/go/openai/v1";
+  for (const [baseUrl, model] of [[api, "kimi-k3"], [api, "kimi-k2.7-code"], [go, "kimi-k3.1-pro"],
+    [api, "kimi-k3.5-test"], [api, "other"], ["https://provider.invalid/v1", "kimi-k3"]]) {
+    const target = { protocol: "openai" as const, baseUrl, model, fetch_impl, capabilities: { reasoning: true } };
+    assert.equal((await testLlmConnection(target)).ok, true);
+    await createSingleTargetGateway(target).generate(ENVELOPE, budget(), { temperature: 0.5, reasoning_effort: "medium" });
+  }
+  assert.deepEqual(payloads.map(p => p.temperature), [...Array(8).fill(undefined), 0, 0.5, 0, 0.5]);
+  assert.deepEqual(payloads.filter((_, i) => i % 2).map(p => p.reasoning_effort),
+    [undefined, undefined, undefined, "medium", "medium", "medium"]);
 });
 
 test("mock gateway records call count and usage without external network", async () => {

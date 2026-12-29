@@ -344,6 +344,7 @@ export interface StartServerOptions extends LoadAppConfigOptions {
   services?: AppServices;
   savalet_logger?: SavaletLogger;
   model_registry?: ModelRegistryStore;
+  embedding_health?: import("./embed-bridge.ts").EmbedBridgeServer["recentHealth"];
   rag_settings?: RagSettingsStore;
 }
 
@@ -396,6 +397,7 @@ export async function createServerFromConfig(
     ...(options.cwd ? { cwd: options.cwd } : {}),
     ...(options.services ? { services: options.services } : {}),
     ...(options.model_registry ? { model_registry: options.model_registry } : {}),
+    ...(options.embedding_health ? { embedding_health: options.embedding_health } : {}),
     ...(options.rag_settings ? { rag_settings: options.rag_settings } : {}),
     savalet_logger: savaletLogger,
     sessions_dir: sessionsDir,

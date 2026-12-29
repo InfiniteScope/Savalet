@@ -672,7 +672,8 @@ export interface PublicLlmModel {
   source: "env_default" | "user";
 }
 
-export interface LlmRoutingConfig {
+export type BackgroundModelSlot = "preference_model_id" | "summary_model_id" | "translation_model_id";
+export interface LlmRoutingConfig extends Partial<Record<BackgroundModelSlot, string | null>> {
   smart_routing_enabled: boolean;
   fast_model_id: string | null;
   main_model_id: string | null;
@@ -711,6 +712,8 @@ export interface PublicRerankConfig {
 }
 
 export interface ModelRegistrySnapshot {
+  background_revision?: string;
+  unavailable_background?: BackgroundModelSlot[];
   providers: PublicModelProvider[];
   llm_models: PublicLlmModel[];
   routing: LlmRoutingConfig;
@@ -849,6 +852,7 @@ export interface EmbeddingTestResult {
 }
 
 export interface EmbeddingIndexStatus {
+  recent_health?: "ok" | "quota" | "missing_key" | "failed";
   updated_at: string;
   applied: boolean | null;
   mode: "disabled" | "hashing" | "bridge";

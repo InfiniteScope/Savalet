@@ -97,6 +97,8 @@ export interface GatewayRequestOptions {
   reasoning_effort?: ReasoningEffort;
   /** Only for bounded extraction on endpoints supporting an explicit opt-out. */
   disable_thinking?: boolean;
+  /** Bounded work on local Ollama Qwen only. Never inferred from prompt text or sent to other models. */
+  local_qwen_output?: "text" | "json_object";
   signal?: AbortSignal;
   /** 传入后启用真实 SSE 流式输出，逐块回调思考过程与正文。 */
   onDelta?: (chunk: GatewayStreamDelta) => void;
@@ -691,6 +693,17 @@ function sanitizeErrorMessage(message: string): string {
     .slice(0, 400);
 }
 
+// A single in-flight request may take several steps. Use a fresh random nonce,
+// never a user, device or local conversation identifier. No disk state.
+const openCodeRequests = new WeakMap<AbortSignal, string>();
+function goRequestNonce(signal?: AbortSignal): string {
+  const current = signal && openCodeRequests.get(signal);
+  if (current) return current;
+  const nonce = "ses_" + crypto.randomUUID().replaceAll("-", "");
+  if (signal) openCodeRequests.set(signal, nonce);
+  return nonce;
+}
+
 function resolveChatCompletionsUrl(baseUrl: string): string {
   if (typeof baseUrl !== "string" || baseUrl.trim().length === 0) {
     throw new LlmGatewayError("CONFIG_ERROR", "OpenAI-compatible baseUrl 不能为空");
@@ -1106,19 +1119,30 @@ export class OpenAiCompatibleGateway implements LlmGateway {
       requestBody.stream_options = { include_usage: true };
     }
     const effort = options.reasoning_effort;
-    if (options.disable_thinking && new URL(this.endpoint).origin === "https://api.deepseek.com") {
+    const endpoint = new URL(this.endpoint);
+    const go = endpoint.origin === "https://opencode.ai" &&
+      endpoint.pathname === "/inference/go/openai/v1/chat/completions";
+    const kimi = (endpoint.origin === "https://api.moonshot.cn" || go) &&
+      /^(?:moonshotai\/)?kimi-k[23](?:[.-]|$)/i.test(model);
+    const kimi2 = kimi && /kimi-k2(?:[.-]|$)/i.test(model);
+    if (options.disable_thinking && endpoint.origin === "https://api.deepseek.com") {
       requestBody.thinking = { type: "disabled" };
-    } else if (options.disable_thinking && /^(?:library\/)?qwen3(?::|$)/i.test(model) &&
-        /^(?:localhost|127\.0\.0\.1|\[::1\])$/.test(new URL(this.endpoint).hostname)) {
+    } else if ((options.disable_thinking || options.local_qwen_output) && (!effort || effort === "auto") &&
+        !options.tools?.length && !options.images?.length &&
+        /^(?:library\/)?qwen3(?:\.5)?(?::[\w.-]+)?$/i.test(model) && !/(?:^|[-:._])cloud(?:$|[-:._])/i.test(model) &&
+        /^(?:localhost|127\.0\.0\.1|\[::1\])$/.test(endpoint.hostname)) {
       // Local Ollama can consume the entire extraction budget on reasoning
       // before it starts the JSON. A prompt suffix alone isn't sufficient.
       requestBody.reasoning_effort = "none";
-      requestBody.response_format = { type: "json_object" };
-    } else if (effort && effort !== "auto" && this.config.model_capabilities?.[model]?.reasoning === true) {
-      requestBody.reasoning_effort = effort;
+      if (options.local_qwen_output === "json_object") requestBody.response_format = { type: "json_object" };
+    } else if (!kimi2 && effort && effort !== "auto" && this.config.model_capabilities?.[model]?.reasoning === true) {
+      if (!(kimi && effort === "medium" && /kimi-k3(?:\.1)?(?:-|$)/i.test(model))) {
+        requestBody.reasoning_effort = effort;
+      }
     }
     const temperature = options.temperature ?? this.config.temperature;
-    if (typeof temperature === "number" && Number.isFinite(temperature)) {
+    // Moonshot K2/K3 fix sampling parameters. A generic temperature (including probe = 0) can be rejected.
+    if (!kimi && typeof temperature === "number" && Number.isFinite(temperature)) {
       requestBody.temperature = temperature;
     }
     const toolCodec = createToolNameCodec(options.tools);
@@ -1160,6 +1184,10 @@ export class OpenAiCompatibleGateway implements LlmGateway {
       for (const [key, value] of Object.entries(this.config.extra_headers)) {
         if (typeof value === "string") headers[key] = value;
       }
+    }
+    if (go) {
+      headers["user-agent"] = "Savalet";
+      headers["x-opencode-session"] = goRequestNonce(options.signal);
     }
 
     const budgetTimeout = Math.max(1, Math.floor(budget.timeout_ms));
