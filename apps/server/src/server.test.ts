@@ -2475,9 +2475,8 @@ test("admin catalog and document endpoints filter paths and support keyword pagi
 
 test("two manual profile forms with the same title return one creation and a readable conflict", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "savalet-manual-profile-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const profile = createUserProfileService({ storage_path: join(dir, "profile.json") });
-  const { base } = await startServer(t, { profile });
+  const { base } = await startServer(t, { notesRoot: dir, profile });
   const headers = { Authorization: `Bearer ${OWNER_TOKEN}` };
   const responses = await Promise.all(["a", "b"].map(suffix => postJson(base, "/api/admin/profile", {
     key: "explicit_" + suffix.repeat(16), scope: "global", category: "constraint",
@@ -3414,7 +3413,6 @@ test("profile reads return during synthesis and automatic triggers respect the s
   t.after(() => release.resolve());
   let calls = 0;
   const tmpDir = mkdtempSync(join(tmpdir(), "savalet-profile-read-"));
-  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
   const profile = createUserProfileService({ storage_path: join(tmpDir, "profile.json") });
   profile.synthesizeFromKnowledge = async () => {
     calls += 1;
@@ -3422,7 +3420,7 @@ test("profile reads return during synthesis and automatic triggers respect the s
     await release.promise;
     return [];
   };
-  const { base } = await startServer(t, { ipc, profile, harnessSettings: settings });
+  const { base } = await startServer(t, { notesRoot: tmpDir, ipc, profile, harnessSettings: settings });
   const headers = { Authorization: `Bearer ${OWNER_TOKEN}` };
   const profileUrl = base + "/api/admin/profile";
   const getProfile = () => fetch(profileUrl, { headers, signal: AbortSignal.timeout(2000) });
@@ -3447,7 +3445,6 @@ test("profile reads return during synthesis and automatic triggers respect the s
 
 test("Wave 2B: admin profile CRUD (keyless POST, PATCH, restore, purge DELETE, prompt_budget), sliceDocument synthesis, read_only profile injection & guest isolation", async (t) => {
   const tmpDir = mkdtempSync(join(tmpdir(), "savalet-server-prof-v2-"));
-  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
 
   const realProfile = createUserProfileService({
     storage_path: join(tmpDir, "user-profile.json"),
@@ -3512,6 +3509,7 @@ test("Wave 2B: admin profile CRUD (keyless POST, PATCH, restore, purge DELETE, p
   });
 
   const { base } = await startServer(t, {
+    notesRoot: tmpDir,
     ipc: spyIpc,
     llm,
     profile: realProfile,
@@ -3668,10 +3666,10 @@ test("Wave 2B: admin profile CRUD (keyless POST, PATCH, restore, purge DELETE, p
 
 test("chat learns across sessions without reading opted-out or read-only exchanges back into profile drafts", async t => {
   const tmpDir = mkdtempSync(join(tmpdir(), "savalet-chat-learning-"));
-  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
   const profile = createUserProfileService({ storage_path: join(tmpDir, "profile.json") });
   const settings = createHarnessSettingsStore();
-  const { base } = await startServer(t, { profile, harnessSettings: settings });
+  // Let startServer drain background synthesis before removing the profile directory.
+  const { base } = await startServer(t, { notesRoot: tmpDir, profile, harnessSettings: settings });
   const headers = { Authorization: "Bearer " + OWNER_TOKEN };
   const ask = async (session_id: string, message: string, readOnly = false) => {
     const res = await postJson(base, "/api/chat", { message, session_id,
