@@ -33,6 +33,18 @@ function fixture(t: TestContext) {
   return { file, start, initial };
 }
 
+test("object identities survive a restart as digests only and follow the source grant", t => {
+  const {start, file, initial} = fixture(t);
+  const objectDigest = historyDigest("private draft");
+  const save = (hash: string) => start().save("codex", epoch,
+    {...cursor, behavior:[{...vote, objectDigest:hash}]}, initial);
+  save(objectDigest);
+  assert.equal(start().load("codex", epoch, initial).behavior?.[0]?.objectDigest, objectDigest);
+  assert.equal(start().load("codex", epoch, {...initial, revoked:new Set([vote.chat])}).behavior?.length ?? 0, 0);
+  save("private draft");
+  assert.doesNotMatch(readFileSync(file, "utf8"), /private draft/);
+});
+
 test("a pending vector ticket cannot outlive the original turn, source grant or model binding", t => {
   const { start, file, initial } = fixture(t);
   const pendingBehavior = [{id:proof,at:now}];

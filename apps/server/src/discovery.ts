@@ -9,7 +9,8 @@ import { BLOG_FEEDS, fetchArxivAbstract, fetchArxivFeed, fetchBlogDocument, html
 import type { LlmGateway } from "@savalet/llm-gateway";
 import { redactText } from "@savalet/policy-core";
 import { confirmedInterestTopics } from "@savalet/profile-user";
-import { discoveryFeedOnly, discoveryGroup, discoveryTopicMatcher, topicKey, topicLabel, translationTitle } from "@savalet/contracts/discovery";
+import { followUps, unavailableTracking, type Tracking } from "./discovery-tracking.ts";
+import { discoveryFeedOnly, discoveryGroup, discoveryTopicMatcher, rankDiscovery, topicKey, topicLabel, translationTitle } from "@savalet/contracts/discovery";
 
 // 只在本地对显式订阅做排序。只接受可从原话复现的已确认兴趣或手动条目。
 export function interestWeights(profile: UserProfileEntry[], now = Date.now()): Map<string, number> {
@@ -207,6 +208,8 @@ interface Store {
   translation_mode?: DiscoveryState["translation_mode"];
   sources?: DiscoverySource[];
   show_suggestions?: boolean;
+  use_feedback?: boolean;
+  tracking_workspace?: string | null;
   blogs?: boolean;
   unavailable_sources?: string[];
   topics: string[];
@@ -255,6 +258,10 @@ export class Discovery {
         ? (p.blog.source === "hackernews" ? discussion(p.blog.discussion_url) : !p.blog.discussion_url)
           && !!p.blog.url && blogUrl(p.blog.source, p.blog.url) === p.blog.url && /^[a-z]+-[0-9a-f]{16}$/.test(p.id)
         : /^\d{4}\.\d{4,5}$/.test(p.id));
+      // Only source fields survive a reload. A stale or imported digest
+      // must never supply note matches or ranking signals after revocation.
+      raw.items = raw.items.map(({ id, title, authors, summary, published, translation, blog }: DiscoveryPaper) =>
+        ({ id, title, authors, summary, published, ...(translation && { translation }), ...(blog && { blog }) }));
       this.state = raw;
       const checked = Date.parse(this.state.checked_at ?? "");
       if (Number.isFinite(checked)) for (const id of this.sources) this.lastFetch.set(id, checked);
@@ -277,7 +284,11 @@ export class Discovery {
     return this.state.translation_mode === "llm" ? "llm" : "local";
   }
 
-  view(interests = new Map<string, number>()): DiscoveryState {
+  get trackingWorkspace() {
+    return typeof this.state.tracking_workspace === "string" ? this.state.tracking_workspace : null;
+  }
+
+  view(interests = new Map<string, number>(), trail?: Tracking): DiscoveryState {
     const show_suggestions = this.shouldUseInterests();
     const suggestions = show_suggestions ? orderedTopics(interests) : [];
     const sources = this.sources;
@@ -290,31 +301,24 @@ export class Discovery {
       name, matches: discoveryTopicMatcher(name),
       interest: Math.max(0, ...name.split("|").map(part => byName.get(topicKey(part)) ?? 0)),
     }));
-    // 收藏、隐藏只影响本机排序，不改写偏好和订阅。
-    const terms = (title: string) => new Set(title.toLowerCase().match(/[a-z]{5,}/g) ?? []);
-    const weights = new Map<string, number>();
-    for (const paper of items) {
-      if (!marks[paper.id]) continue;
-      for (const term of terms(paper.title)) {
-        weights.set(term, (weights.get(term) ?? 0) + (marks[paper.id] === "saved" ? 1 : -1));
-      }
-    }
-    const ranked = items.map(paper => {
-      const title = paper.title.normalize("NFKC").toLowerCase();
-      const text = title + " " + paper.summary.normalize("NFKC").toLowerCase();
+    const use_feedback = this.state.use_feedback !== false;
+    const tracking_workspace = this.trackingWorkspace;
+    const tracking = tracking_workspace
+      ? (trail?.scope === tracking_workspace ? trail : unavailableTracking(tracking_workspace)) : undefined;
+    const matchNote = tracking?.notes.length ? followUps(tracking.notes, items) : undefined;
+    const entries = items.filter(p => marks[p.id] || sources.includes(p.blog?.source ?? "arxiv")).map(paper => {
+      const text = (paper.title + " " + paper.summary).normalize("NFKC").toLowerCase();
       const hits = subscriptions.filter(t => t.matches(text));
-      const affinity = [...terms(title)].reduce((score, w) => score + (weights.get(w) ?? 0), 0);
       const interest = Math.max(0, ...hits.map(t => t.interest));
-      const score = interest + hits.length * 3 + hits.filter(t => t.matches(title)).length * 2 + Math.max(-2, Math.min(2, affinity));
-      return { ...paper, matches: hits.map(t => t.name), score, mark: marks[paper.id] ?? "none" as const };
-    }).filter(p => sources.includes(p.blog?.source ?? "arxiv") || p.mark !== "none")
-      .sort((a, b) => b.score - a.score || b.published.localeCompare(a.published) || b.id.localeCompare(a.id));
-    const recommended = ranked.filter(p => !topics.length || p.matches.length || p.mark !== "none");
-    const other = ranked.filter(p => topics.length && !p.matches.length && p.mark === "none").map(({ score, ...p }) => p);
+      const follow_up = matchNote?.(paper);
+      return { ...paper, matches: hits.map(t => t.name), mark: marks[paper.id] ?? "none" as const,
+        ...(interest && { interest }), ...(follow_up && { follow_up }) };
+    });
+    const { papers, other } = rankDiscovery(entries, topics, use_feedback);
     return { topics, daily, checked_at, suggestions, translation_mode: this.translationMode, issue: this.config.enabled ? issue : "disabled",
       configured: !!this.state.sources || topics.length > 0, sources, source_options: sourceOptions, show_suggestions, other,
       blogs: sources.some(s => s !== "arxiv"), unavailable_sources: this.state.unavailable_sources ?? [],
-      papers: recommended.map(({ score, ...paper }) => paper) };
+      papers, tracking_workspace, tracking: tracking?.summary, use_feedback };
   }
 
   summary() {
@@ -340,6 +344,9 @@ export class Discovery {
       if (terms.some(t => !t.split("|").some(part => part.trim()))) return false;
       const topics = [...new Map(terms.map(t => [topicKey(t), t])).values()];
       if (input.blogs !== undefined && typeof input.blogs !== "boolean") return false;
+      if (input.use_feedback !== undefined && typeof input.use_feedback !== "boolean") return false;
+      if (input.tracking_workspace != null && (typeof input.tracking_workspace !== "string" ||
+          !input.tracking_workspace.trim() || input.tracking_workspace.length > 256)) return false;
       if (input.show_suggestions !== undefined && typeof input.show_suggestions !== "boolean") return false;
       if (input.sources !== undefined && (!Array.isArray(input.sources) || input.sources.length > sourceOptions.length ||
           !input.sources.every(validSource))) return false;
@@ -353,6 +360,8 @@ export class Discovery {
         sourceOptions.some(s => s.name === name && sources.includes(s.id)));
       this.commit({ ...this.state, topics, daily: input.daily, sources, added: [], unavailable_sources,
         blogs: sources.some(s => s !== "arxiv"), show_suggestions: input.show_suggestions ?? this.state.show_suggestions,
+        use_feedback: input.use_feedback ?? this.state.use_feedback,
+        tracking_workspace: input.tracking_workspace === undefined ? this.trackingWorkspace : input.tracking_workspace,
         issue: sources.includes("arxiv") ? this.state.issue : null,
         checked_at: addedSource || !sources.length ? null : this.state.checked_at });
       this.start();

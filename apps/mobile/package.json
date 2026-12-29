@@ -1,0 +1,9 @@
+{
+  "name": "@savalet/mobile",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "scripts": {
+    "test": "node ../../scripts/run-check.mjs node --test tests/library.test.mjs"
+  }
+}

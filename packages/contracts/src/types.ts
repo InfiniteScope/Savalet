@@ -800,11 +800,23 @@ export type DiscoveryMark = "saved" | "hidden" | "none";
 export type DiscoveryTranslationMode = "local" | "llm";
 export type DiscoveryAction =
   | { action: "translation_mode"; mode: DiscoveryTranslationMode }
-  | { action: "settings"; topics: string[]; daily: boolean; blogs?: boolean; sources?: DiscoverySource[]; show_suggestions?: boolean }
+  | { action: "settings"; topics: string[]; daily: boolean; blogs?: boolean; sources?: DiscoverySource[]; show_suggestions?: boolean;
+      use_feedback?: boolean; tracking_workspace?: string | null }
   | { action: "refresh" }
   | { action: "mark"; id: string; mark: DiscoveryMark };
-export type DiscoveryEntry = DiscoveryPaper & { matches: string[]; mark: DiscoveryMark };
+export type DiscoveryEntry = DiscoveryPaper & {
+  matches: string[];
+  mark: DiscoveryMark;
+  interest?: number;
+  feedback?: "saved" | "hidden";
+  follow_up?: { title: string; date: string };
+};
 export interface DiscoveryState {
+  interests_unavailable?: boolean;
+  use_feedback?: boolean;
+  tracking_workspace?: string | null;
+  tracking_options?: { id: string; name: string }[];
+  tracking?: { status: "ready" | "frozen" | "unavailable"; checked: number; truncated?: boolean };
   translation_mode?: DiscoveryTranslationMode;
   sources: DiscoverySource[];
   source_options: { id: DiscoverySource; name: string }[];

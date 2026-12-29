@@ -1,0 +1,14 @@
+{
+  "name": "@savalet/mobile-peer",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "scripts": {
+    "test": "node ../../scripts/run-check.mjs node --test tests/peer.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "typescript": "^7.0.2"
+  }
+}

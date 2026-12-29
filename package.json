@@ -14,6 +14,7 @@
   },
   "scripts": {
     "start": "node scripts/start-local.mjs",
+    "mobile:alpha": "node apps/mobile-peer/server.ts --memory",
     "build:web": "pnpm --filter @savalet/app-web-console build",
     "package:unix": "node scripts/desktop/package-unix.mjs",
     "package:mac:local": "node scripts/desktop/package-unix.mjs --local",

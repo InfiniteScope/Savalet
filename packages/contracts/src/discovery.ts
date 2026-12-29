@@ -1,4 +1,4 @@
-import type { DiscoverySource } from "./types.ts";
+import type { DiscoveryEntry, DiscoverySource } from "./types.ts";
 
 // Source IDs are stable local settings. A category is a view, never an opt-in.
 export function discoveryGroup(source: DiscoverySource) {
@@ -65,6 +65,73 @@ export function discoveryTopicMatcher(topic: string) {
 
 export function matchesDiscoveryTopic(lowercaseText: string, topic: string) {
   return discoveryTopicMatcher(topic)(lowercaseText);
+}
+
+const commonWords = new Set(("the and for from that with this into using how new are can show about " +
+  "what why through based over via study notes research guide update version introduction").split(" "));
+const commonPairs = new Set(["研究", "分析", "基于", "方法", "笔记", "介绍", "应用", "实现", "教程", "更新", "指南", "实践"]);
+
+// Title features only. Preserve short technical names (SQL, RAG) and use
+// overlapping Han pairs so the matcher also works without a segmenter.
+export function discoveryTerms(title: string) {
+  const terms = new Set<string>();
+  for (const part of title.slice(0, 320).normalize("NFKC").toLowerCase().match(/\p{Script=Han}{2,}|[a-z][a-z0-9]{2,}/gu) ?? []) {
+    if (/^[a-z]/.test(part)) {
+      if (!commonWords.has(part)) terms.add(part);
+    } else {
+      const characters = Array.from(part);
+      for (let i = 1; i < characters.length && terms.size < 48; i++) {
+        const pair = characters[i - 1]! + characters[i]!;
+        if (!commonPairs.has(pair)) terms.add(pair);
+      }
+    }
+    if (terms.size >= 48) break;
+  }
+  return terms;
+}
+
+// Shared by the service and the local digest after its small mark receipt.
+// The title index is built only when at least one explicit signal exists.
+export function rankDiscovery(entries: DiscoveryEntry[], topics: string[], useFeedback: boolean) {
+  const matchers = new Map(topics.map(name => [name, discoveryTopicMatcher(name)]));
+  const terms = new Map<string, Set<string>>();
+  const frequency = new Map<string, number>();
+  const votes = new Map<string, number>();
+  if (useFeedback && entries.some(p => p.mark !== "none")) {
+    for (const p of entries) {
+      const words = discoveryTerms(p.title);
+      terms.set(p.id, words);
+      for (const word of words) {
+        frequency.set(word, (frequency.get(word) ?? 0) + 1);
+        if (p.mark !== "none") votes.set(word, (votes.get(word) ?? 0) + (p.mark === "saved" ? 1 : -1));
+      }
+    }
+  }
+  const ranked = entries.map(({ feedback: _previous, ...entry }) => {
+    const title = entry.title.normalize("NFKC").toLowerCase();
+    const titleHits = entry.matches.filter(name => matchers.get(name)?.(title)).length;
+    let affinity = 0;
+    const words = terms.get(entry.id);
+    if (words && entry.mark === "none") {
+      for (const word of words) {
+        const count = votes.get(word);
+        if (!count) continue;
+        const rarity = Math.log((entries.length + 1) / (frequency.get(word)! + 1));
+        affinity += Math.sign(count) * Math.log2(1 + Math.abs(count)) * rarity;
+      }
+      affinity = Math.max(-2, Math.min(2, affinity / Math.sqrt(1 + words.size)));
+    }
+    const paper: DiscoveryEntry = entry;
+    if (affinity) paper.feedback = affinity > 0 ? "saved" : "hidden";
+    const score = (entry.interest ?? 0) + entry.matches.length * 3 + titleHits * 2 + (entry.follow_up ? 2 : 0) + affinity;
+    return { paper, score };
+  }).sort((a, b) => b.score - a.score || b.paper.published.localeCompare(a.paper.published) || b.paper.id.localeCompare(a.paper.id));
+  const papers: DiscoveryEntry[] = [], other: DiscoveryEntry[] = [];
+  for (const { paper } of ranked) {
+    if (topics.length && !paper.matches.length && !paper.follow_up && paper.mark === "none") other.push(paper);
+    else papers.push(paper);
+  }
+  return { papers, other };
 }
 
 /** Preserve community labels such as "Show HN" outside the translated sentence. */

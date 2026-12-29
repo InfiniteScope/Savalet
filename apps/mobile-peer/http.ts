@@ -1,0 +1,69 @@
+import { readFile } from "node:fs/promises";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { MobileLibrary } from "./library.ts";
+import { PeerError } from "./library.ts";
+
+const MAX_BODY = 1024 * 1024;
+const assets = new Map([
+  ["/index.html", "text/html; charset=utf-8"],
+  ["/app.css", "text/css; charset=utf-8"],
+  ...["app", "library", "i18n", "sw"].map(name => [`/${name}.js`, "text/javascript; charset=utf-8"] as const),
+  ["/icon.svg", "image/svg+xml"], ["/icon-192.png", "image/png"], ["/icon-512.png", "image/png"],
+  ["/manifest.webmanifest", "application/manifest+json"],
+]);
+const routes = new Set(["/api/mobile/pair", "/api/mobile/sync", "/api/mobile/revoke"]);
+
+async function jsonBody(req: IncomingMessage) {
+  if (!/^application\/json(?:;\s*charset=utf-8)?$/i.test(req.headers["content-type"] ?? "")
+    || req.headers["content-encoding"]) throw new PeerError(400, "invalid_request");
+  if (Number(req.headers["content-length"]) > MAX_BODY) throw new PeerError(413, "too_large");
+  let bytes = 0;
+  const chunks: Buffer[] = [];
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    bytes += chunk.length;
+    if (bytes > MAX_BODY) throw new PeerError(413, "too_large");
+    chunks.push(chunk);
+  }
+  try {
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks))) as unknown;
+  } catch {
+    throw new PeerError(400, "invalid_request");
+  }
+}
+
+export function mobileHandler(library: MobileLibrary, origin: () => string) {
+  return async (req: IncomingMessage, res: ServerResponse) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Content-Security-Policy", "default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+    const url = req.url === "/" ? "/index.html" : req.url ?? "";
+    try {
+      const expected = new URL(origin());
+      // Match the externally configured origin exactly. Never infer it from forwarding headers.
+      const { host, origin: source, "sec-fetch-site": site } = req.headers;
+      if (host !== expected.host || (source !== undefined && source !== expected.origin)) throw new PeerError(403, "forbidden");
+      const type = assets.get(url);
+      if (type && req.method === "GET") {
+        const asset = url === "/icon.svg" ? "../../assets/brand/savalet-icon-light.svg" : "../mobile/public" + url;
+        const data = await readFile(new URL(asset, import.meta.url));
+        res.writeHead(200, { "Content-Type": type }).end(data);
+        return;
+      }
+      if (req.method !== "POST" || !routes.has(url)) throw new PeerError(404, "not_found");
+      if (site !== undefined && site !== "same-origin") throw new PeerError(403, "forbidden");
+      const auth = req.headers.authorization;
+      if (url !== "/api/mobile/pair") library.authenticate(auth);
+      const body = await jsonBody(req);
+      // Each privileged transaction rechecks the credential after the async body read.
+      const result = url === "/api/mobile/pair" ? library.pair(body)
+        : url === "/api/mobile/sync" ? library.sync(body, auth) : library.revoke(body, auth);
+      res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(result));
+    } catch (error) {
+      const failure = error instanceof PeerError ? error : new PeerError(503, "unavailable");
+      if (!req.complete) res.setHeader("Connection", "close");
+      res.writeHead(failure.status, { "Content-Type": "application/json" }).end(JSON.stringify({ error: failure.message }));
+    }
+  };
+}

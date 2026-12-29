@@ -14057,6 +14057,18 @@ pre code.syntax-code { font-family: inherit; color: inherit; font-size: inherit;
   border: 1px solid var(--line-subtle); box-shadow: 0 20px 80px #0003; font-size: 14px;
 }
 .discovery-note::backdrop { background: rgba(16, 24, 31, .4); }
+.discover .discover-settings { width: min(780px, 94vw); padding: 0; }
+.discover .discover-settings h2 { padding: 18px 20px 0; }
+.discover-settings .discover-form { border: 0; border-radius: 0; margin: 0; background: inherit; padding-bottom: 0; }
+.discover-settings .discover-settings-actions {
+  position: sticky; bottom: 0; padding: 12px 0; border-top: 1px solid var(--line-subtle); background: var(--bg-stage);
+}
+.discover .discover-settings-actions small { color: var(--ink-secondary); }
+.discover-settings .discover-form label { overflow-wrap: anywhere; }
+.discover .discover-reasons { font-size: 13px; line-height: 1.6; color: var(--accent-teal); overflow-wrap: anywhere; }
+.discover .discover-notice p { flex: 1 1 320px; margin: 0; font-size: 13px; }
+.discover .discover-tabs { row-gap: 0; }
+.discover .discover-tabs button { white-space: nowrap; }
 .discovery-note h2 { font-size: 20px; }
 .discovery-note a { display: block; margin: 10px 0 14px; color: var(--accent-teal); overflow-wrap: anywhere; }
 .discovery-note footer { justify-content: flex-end; margin-top: 20px; }

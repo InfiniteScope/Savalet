@@ -45,6 +45,7 @@ function records(entries: unknown, now: number, scope?: BehaviorScope, restoring
     if (!row || typeof row !== "object") continue;
     const { chat, proof, method, sketch, model, at, signature, intent } = row;
     if (row.supportOnly !== undefined && (row.supportOnly !== true || !signature || !intent)) continue;
+    if (row.objectDigest !== undefined && !digest(row.objectDigest)) continue;
     if ((signature !== undefined || intent !== undefined) && (!digest(signature) || !digest(intent))) continue;
     if (![chat, proof, method, sketch, model].every(digest) || !count(at) || at <= now - 30 * day ||
         at > now || scope.revoked.has(chat)) continue;
@@ -62,6 +63,7 @@ function records(entries: unknown, now: number, scope?: BehaviorScope, restoring
     const previous = unique.get(key);
     if (!previous || previous.at > at) unique.set(key, { chat, proof, method, sketch, model, at, generation,
       ...(digest(row.turn) && row.generation === generation && { turn: row.turn }),
+      ...(row.objectDigest && { objectDigest: row.objectDigest }),
       ...(signature && { signature, intent }), ...(row.supportOnly && { supportOnly: true }) });
   }
   return [...unique.values()].sort((a, b) => a.at - b.at);

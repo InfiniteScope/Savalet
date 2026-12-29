@@ -1,6 +1,7 @@
 import type { Evidence, IndexSearchParams, IndexSearchResult, SavaletdClient } from "./types.ts";
 import { exactReference, orderEvidence, searchWithReference } from "./evidence-order.ts";
 import { ipcDenialCode } from "./http-client.ts";
+import { fillGoals, goalLeads, listGoals } from "./evidence-goals.ts";
 import { acronymProbe, contextProbe, planSearch, querySupport, orderBySupport, corroborated, weakCoverage, containsTerm, scanAlternative } from "./query-plan.ts";
 
 export const APPROXIMATE_MATCH_NOTE = "部分结果来自近似拼写。请核对原文中的实际写法，说明差异，不能据此认定对象相同。";
@@ -54,6 +55,7 @@ export function selectCoverage(query: string, ordered: readonly Evidence[], limi
   if (limit <= 0 || !ordered.length) return [];
   if (limit === 1 || exactReference(query)) return ordered.slice(0, limit);
   const names = targets(query);
+  const leads = goalLeads(listGoals(query), ordered);
   const multi = broad.test(query) || names.length > 1;
   const keys = multi ? [...new Set([...names, ...terms(query)])] : names;
   const counts = new Map<string, number>();
@@ -73,7 +75,9 @@ export function selectCoverage(query: string, ordered: readonly Evidence[], limi
   const used = new Map<string, Evidence[]>();
   while (pool.length && chosen.length < limit) {
     let pick = 0, best = -Infinity;
-    if (chosen.length) {
+    const priority = pool.findIndex(row => leads.has(row.hit));
+    if (priority >= 0) pick = priority;
+    else if (chosen.length) {
       for (const [i, row] of pool.entries()) {
         const prior = used.get(row.id) ?? [];
         const overlap = prior.some(h => overlaps(h, row.hit));
@@ -97,12 +101,12 @@ export function selectCoverage(query: string, ordered: readonly Evidence[], limi
   return chosen;
 }
 
-/** At most one local lexical follow-up, retaining the original partition and visibility. */
+/** One lexical repair for ordinary questions, at most one per explicit list item. */
 export async function searchForCoverage(ipc: Pick<SavaletdClient, "searchIndex">, params: IndexSearchParams,
   literal = exactReference(params.query), lexicalTopK = params.top_k, allowRepair: () => boolean = () => true,
   onApproximate?: () => void): Promise<IndexSearchResult> {
   const result = await searchWithReference(ipc, params, literal, lexicalTopK);
-  if (literal || params.source_path || params.mode === "vector" || !Array.isArray(result.hits)) return result;
+  if (literal || params.source_path !== undefined || params.mode === "vector" || !Array.isArray(result.hits)) return result;
   const visible = (hit: Evidence) => hit && !!hit.doc_id && !!hit.evidence_id && typeof hit.title === "string" && !!hit.locator &&
     typeof hit.text === "string" && hit.source_type !== "web" &&
     params.visible_scopes.includes(hit.visibility) && (!params.workspace_id || hit.locator?.workspace_id === params.workspace_id);
@@ -110,6 +114,10 @@ export async function searchForCoverage(ipc: Pick<SavaletdClient, "searchIndex">
   // Do not treat a rejected page as a miss. The caller validates the original
   // response and remains responsible for its final visibility check.
   if (pool.length !== result.hits.length) return result;
+  const goals = listGoals(params.query);
+  if (goals.length && allowRepair()) {
+    return { ...result, hits: await fillGoals(goals, ipc, params, pool, visible, allowRepair) };
+  }
   const plan = planSearch(params.query, pool);
   const rows = pool.map(hit => querySupport(plan, hit));
   const baseline = { ...result, hits: orderBySupport(plan, rows) };

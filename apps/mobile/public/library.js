@@ -1,0 +1,136 @@
+// Local records use a device-generated ID. A confirmed upload permanently binds
+// that record to one library, even when the server's acknowledgement is lost.
+export const PAGE_SIZE = 20;
+export const MAX_TEXT = 8192;
+const validId = value => typeof value === "string" && /^[\w-]{1,80}$/.test(value);
+
+export function noteFrom(text) {
+  const note = { id: crypto.randomUUID(), text: text.trim(), createdAt: new Date().toISOString(), local: true };
+  if (!validNote(note)) throw Error("invalidNote");
+  return note;
+}
+
+function validNote(note) {
+  return validId(note?.id) && typeof note.text === "string" && note.text.trim().length > 0
+    && note.text.length <= MAX_TEXT && !/[\0\ud800-\udfff]/u.test(note.text)
+    && typeof note.createdAt === "string" && note.createdAt.length === 24
+    && Number.isFinite(Date.parse(note.createdAt)) && new Date(note.createdAt).toISOString() === note.createdAt;
+}
+
+export function paired(result, deviceName) {
+  if (!validId(result?.libraryId) || !validId(result.deviceId) || result.scope !== "mobile-demo"
+    || typeof result.token !== "string" || !/^[\w-]{43}$/.test(result.token)) throw Error("protocol");
+  return { libraryId: result.libraryId, deviceId: result.deviceId, token: result.token, deviceName, cursor: 0 };
+}
+
+export function matches(note, query) {
+  const text = note.text.normalize("NFKC").toLowerCase();
+  return query.trim().normalize("NFKC").toLowerCase().split(/\s+/).every(word => text.includes(word));
+}
+
+export function canSend(note, peer) {
+  return !!peer && !!note?.local && !note.sent && (!note.libraryId || note.libraryId === peer.libraryId);
+}
+
+export function checkPeer(state, expected) {
+  if (!state.peer || state.peer.deviceId !== expected?.deviceId || state.peer.libraryId !== expected.libraryId
+    || state.peer.token !== expected.token || state.peer.cursor !== expected.cursor) throw Error("changed");
+}
+
+export function forget(state) {
+  for (const [id, note] of state.notes) if (!note.local) state.notes.delete(id);
+  state.peer = null;
+}
+
+export function prepare(state, expected, ids) {
+  checkPeer(state, expected);
+  if (ids.length > PAGE_SIZE || new Set(ids).size !== ids.length) throw Error("changed");
+  return ids.map(id => {
+    const note = state.notes.get(id);
+    if (!canSend(note, expected)) throw Error("changed");
+    state.notes.set(id, { ...note, libraryId: expected.libraryId });
+    return { id, text: note.text, createdAt: note.createdAt };
+  });
+}
+
+// Changes, acknowledgements and the cursor are committed in one transaction.
+// Never overwrite text for an existing ID or treat a partial response as a receipt.
+export function applyPage(state, expected, sent, page) {
+  checkPeer(state, expected);
+  if (!Array.isArray(page?.changes) || page.changes.length > PAGE_SIZE
+    || typeof page.hasMore !== "boolean" || !Number.isSafeInteger(page.cursor)
+    || page.cursor !== expected.cursor + page.changes.length
+    || page.hasMore && page.changes.length !== PAGE_SIZE) throw Error("protocol");
+  for (const { id } of sent) {
+    const note = state.notes.get(id);
+    if (!note?.local || note.libraryId !== expected.libraryId) throw Error("changed");
+    state.notes.set(id, { ...note, sent: true });
+  }
+  for (const note of page.changes) {
+    if (!validNote(note)) throw Error("protocol");
+    const { id, text, createdAt } = note;
+    const previous = state.notes.get(id);
+    if (previous) {
+      if (previous.libraryId !== expected.libraryId || previous.text !== text
+        || previous.createdAt !== createdAt) throw Error("id_conflict");
+      if (previous.local && !previous.sent) state.notes.set(id, { ...previous, sent: true });
+    } else {
+      state.notes.set(id, { id, text, createdAt, libraryId: expected.libraryId });
+    }
+  }
+  state.peer = { ...expected, cursor: page.cursor, hasMore: page.hasMore, lastSync: new Date().toISOString() };
+}
+
+export function openLibrary() {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open("savalet-mobile-alpha", 1);
+    request.onupgradeneeded = () => {
+      request.result.createObjectStore("notes", { keyPath: "id" });
+      request.result.createObjectStore("settings");
+    };
+    request.onerror = request.onblocked = () => reject(Error("storage"));
+    request.onsuccess = () => {
+      request.result.onversionchange = () => request.result.close();
+      resolve(request.result);
+    };
+  });
+}
+
+// Validate the cached revision inside the transaction. A series of sync pages
+// need not re-read every note, but a write from another tab invalidates the cache.
+// Callers replace changed objects, so a bookmark writes only one record.
+export function transact(db, update, cache) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(["notes", "settings"], update ? "readwrite" : "readonly");
+    const notes = tx.objectStore("notes");
+    const settings = tx.objectStore("settings");
+    const revision = settings.get("revision");
+    const peer = settings.get("peer");
+    let state;
+    tx.oncomplete = () => resolve(state);
+    tx.onabort = () => reject(Error("storage"));
+    peer.onsuccess = () => {
+      if (revision.result && revision.result === cache?.revision) {
+        run(cache.notes);
+      } else {
+        const records = notes.getAll();
+        records.onsuccess = () => run(new Map(records.result.map(note => [note.id, note])));
+      }
+    };
+    function run(previous) {
+      state = { peer: peer.result ?? null, notes: new Map(previous), revision: revision.result };
+      if (!update) return;
+      try {
+        update(state);
+        state.revision = crypto.randomUUID();
+        settings.put(state.revision, "revision");
+        if (state.peer !== peer.result) settings.put(state.peer, "peer");
+        for (const [id, note] of state.notes) if (previous.get(id) !== note) notes.put(note);
+        for (const id of previous.keys()) if (!state.notes.has(id)) notes.delete(id);
+      } catch (error) {
+        tx.abort();
+        reject(error instanceof DOMException ? Error("storage") : error);
+      }
+    }
+  });
+}

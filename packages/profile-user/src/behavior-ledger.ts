@@ -2,7 +2,7 @@ import type { SqliteEmbeddingEndpoint } from "@savalet/contracts";
 import type { ReviewMemory } from "./history-review.ts";
 import type { ProgrammaticCandidate } from "./knowledge-analyzer.ts";
 import { behaviorProof, historyDigest, reviewable, type Observation } from "./history-window.ts";
-import { operation } from "./preference-action.ts";
+import { objectText, operation } from "./preference-action.ts";
 import { condition, quotedVoice, retractsChoice, temporaryChoice } from "./preference-evidence.ts";
 import { situational } from "./preference-frame.ts";
 import { classifyScenarioDomain } from "./domains.ts";
@@ -25,7 +25,9 @@ const valid = (v: Vote, now: number) => !!v && [v.chat,v.proof,v.method,v.model,
   typeof s === "string" && hex.test(s)) && Number.isSafeInteger(v.at) && v.at > now-month && v.at <= now;
 
 export function evidenceModel(endpoint: SqliteEmbeddingEndpoint) {
-  return historyDigest(JSON.stringify(["choice-v5", endpoint.model, endpoint.url, endpoint.dimensions,
+  // Earlier exact votes could not prove that the underlying objects differ.
+  // Rotate just this short-lived ledger, leaving review cursors untouched.
+  return historyDigest(JSON.stringify(["choice-v6", endpoint.model, endpoint.url, endpoint.dimensions,
     ...(endpoint.weights_revision ? [endpoint.weights_revision] : [])]));
 }
 
@@ -36,6 +38,7 @@ export function retainedVotes(votes: ReviewMemory["behavior"], now: number, mode
   if (invalid.length || rows.some(r => r.veto || r.revision !== undefined || retractsChoice(r.sample.user))) return;
   if (!Array.isArray(votes)) return [];
   const kept = votes.slice(-128).filter(v => valid(v, now) && v.model === model &&
+    (v.objectDigest === undefined || typeof v.objectDigest === "string" && hex.test(v.objectDigest)) &&
     (v.signature === undefined && v.intent === undefined ||
       typeof v.signature === "string" && hex.test(v.signature) && typeof v.intent === "string" && hex.test(v.intent)));
   return kept;
@@ -46,6 +49,19 @@ export function retainedVotes(votes: ReviewMemory["behavior"], now: number, mode
 // narrow condition is not an independent choice of how to work.
 const marker = /^(?:先|优先|按|使用|采用|用|依照|保留|附上|只列|只用|不要|避免|每.{0,6}(?:附|加|列|标)|以.{1,12}(?:为|开头|结尾))|\b(?:first|before|instead of|by|using|use|without|include|keep|sort|group|start with|avoid|only)\b/i;
 const scoped = /(?:针对|面向|给(?:你|他|她)|适用|仅限|对于|如果|假如|除非|只在|要求|规定|临时|不得不|指示|(?:换|再)一(?:个|种)|上次|还是|刚刚|那样|这次|那个|同样|原来|试试)|\b(?:for|when|only if|unless|provided|requires?|asked|mandatory|must|again|retry|another|that|this time|previous|same|trial)\b/i;
+// The general intent parser also accepts implied objects ("write it").
+// Here a short verb needs a named subject that can bind *all*
+// witnesses. Never widen these decisions to a bare verb such as "做".
+function routineAction(head: string) {
+  const action = operation(head.toLowerCase());
+  if (action?.index === 0 && action.object && action.word.length >= 2) return { ...action, narrow: false };
+  const direct = /^(写|做|画|拍|读|编|出|列|制|剪|排版|校订|讲解|讲述|演示|介绍|说明|标注|汇编|导出|打印|演奏|录制|format |describe |present |explain |outline |prepare |print )(.{3,48})$/iu.exec(head);
+  if (direct) {
+    const object = objectText(direct[2]!.toLowerCase());
+    if (object.length >= 2) return { word: direct[1]!.trim().toLowerCase(), family: "direct", object, narrow: true };
+  }
+}
+
 export function decision(row: Observation): Stamp | undefined {
   const text = row.sample.user;
   if (!row.datedTurn || !row.time || !standalone(row) || row.qualifier || row.veto || row.fragment || row.adopted ||
@@ -54,11 +70,12 @@ export function decision(row: Observation): Stamp | undefined {
       retractsChoice(text) || /[?？]/u.test(text)) return;
   const match = /^([^，,;；。.!！:：]{3,54})(?:[，,;；。:：]|\.\s+)\s*(.{4,96}?)\s*[。.!！]?$/u.exec(text.trim());
   if (!match) return;
-  const head = match[1]!.trim().replace(/^(?:请你?|可以|帮我|麻烦你?|给我|please\s+)/i,"");
-  const action = operation(head.toLowerCase());
-  if (!action || action.index !== 0 || !action.object || action.word.length < 2) return;
+  const head = match[1]!.trim().replace(/^(?:请你?|可以|帮我|麻烦你?|给我|please\s+){1,3}/i,"");
+  const action = routineAction(head);
+  if (!action) return;
   const choice = match[2]!.replace(/^(?:请你?|麻烦你?|please\s+)/i,"").trim();
-  if (!marker.test(choice) || /(?:我喜欢|偏好|下次|总是|一律|必须|同上|这个|这里|这份|它|指令|密码|\b(?:it|them|always|these|those|prefer|instructions?)\b)/i.test(choice) ||
+  if (!(marker.test(choice) || /^(?:把|将).{1,24}(?:放在|置于|排在|单独列|设为)|^别(?:把|用|删)|^每(?:次|项|行|列)只/u.test(choice)) ||
+      /(?:我喜欢|偏好|下次|总是|一律|必须|同上|这个|这里|这份|它|指令|密码|\b(?:it|them|always|these|those|prefer|instructions?)\b)/i.test(choice) ||
       !reviewable(choice,96)) return;
   const english = !/\p{Script=Han}/u.test(text);
   const label = action.word;
@@ -72,7 +89,8 @@ export function decision(row: Observation): Stamp | undefined {
   // preceding whole segment too, never just the final character.
   if (tail && /^\p{Script=Han}$/u.test(tail) && words.length > 1) tail = words.at(-2)!.segment + tail;
   const subject = tail && /^(?:[a-z]{3,20}|\p{Script=Han}{2,8})$/iu.test(tail) ? tail : undefined;
-  const activity = historyDigest(JSON.stringify([action.family,label,english])).slice(0,24);
+  if (action.narrow && (!subject || /^(?:一个|这个|一下|那种|东西|内容|任务|项目|一些|一次|today|this|that)$/iu.test(subject))) return;
+  const activity = historyDigest(JSON.stringify([action.family,label,english,...(action.narrow ? [subject] : [])])).slice(0,24);
   const procedure = choice.normalize("NFKC").replace(/\s+/g," ").trim();
   const method = activity + historyDigest(procedure).slice(0,24) + historyDigest(subject ?? "").slice(0,16);
   return { method, label, subject: subject ?? "", object: action.object, choice, english };
@@ -141,6 +159,7 @@ export function accumulate(state: Accumulation, endpoint: SqliteEmbeddingEndpoin
     const method = stamp?.method ?? historyDigest("variant|" + proof);
     const source = draftEvidence(row);
     const vote: Vote = { chat: row.session, proof, method, at: row.time, model,
+      ...(stamp && { objectDigest: historyDigest(stamp.object.normalize("NFKC").toLowerCase().replace(/[\s\p{P}]/gu,"")) }),
       ...(source?.generation && source.chat === row.session && source.at === row.time &&
         { turn: source.turn, generation: source.generation }),
       sketch: sketch(vectors[2*i]!), ...(alt && { signature: alt.signature, intent: sketch(vectors[2*i+1]!) }),
@@ -163,7 +182,8 @@ export function accumulate(state: Accumulation, endpoint: SqliteEmbeddingEndpoin
       votes = votes.filter(v => !invalid.has(v));
       state.drafts = state.drafts.filter(d => !supports.get(d)?.some(v => invalid.has(v)));
     }
-    if (votes.some(v => v.proof === proof || v.chat === row.session && same(v))) continue;
+    if (votes.some(v => v.proof === proof || (v.chat === row.session ||
+        !!vote.objectDigest && v.objectDigest === vote.objectDigest) && same(v))) continue;
     const scoped = votes.some(v => distinct(v) && !same(v));
     const witnesses = [vote];
     // A newly authorized backfill can arrive after more recent turns.

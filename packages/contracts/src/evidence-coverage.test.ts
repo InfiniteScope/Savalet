@@ -15,6 +15,62 @@ function hit(id: string, text: string, version = "v1"): Evidence {
     locator:{workspace_id:"team", path:doc+".md", start_line:1,end_line:6},
     source_type:"article",visibility:"ws:team"};
 }
+test("separate list items reserve page slots without another vector call or a broader grant", async () => {
+  const query = "Please answer separately:\n1. coral reef currents\n2. lunar dust samples\n3. glazed pottery";
+  const calls: IndexSearchParams[] = [];
+  const output = await searchForCoverage({async searchIndex(request) {
+    calls.push(request);
+    if (request.mode === "hybrid") return { hits: [hit("a", "coral reef currents"),hit("d", "More coral reef currents")] };
+    if (request.query.includes("lunar")) return { hits: [hit("b", "Lunar dust samples")] };
+    return { hits: [hit("c", "glazed pottery")] };
+  }}, {...params, query, top_k: 6});
+  assert.deepEqual(calls.map(p => p.mode), ["hybrid", "lexical", "lexical"]);
+  for (const request of calls) {
+    assert.deepEqual(request.visible_scopes, params.visible_scopes);
+    assert.equal(request.workspace_id, params.workspace_id);
+    assert.equal(request.max_chunks_per_doc, params.max_chunks_per_doc);
+  }
+  assert.deepEqual(selectCoverage(query, output.hits, 3).map(h => h.doc_id), ["a", "b", "c"]);
+});
+
+test("list recovery does not reinterpret shared restrictions or turn a denial into an empty result", async () => {
+  const query = "- river ecology\n- harbour lighting";
+  const denial = new IpcClientError("SCOPE_FORBIDDEN","denied");
+  const searchIndex = async (p: IndexSearchParams) => {
+    if (p.query === "harbour lighting") throw denial;
+    return { hits:[hit("a","river ecology")] };
+  };
+  await assert.rejects(searchForCoverage({ searchIndex }, {...params,query}), denial);
+  for (const q of ["Only in Athens:\n" + query,"城市规划\n" + query,"- notes.md\n- harbour lighting"]) {
+    await searchForCoverage({ searchIndex }, {...params,query:q});
+  }
+  for (const p of [{...params,query,source_path:"a.md"}, {...params,query,mode:"vector" as const}]) {
+    await searchForCoverage({searchIndex}, p);
+  }
+  const mixed = await searchForCoverage({async searchIndex(p) {
+    if (p.mode !== "lexical") return {hits:[]};
+    return { hits:[hit("a","river ecology"),{...hit("b","harbour lighting"),visibility:"ws:hidden"}] };
+  }}, {...params,query});
+  assert.deepEqual(mixed.hits, []);
+});
+
+test("a title shared by every chapter cannot stand in for the second passage", async () => {
+  const intro = { ...hit("guide-1", "The coastal trail and its access routes."), title: "Cycling routes" };
+  const route = { ...hit("guide-2", "Cycling routes and distances."),title:intro.title };
+  const result = await searchForCoverage({async searchIndex(p) {
+    return { hits: p.query === "cycling routes" ? [route] : [intro] };
+  }}, {...params, query:"1. coastal trail\n2. cycling routes"});
+  assert.deepEqual(result.hits, [intro, route]);
+});
+
+test("retrieval frames do not erase a literal, a year or the name of a collection", () => {
+  const plan = planSearch("From my saved notes, how did the AX-8 tide gauge change in 2024?", []);
+  assert.deepEqual(plan.pins, ["ax-8","2024"]);
+  assert.ok(plan.terms.includes("gauge") && !plan.terms.includes("saved"));
+  assert.ok(planSearch('请查找我收藏的资料里「远航记录」的气压变化',[]).pins.includes("远航记录"));
+  assert.ok(planSearch("从我的气候资料中查气压变化",[]).terms.includes("气候"));
+});
+
 test("the lead and explicit references survive; overlapping chunks cannot crowd out a missing source", () => {
   assert.equal(searchCandidateCount("filter spindle head", 5, "hybrid"), 10);
   assert.equal(searchCandidateCount("filter spindle head", 5, "vector"), 5);

@@ -26,7 +26,7 @@ export interface ReviewMemory {
   // No transcripts, excerpts, model responses or source paths.
   pendingBehavior?: Array<{ id: string; at: number }>;
   behavior?: Array<{ chat: string; proof: string; method: string; model: string; sketch: string; at: number;
-    signature?: string; intent?: string; turn?: string; generation?: string; supportOnly?: true }>;
+    signature?: string; intent?: string; objectDigest?: string; turn?: string; generation?: string; supportOnly?: true }>;
   seen: string[];
   observations: { slot: string; value: string; chat: string; proof: string; at: number }[];
 }

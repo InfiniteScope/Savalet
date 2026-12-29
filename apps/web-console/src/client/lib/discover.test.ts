@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
 import type { DiscoveryEntry, DiscoveryState } from "@savalet/contracts";
-import { availableSuggestions, deviceTranslate, initialFilters, inputTopics, readingList } from "./discover.ts";
+import { applyDiscoveryMark, availableSuggestions, deviceTranslate, initialFilters, inputTopics, readingList } from "./discover.ts";
 
 const entry: DiscoveryEntry = {
   id: "2612.01000", authors: ["Ada Lovelace"], published: "2026-11-01", title: "SQL for beginners",
@@ -59,6 +59,39 @@ test("Chinese source filters intersect topics, keep publisher links and deduplic
   assert.deepEqual(list("hackernews"), ["related"]);
   blog.mark = "hidden";
   assert.deepEqual(list(""), [entry.id, "journal", "community"]);
+});
+
+test("explore alternates sources, separates follow-ups, and respects marks and explicit sorting", () => {
+  const update: DiscoveryEntry = { ...entry, id: "new", matches: [], follow_up: { title: "SQL planner", date: "2025-01-01" } };
+  const outside = { ...entry, id: "outside", matches: [], title: "Outside" };
+  const digest = { ...state, papers: [...state.papers, update],
+    other: [outside, { ...outside, id: "second" }, state.other[0]!] };
+  const list = (filters: Partial<typeof initialFilters>) => readingList(digest, { ...initialFilters, ...filters }, new Map());
+  const view = list({ tab: "explore" });
+  assert.equal(view.counts.updates, 1);
+  assert.equal(view.counts.recommended, 2);
+  assert.deepEqual(view.items.map(x => x.id), [outside.id, "post", "second"]);
+  assert.equal(list({ tab: "explore", newest: true }).items[0]!.id, "post");
+  assert.deepEqual(list({ tab: "updates" }).items, [update]);
+  assert.equal(list({ tab: "updates", topic: "SQL" }).items.length, 0);
+  const saved = applyDiscoveryMark(digest, update.id, "saved");
+  assert.equal(readingList(saved, initialFilters, new Map()).counts.updates, 0);
+  assert.equal(readingList(applyDiscoveryMark(saved, update.id, "none"), initialFilters, new Map()).counts.updates, 1);
+});
+
+test("discovery mark receipts re-rank locally and do not reintroduce an unsubscribed item", () => {
+  const draft: DiscoveryState = { ...state, topics: [], other: [], papers: [
+    { ...entry, matches: [], title: "RAG and SQL" },
+    { ...entry, matches: [], title: "RAG guides", id: "low" },
+    { ...entry, matches: [], title: "Orchids", id: "top" },
+  ] };
+  const saved = applyDiscoveryMark(draft, entry.id, "saved");
+  const rows = (data: DiscoveryState) => readingList(data, initialFilters, new Map()).items;
+  assert.equal(rows(saved)[0]!.id, "low");
+  assert.equal(rows(saved)[0]!.feedback, "saved");
+  assert.equal(rows(applyDiscoveryMark({ ...saved, use_feedback: false }, entry.id, "saved"))[0]!.id, "top");
+  assert.equal(rows(applyDiscoveryMark(saved, entry.id, "none"))[0]!.id, "top");
+  assert.ok(!applyDiscoveryMark({ ...saved, sources: [] }, entry.id, "none").papers.some(p => p.id === entry.id));
 });
 
 test("search uses only the selected translation, including when both caches contain the entry", () => {

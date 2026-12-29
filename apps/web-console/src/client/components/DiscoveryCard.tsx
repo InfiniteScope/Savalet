@@ -81,6 +81,13 @@ export function DiscoveryCard({ item, en, busy, offline, selected, device, trans
     }
   }
 
+  const reasons = [
+    item.matches.join(" · "),
+    item.interest && t("已确认的兴趣", "Confirmed interest"),
+    item.feedback === "saved" && t("与稍后阅读相似", "Similar to saved items"),
+    item.feedback === "hidden" && t("与隐藏内容相似，降低推荐", "Ranked lower for similarity to hidden items"),
+    item.follow_up && t("可能的后续 · ", "Possible follow-up · ") + item.follow_up.title + " (" + item.follow_up.date + ")",
+  ].filter(Boolean);
   return <article tabIndex={-1} className={selected ? "selected" : ""} onFocus={onSelect} onPointerDown={onSelect}>
     <div className="discover-meta">
       <strong>{item.blog?.name ?? "arXiv"}</strong>
@@ -94,8 +101,8 @@ export function DiscoveryCard({ item, en, busy, offline, selected, device, trans
     <h3><a href={articleUrl(item)} target="_blank" rel="noopener noreferrer">{display.title} <ArrowOutIcon width={16} height={16}/></a></h3>
     {display.title !== item.title && <div className="discover-original" lang="en">{item.title}</div>}
     {display.summary && <p className={!expanded && display.summary.length > 130 ? "excerpt" : ""}>{display.summary}</p>}
+    {!!reasons.length && <div className="discover-reasons">{reasons.join("  ·  ")}</div>}
     <div className="discover-bar">
-      {item.matches.length > 0 && <small>{item.matches.join(" · ")}</small>}
       {!item.blog && !item.summary && <button className="v2-ghost-pill" disabled={offline || pending || busy || abstract === "loading"}
         title={t("从 arXiv 读取本篇摘要并保存在本机", "Load this abstract from arXiv and cache it locally")}
         onClick={() => void getAbstract()}>{abstract === "loading" ? t("正在获取…", "Loading…")

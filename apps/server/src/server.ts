@@ -7,6 +7,7 @@ import { checkMcp, type McpCheck } from "./mcp-doctor.ts";
 import { OfflineTranslation, isTranslationInput } from "./offline-translation.ts";
 import { parseGlossary } from "@savalet/contracts/discovery";
 import { Discovery, interestWeights } from "./discovery.ts";
+import { readTracking } from "./discovery-tracking.ts";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import {
   existsSync,
@@ -4573,10 +4574,15 @@ export async function createSavaletServer(
       return sendJson(res, 200, offline.status());
     }
     if (path === "/api/admin/discovery") {
-      if (deployment.mode !== "local" || hasForwardedHeaders(req) || !isDirectLoopback(req)) {
+      if (deployment.mode !== "local" || !isLocalExtensionRequest(req)) {
         return sendFailure(res, 403, "LOCAL_ONLY");
       }
       if (!discovery) return sendFailure(res, 503, "DISCOVERY_STORE_UNAVAILABLE");
+      const trackingOptions = () => {
+        const visible = ownerVisibleScopes(config);
+        return config.workspaces.filter(ws => ws.default_depth !== "catalog-only" &&
+          !ws.visibility.startsWith("blog-public") && visible.includes(ws.visibility));
+      };
       if (req.method === "GET" && url.searchParams.get("view") === "summary") {
         return sendJson(res, 200, discovery.summary());
       }
@@ -4626,6 +4632,10 @@ export async function createSavaletServer(
             return sendFailure(res, 502, translating ? "TRANSLATION_FAILED" : "ARTICLE_SUMMARY_FAILED");
           } finally { res.off("close", cancel); }
         }
+        const selected = body.value.tracking_workspace;
+        if (body.value.action === "settings" && selected != null && !trackingOptions().some(ws => ws.id === selected)) {
+          return sendFailure(res, 403, "SCOPE_FORBIDDEN");
+        }
         if (body.value.action === "refresh") await discovery.refresh();
         else if (!discovery.update(body.value)) return sendFailure(res, 400, "INVALID_ARGUMENTS");
         if (body.value.action === "translation_mode" && url.searchParams.get("view") === "translation_mode") {
@@ -4635,10 +4645,29 @@ export async function createSavaletServer(
           return sendJson(res, 200, { id: body.value.id, mark: body.value.mark });
         }
       } else if (req.method !== "GET") return sendMethodNotAllowed(res, "GET, POST");
-      const profile = discovery.shouldUseInterests()
-        ? await services.profile_user?.listEntries(ownerContext({}, ""), { scope: "global", status: "active" })
-        : undefined;
-      return sendJson(res, 200, discovery.view(profile && interestWeights(profile)));
+      // A settings write has already committed. Optional personalization
+      // must not turn its receipt into a failed save or reuse stale interests.
+      let interests: Map<string, number> | undefined;
+      if (discovery.shouldUseInterests() && services.profile_user) {
+        try {
+          const entries = await services.profile_user.listEntries(ownerContext({}, ""), { scope: "global", status: "active" });
+          interests = interestWeights(entries);
+        } catch { /* A fresh local read can retry without changing the settings. */ }
+      }
+      const tracked = discovery.trackingWorkspace;
+      const target = tracked && trackingOptions().find(ws => ws.id === tracked);
+      const epoch = folderEpoch;
+      const trail = target ? await readTracking(options.ipc, target.id,
+        workspaceScopeAliases(target).filter(scope => ownerVisibleScopes(config).includes(scope)),
+        () => activeAudit.record(ownerContext({ workspace_id: target.id }, ""), "catalog.read",
+          { workspace_id: target.id }, decisionOf(true, "ALLOWED")),
+        () => epoch === folderEpoch && discovery?.trackingWorkspace === tracked && trackingOptions().includes(target)
+          && authenticateOwner(req).authenticated) : undefined;
+      if (!authenticateOwner(req).authenticated) return sendFailure(res, 403, "AUTH_REQUIRED");
+      const digest = discovery.view(interests, trail);
+      if (digest.show_suggestions && !interests) digest.interests_unavailable = true;
+      digest.tracking_options = trackingOptions().map(({ id, name }) => ({ id, name }));
+      return sendJson(res, 200, digest);
     }
     if (path === "/api/admin/desktop/shell") return handleDesktopShell(req, res);
     if (path === "/api/admin/desktop/downloads" || path.startsWith("/api/admin/desktop/update/")) {

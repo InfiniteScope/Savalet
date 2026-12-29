@@ -1,6 +1,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { reviewHistory, type ReviewMemory } from "./history-review.ts";
+import { historyDigest } from "./history-window.ts";
 import type { LlmGateway } from "@savalet/llm-gateway";
 
 const day = 86400000;
@@ -43,6 +44,39 @@ for (const mode of ["hybrid","deep"] as const) test(mode+" links three isolated 
       assert.equal(repeat.usage.requests,0);
     }
   }
+});
+
+test("short predicates require both a stable scope and distinct objects, including across restarts", async t => {
+  const { turn } = setup(t);
+  const one = await turn(undefined, 0, "写海岛游记，先讲行程再列花费。");
+  const two = await turn(one.memory, 1, "写高原游记，先讲行程再列花费。");
+  assert.equal(two.drafts.length, 0);
+  const stored = JSON.stringify(two.memory);
+  assert.doesNotMatch(stored, /海岛|游记|讲行程/);
+  for (const text of ["请帮我写高原游记，先讲行程再列花费。", "写篇高原游记，先讲行程再列花费。",
+    "写一篇海岛游记，先讲行程再列花费。",
+    "写冬季计划，先讲行程再列花费。", "写冬季游记，先列花费再讲行程。",
+    "老师要求写冬季游记，先讲行程再列花费。", "本次写冬季游记，先讲行程再列花费。"]) {
+    assert.deepEqual((await turn(JSON.parse(stored), 2, text)).drafts, [], text);
+  }
+  const final = await turn(JSON.parse(stored), 2, "写沙漠游记，先讲行程再列花费。");
+  assert.equal(final.drafts.length, 1);
+  assert.equal(final.drafts[0]?.value, "写游记时，先讲行程再列花费。");
+});
+
+test("courtesy and punctuation changes do not manufacture a third independent assignment", async t => {
+  const { turn } = setup(t);
+  const a = await turn(undefined, 0);
+  const b = await turn(a.memory, 1);
+  const repeat = await turn(b.memory, 2, "麻烦你整理茶叶订单，按交付日期分组！");
+  assert.equal(repeat.memory.behavior?.length, 2);
+  assert.deepEqual(repeat.drafts, []);
+  const previous = historyDigest(JSON.stringify(["choice-v5",endpoint.model,endpoint.url,endpoint.dimensions]));
+  const old = {...b.memory,behavior:b.memory.behavior?.map(v => ({...v,model:previous,objectDigest:undefined}))};
+  const migrated = await turn(old,2,"请帮我整理茶叶订单，按交付日期分组。");
+  assert.deepEqual(migrated.drafts, []);
+  assert.equal(migrated.memory.behavior?.length, 1);
+  assert.ok(b.memory.seen.every(id => migrated.memory.seen.includes(id)));
 });
 
 test("distinct wording requires a shared method, not just high topic similarity", async t => {

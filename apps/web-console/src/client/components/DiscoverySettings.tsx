@@ -1,16 +1,27 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { DiscoveryAction, DiscoverySource, DiscoveryState } from "@savalet/contracts";
 import { availableSuggestions, includesSource, inputTopics, sourceGroups } from "../lib/discover.ts";
 import { CheckIcon, CloseIcon, PlusIcon } from "./icons.tsx";
 
-export function DiscoverySettings({ state, busy, en, onCancel, onSave }: {
-  state: DiscoveryState; busy: boolean; en: boolean; onCancel: () => void; onSave: (action: DiscoveryAction) => void;
+export function DiscoverySettings({ state, busy, en, failed, onCancel, onSave }: {
+  state: DiscoveryState; busy: boolean; en: boolean; failed: boolean; onCancel: () => void; onSave: (action: DiscoveryAction) => void;
 }) {
   const t = (zh: string, english: string) => en ? english : zh;
   const [topics, setTopics] = useState(state.topics);
   const [custom, setCustom] = useState("");
   const [editing, setEditing] = useState("");
   const [show, setShow] = useState(state.show_suggestions);
+  const [feedback, setFeedback] = useState(state.use_feedback !== false);
+  const [tracking, setTracking] = useState(state.tracking_workspace ?? "");
+  const choicesForTracking = state.tracking_options ?? [];
+  const changedTracking = tracking !== (state.tracking_workspace ?? "");
+  const missingTracking = !!tracking && !choicesForTracking.some(ws => ws.id === tracking);
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const node = dialog.current!;
+    node.showModal();
+    return () => node.close();
+  }, []);
   const [daily, setDaily] = useState(state.daily);
   const [sources, setSources] = useState<DiscoverySource[]>(state.sources);
   const [group, setGroup] = useState("");
@@ -33,13 +44,27 @@ export function DiscoverySettings({ state, busy, en, onCancel, onSave }: {
   };
   const remove = (name: string) => setTopics(topics.filter(s => s !== name));
   const suggested = availableSuggestions(state.suggestions, next);
-  return <form className="discover-form" onSubmit={event => {
+  const dirty = !!(custom || editing) || show !== state.show_suggestions || feedback !== (state.use_feedback !== false)
+    || changedTracking || daily !== state.daily
+    || JSON.stringify([sources, topics]) !== JSON.stringify([state.sources, state.topics]);
+  useEffect(() => {
+    if (!dirty) return;
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = true; };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [dirty]);
+  return <dialog className="discovery-note discover-settings" ref={dialog} aria-labelledby="discover-settings-title"
+    onCancel={event => { event.preventDefault(); if (!busy && !dirty) onCancel(); }}>
+    <h2 id="discover-settings-title">{t("兴趣与来源", "Interests & sources")}</h2>
+    <form className="discover-form" onSubmit={event => {
     event.preventDefault();
-    if (!busy && !error) onSave({ action: "settings", sources, topics: next, daily: daily && !!sources.length, show_suggestions: show });
+    if (!busy && !error) onSave({ action: "settings", sources, topics: next, daily: daily && !!sources.length,
+      show_suggestions: show, use_feedback: feedback, ...(changedTracking && { tracking_workspace: tracking || null }) });
   }} onKeyDown={e => {
     if (!e.nativeEvent.isComposing && e.key === "Escape" && !busy) {
       e.preventDefault();
-      if (custom || editing) { setEditing(""); setCustom(""); } else onCancel();
+      if (custom || editing) { setEditing(""); setCustom(""); } else if (!dirty) onCancel();
+      else dialog.current?.querySelector<HTMLButtonElement>(".discover-cancel")?.focus();
     }
   }}>
     <fieldset disabled={busy}>
@@ -106,18 +131,44 @@ export function DiscoverySettings({ state, busy, en, onCancel, onSave }: {
         "Leave blank to browse all selected sources. Group alternate names with |, such as photography | 摄影.")}</p>
       <label><input type="checkbox" checked={show} onChange={e => setShow(e.target.checked)}/>
         {t("用已确认的兴趣建议主题、调整排序", "Suggest and rank topics using confirmed interests")}</label>
+      {show && state.interests_unavailable && <p role="status">{t("暂时读不到已确认的兴趣，仍可手动添加主题。",
+        "Confirmed interests are unavailable. You can still add topics manually.")}</p>}
       {show && !!suggested.length && <p>{t("点选后加入关注主题。保存后生效。", "Select a suggestion to add it to your topics, then save.")}</p>}
       {show && !!suggested.length && <div className="discover-options">{suggested.map(name =>
         <button type="button" className="v2-btn-pill" key={name} disabled={next.length >= 12}
           onClick={() => setTopics(inputTopics(topics, name))}><PlusIcon width={14} height={14}/>{name}</button>)}</div>}
     </fieldset>
+    <fieldset disabled={busy}>
+      <strong>{t("本机推荐", "Local recommendations")}</strong>
+      <label><input type="checkbox" checked={feedback} onChange={e => setFeedback(e.target.checked)}/>
+        {t("按稍后阅读和隐藏记录调整相似文章的顺序", "Rank similar articles using saved and hidden items")}</label>
+      <p>{t("关闭后保留记录，排序不再参考它们。", "Switch this off to keep the lists without using them for ranking.")}</p>
+      <label htmlFor="discover-tracking">{t("追踪知识库后续", "Track updates to your library")}</label>
+      <select className="select-input" id="discover-tracking" value={tracking}
+        disabled={!choicesForTracking.length && !tracking} onChange={event => setTracking(event.target.value)}>
+        <option value="">{t("不追踪", "Off")}</option>
+        {missingTracking &&
+          <option value={tracking} disabled>{t("原目录不可用", "Previous folder unavailable")}</option>}
+        {choicesForTracking.map(ws => <option key={ws.id} value={ws.id}>{ws.name}</option>)}
+      </select>
+      {missingTracking && <p role="status" className="discover-tracking-warning">{t(
+        "原目录不可用，追踪已暂停。可选择其他目录或不追踪。保存其他修改会保留原选择。",
+        "Tracking is paused. Choose another folder or turn tracking off. Saving other changes keeps the previous selection.")}</p>}
+      <p>{choicesForTracking.length
+        ? t("保存后，在本机比对所选目录前 200 份已索引资料的文件名和资料日期，找出订阅中可能相关的新文章。不会读取正文或外发文件名。",
+          "After saving, compare up to 200 indexed file names and source dates with newer articles in your feeds. File contents stay closed and names stay local.")
+        : t("请先添加可索引的私人目录。", "Add an indexable private folder to use tracking.")}</p>
+    </fieldset>
     <label><input type="checkbox" checked={daily && !!sources.length} disabled={busy || !sources.length || state.issue === "disabled"}
       onChange={e => setDaily(e.target.checked)}/>{t("每天自动更新一次", "Refresh once a day")}</label>
     <p>{t("主题和搜索词仅在本机匹配。使用模型翻译或总结时才发送所选内容。", "Topics and searches stay local. Only model translation and summaries send selected content to your model.")}</p>
-    <div className="discover-bar">
+    {failed && <p role="alert">{t("未能保存，修改仍在。请检查所选目录或重试。", "Could not save. Your edits are here. Check the folder or retry.")}</p>}
+    <div className="discover-bar discover-settings-actions">
       <button disabled={busy || !!error} className="v2-btn-pill primary">
-        {sources.length && state.issue !== "disabled" ? t("保存并刷新", "Save and refresh") : t("保存", "Save")}</button>
-      <button type="button" className="v2-btn-pill" disabled={busy} onClick={onCancel}>{t("取消", "Cancel")}</button>
+        {busy ? t("保存中…", "Saving…") : sources.length && state.issue !== "disabled" ? t("保存并刷新", "Save and refresh") : t("保存", "Save")}</button>
+      <button type="button" className="v2-btn-pill discover-cancel" disabled={busy} onClick={onCancel}>{t("取消", "Cancel")}</button>
+      {dirty && !busy && <small>{t("修改未保存，取消会放弃更改", "Unsaved changes. Cancel discards them.")}</small>}
     </div>
-  </form>;
+    </form>
+  </dialog>;
 }

@@ -96,11 +96,26 @@ function header(hit: Evidence) {
   return normalize([hit.title, hit.heading, hit.locator?.path].join("\n"));
 }
 
+// Scope is always supplied by the caller. Phrases pointing at the user's
+// collection are useful in conversation but match almost every title in it.
+// Remove only the retrieval frame, never a named collection or identifier.
+function subjectTerms(input: string, pinned: string[], other: string[]) {
+  if (input.length < 10 || /[\\/@]|仅限|只看|排除|不要|忽略|\b(?:except|only|exclude)\b/iu.test(input)) return other;
+  const collection = /(?:我(?:们)?(?:的)?|本地|现有|个人|已)(?:之前|以前|曾经)?(?:收集|收藏|保存|整理|上传|导入|存档|记录|读|看)?(?:过)?的?(?:知识库|库|笔记|文档|资料|材料|书签|附件|文件|文章|课件|教材|课程|讲义|记录)(?:中|里|里面)?(?:查找|查|搜索|找|检索)?/gu;
+  const english = /\b(?:in|from|through|using|search|check)\s+(?:my|our|the local)\s+(?:saved\s+|uploaded\s+|personal\s+)?(?:notes|library|collection|archive|documents|files|knowledge base)\b/giu;
+  const body = input.replace(quotes, " ");
+  const focus = body.replace(collection, " ").replace(english, " ");
+  if (focus === body) return other;
+  const parsed = parts(focus);
+  if (parsed.pinned.some(p => !pinned.includes(p))) return other;
+  return parsed.other.length + pinned.length >= 2 ? parsed.other : other;
+}
+
 export function planSearch(query: string, authorized: readonly Evidence[]): SearchPlan {
   const input = query.normalize("NFKC").slice(0, 1000);
   const { pinned, other } = parts(input);
   const pins = [...new Set(pinned.map(normalize))];
-  let ordinary = [...new Set(other.map(normalize))].filter(s => !pins.includes(s)).slice(0, 20);
+  let ordinary = [...new Set(subjectTerms(input, pinned, other).map(normalize))].filter(s => !pins.includes(s)).slice(0, 20);
   let probe = "";
   let corrected = false;
   if (pins.length <= 6 && !/[\\/@]|https?:/iu.test(input)) {
@@ -275,7 +290,7 @@ export function weakCoverage(plan: SearchPlan, rows: Support[]) {
   // Keep short topical searches cheap. The vector search may correctly
   // recover paraphrases even when the heading and body use different words.
   if (plan.pins.length && !rows.some(r => r.pins === plan.pins.length)) return true;
-  return plan.terms.length >= 4 && !rows.some(r => corroborated(plan, r));
+  return plan.terms.length >= 3 && !rows.some(r => corroborated(plan, r));
 }
 
 /** Work on fully scope-filtered candidates only. Preserve order unless a

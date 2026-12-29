@@ -1,0 +1,98 @@
+# 手机与电脑的连接试验
+
+[移动端 Alpha](mobile-alpha.md) 使用同源网页和独立桌面进程。只用合成笔记。进程不读 Savalet 私人库、配置、画像或索引，不暴露桌面工具和 IPC。尚未验收 APK、IPA、真机跨网、后台唤醒或耗电。
+
+## 在电脑上试用
+
+在仓库根目录运行以下命令。实测 Node 24.15，无需额外运行时依赖。
+
+```sh
+node apps/mobile-peer/server.ts --memory
+```
+
+1. 打开终端输出的地址，默认是 `http://127.0.0.1:8789`。在终端输入 `add 一条合成笔记`。
+2. 在页面的同步区输入设备名和终端显示的一次性码。配对即允许这台设备读取测试库所有现有和未来笔记、向库中追加笔记，有效七天。码限五分钟内使用一次。只将码交给预期设备。当前由电脑签发并交付配对码，尚无扫码和电脑二次批准步骤。
+3. 手动接收，检查笔记。再从手机逐条选中要发送的本机笔记并确认。断网或丢失回执后，用原记录重试。发生编号冲突时保留两边原文，确认内容后可另建笔记。
+4. 电脑输入 `devices` 查看设备 ID、名称和过期时间（Unix 毫秒），用 `revoke <deviceId>` 撤销指定设备。设备名由对方填写，不能用于认证。撤销立刻阻止后续同步。已下载的内容无法远程擦除，离线设备要重新联机同步或在页面主动清理配对缓存。
+
+`code` 换码，`cancel` 取消未使用的码。两项均不影响已配对设备。`quit` 关服。`--port 0` 选择随机端口。去掉 `--memory` 时会独占并复用 `artifacts/tests/mobile-peer/alpha.sqlite`，设备授权跨重启保留。电脑测试库明文存储笔记，手机浏览器用 IndexedDB 保存笔记和设备凭据，尚未接入系统钥匙串。内存模式退出也不会清空浏览器数据。
+
+### 手动交换 Markdown
+
+只在 `artifacts/tests/mobile-peer/` 操作。把获准的合成摘录另存为 UTF-8 文件，例如 `sample-intro.md`。在终端输入 `import sample-intro.md`，成功后库内所有已配对设备均可接收。文件名限 `sample-` 后接 1–60 位英文字母、数字、短横线或下划线，再接 `.md`。每次导入产生一条新笔记。拒绝链接、目录和多重硬链接。
+
+可用独立的合成工作区试一遍。先在原来的 [Savalet CLI](cli.md) 运行 `savalet brief "查询词" --workspace 示例工作区ID --no-profile --mode lexical --top-k 1 --format md`，检查标题、路径和正文，只将允许所有测试设备看到的片段手动保存。也能从 `savalet_brief` 取 `include_profile: false` 的 Markdown。请勿把命令输出直接管道传给配对控制台，控制台会把每一行当作命令。
+
+`list` 列出最近 20 条的编号和时间。`export <noteId>` 按原文新建随机命名的 `sample-*.md`，不覆盖文件。内存模式下显式导出的文件也会保留。外来文本应先人工审阅。手机不能指定电脑路径、触发导出、写回原工作区或执行文本中的指令。
+
+## 手机上如何接入
+
+服务只在电脑回环地址监听。下列方案均无需另租公网主机。先用单一可信入口并保持地址稳定。浏览器把不同协议、域名或端口当作不同来源，切换后会有各自独立的本机笔记、配对状态和缓存。
+
+| 条件 | 接入方法 | 实测边界 |
+|---|---|---|
+| Android 开发机已授权 USB 调试 | 在电脑上用 [ADB 反向转发](https://developer.android.com/develop/ui/views/layout/webapps/access-local-server) `adb reverse tcp:8789 tcp:8789`，手机浏览器访问 `http://127.0.0.1:8789`。结束后移除映射并关闭不再需要的调试授权 | 仅测同构 TCP 转发，没接 USB 或 Android |
+| 已有受控 SSH，手机支持本地端口转发 | 核对电脑主机密钥，使用专用受限账号，将手机 `127.0.0.1:8789` 转到电脑 `127.0.0.1:8789`。见 [OpenSSH 本地转发](https://man.openbsd.org/ssh.1) 与 [PermitOpen 等限制](https://man.openbsd.org/sshd_config.5)。隧道要保持在线 | 实测隔离 SSH 服务与客户端，未启用系统 SSH，未测试手机后台保活 |
+| 已有私有组网或可信局域网 HTTPS 反代 | 两端需可互达，手机信任证书，反代位于桌面本机，只允许目标设备访问。可参考 [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve) 的私网 HTTPS 与访问控制。组网可能依赖第三方协调或中继 | 实测本机 HTTPS 反代和移动尺寸浏览器。未使用真实组网、DERP 或公网服务 |
+
+例如，已有私网 HTTPS 入口时，把下面的示例域名换成实际完整地址，末尾不带斜线。
+
+```sh
+node apps/mobile-peer/server.ts --memory --origin https://desktop.example.test
+```
+
+将独立站点根路径代理到 `http://127.0.0.1:8789`，保留原始 Host、Origin 和 Authorization，禁用代理缓存和敏感请求日志。手机用该 HTTPS 地址打开。若返回 403，先检查原始域名、端口和协议是否逐项一致。`--origin` 仅配置期望来源，不创建证书、隧道、DNS 记录或外网监听。切勿转发整个工作台、公开端口或将此测试站与其他业务共用来源。
+
+## 传输实测
+
+Windows、Node 24.15、SQLite 3.51.3、Python 3.13.5、Paramiko 5.1.0、cryptography 49.0.0。每条路径各跑三轮，每轮新建独立落盘库，TLS 1.3 连接到同一套同步处理代码。每轮 100 批，每批 4 条、正文共 12 KiB，完整比对回读内容、编号、时间、游标及是否还有后页。批次号为 10 的倍数时，客户端在服务端已提交后只读响应前 17 字节就断开，保留旧游标，建立新 TLS 连接重发。SSH 重建转发通道，底层 SSH 会话保留。
+
+下表为三轮各自统计量的中位数，单位毫秒。常规耗时每轮 90 次，包含网络、SQLite 提交和响应解析。配对包含建链，SSH 还包含测试密钥生成。恢复每轮 10 次，从重发开始计时，P95 按向上取整的秩计算，等于该轮最慢恢复。括号列出各轮常规 P95 的最小值和最大值。
+
+| 本机路径 | 配对 | 常规 P50 | 常规 P95（范围） | 恢复 P95 |
+|---|---:|---:|---:|---:|
+| TLS 直连 | 12.53 | 3.53 | 5.84（4.67–6.83） | 27.00 |
+| TCP 端口转发 | 23.05 | 3.78 | 17.59（5.49–31.51） | 41.84 |
+| SSH direct-tcpip | 39.66 | 3.95 | 5.20（5.18–35.61） | 32.49 |
+| 双端主动拨入，透传 TLS 字节 | 39.32 | 3.62 | 5.06（4.91–14.91） | 56.12 |
+| 中继两向每个接收块各延迟 15 ms | 133.02 | 49.88 | 65.90（65.59–173.20） | 135.22 |
+| 每次中断在直连和中继间切换 | 22.17 | 3.66 | 4.99（4.97–12.37） | 52.40 |
+
+1,800 批共 7,200 条笔记逐条一致，180 次重发均未重复写入，含 30 次同源切换。18 轮撤销后旧凭据均返回 401。另用 Edge 159.0、390 × 844 触摸模拟和一次性测试证书实测 HTTPS 反向代理，页面能配对、接收、断网刷新并读回笔记。
+
+首轮开发基线采用 SQLite 回滚日志，直连常规 P50 为 10.44 ms。改用 [WAL](https://www.sqlite.org/wal.html) 及 FULL 同步后重测，保留每批提交，减少重复建日志的开销。早期 SSH 测试关闭线程偶发 EOF，已调整通道收尾顺序，表中为修复后连续三轮。机器负载和线程调度会改变尾部耗时，不能按几毫秒差距给真实网络排序。
+
+**建议优先选择已有可信直连或专网。** 稳定连接时几种路径耗时接近，重连和额外延迟更能拉开差距。测试中的中继、故障和切换均由台架控制，应用未内置公网中继、自动选路或打洞。未测真机、NAT、运营商网络、带宽限制、随机丢包、耗电和长时间运行。
+
+[IMC 2026 的 DCUtR 研究](https://arxiv.org/abs/2604.12484) 在 IPFS 网络中测得约 70% 的打洞阶段成功率，前提是中继预留与公网地址发现已成功。这个条件比例不能换算为手机可达率。[Tailscale 的路径选择](https://tailscale.com/docs/reference/connection-types) 和 [Syncthing 的中继设计](https://docs.syncthing.net/users/relaying.html) 均保留中继与直连两类路径。未来真机试验应分别记录首次可达率、实际走过的路径、Wi-Fi 与蜂窝切换后恢复时间、后台断连、耗电和中继流量。
+
+## 复现与接口
+
+从仓库根目录执行。Python 测量需要上述 Paramiko、cryptography，浏览器试验另需 Playwright 与 Edge。临时目录按仓库约定设为 `artifacts/tmp`，落盘样例位于 `artifacts/tests`。以下 PowerShell 示例结束后还原环境。
+
+```powershell
+node scripts/run-check.mjs node --test apps/mobile-peer/tests/peer.test.ts
+$oldTemp, $oldTmp, $oldTmpDir = $env:TEMP, $env:TMP, $env:TMPDIR
+try {
+  $env:TEMP = $env:TMP = $env:TMPDIR = (New-Item -ItemType Directory -Force artifacts/tmp).FullName
+  foreach ($round in 1..3) {
+    python -B apps/mobile-peer/tests/transport.py
+    if ($LASTEXITCODE -ne 0) { throw "Transport run $round failed" }
+  }
+  python -B apps/mobile-peer/tests/https_proxy.py
+} finally {
+  $env:TEMP, $env:TMP, $env:TMPDIR = $oldTemp, $oldTmp, $oldTmpDir
+}
+```
+
+[HTTP 入口](../apps/mobile-peer/http.ts) 只接受同源 JSON POST，请求体最多 1 MiB。下列接口仅在这个实验进程内存在，未更改 Savalet IPC。
+
+| 路径 | 请求 | 成功结果 |
+|---|---|---|
+| `/api/mobile/pair` | `{code, deviceName}` | `{deviceId, token, libraryId, scope:"mobile-demo"}` |
+| `/api/mobile/sync` | Bearer 凭据，`{cursor, changes}` | 整批原子提交后返回 `{cursor, changes, hasMore}` |
+| `/api/mobile/revoke` | Bearer 凭据，`{}` | 仅撤销当前设备，返回 `{ok:true}` |
+
+[测试库](../apps/mobile-peer/library.ts) 只保存随机设备令牌摘要，最多 16 台有效设备、4,096 条笔记。名称限 1–64 个 UTF-16 代码单元，禁止控制符与格式控制字符。每批至多 20 条 `{id,text,createdAt}`，编号限 1–80 个英文字母、数字、短横线或下划线，正文非空且最多 8,192 个 UTF-16 代码单元，时间为 UTC 毫秒 ISO 字符串。
+
+从游标 0 起按入库顺序每页最多返回 20 条。响应中的条目可能早于本批写入。只有收到有效完整响应，才在手机同一事务中更新回执与游标。编号和内容相同的重放不追加，编号相同但正文或时间冲突时整批回滚。错误响应为 `{error}`。400 检查格式，401 重新配对，403 核对来源，409 检查冲突或游标，413 减少单批大小，507 检查容量，503 待电脑恢复后原样重试。
