@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { getEmbeddingStatus, inspectSetup, manageOllama, saveSetup,
   type LocalModels, type SetupPreview, type SetupSettings } from "../lib/api.ts";
-import { runLocalJob, runSetup, setupError, setupPlan, usageWarning } from "../lib/setup-flow.ts";
+import { runLocalJob, runSetup, setupError, setupPlan, suggestLocalIndex, usageWarning } from "../lib/setup-flow.ts";
 import type { EmbeddingIndexStatus } from "../lib/types.ts";
 import { RefreshIcon } from "./icons.tsx";
 import "./SetupAssistant.css";
@@ -22,7 +22,9 @@ export function SetupAssistant({ en, onSaved, openTab, confirmLeave }: Props) {
   const [index, setIndex] = useState<EmbeddingIndexStatus>();
   const [selected, select] = useState("");
   const [balanced, setBalanced] = useState(false);
-  const [useVectors, setUseVectors] = useState(true);
+  const [vectorChoice, setVectorChoice] = useState<boolean>();
+  const recommendIndex = data ? suggestLocalIndex(data) : false;
+  const useVectors = vectorChoice ?? recommendIndex;
   const [api, chooseApi] = useState({ fast: "", main: "", background: false });
   const local = !!data?.runtime;
   const remote = data?.registry.llm_models.filter(m => data.remote_ids.includes(m.id)) ?? [];
@@ -32,7 +34,7 @@ export function SetupAssistant({ en, onSaved, openTab, confirmLeave }: Props) {
   const apiMain = choose(api.main, routes?.smart_routing_enabled ? routes.main_model_id : routes?.default_model_id);
   const apiFast = choose(api.fast, routes?.smart_routing_enabled ? routes.fast_model_id : routes?.default_model_id, apiMain);
   function resetPlan() {
-    select(""); setBalanced(false); setUseVectors(true); chooseApi({ fast: "", main: "", background: false });
+    select(""); setBalanced(false); setVectorChoice(undefined); chooseApi({ fast: "", main: "", background: false });
   }
   const [busy, setBusy] = useState<"check" | "job" | "save" | "cancel" | null>("check");
   const [notice, report] = useState("");
@@ -60,6 +62,7 @@ export function SetupAssistant({ en, onSaved, openTab, confirmLeave }: Props) {
         onSaved(saved);
         report((action === "undo" ? t("已恢复之前的配置。", "Previous settings restored.") :
           t("已保存。请在新对话中选自动路由。", "Saved. Choose automatic routing in a new chat.")) +
+          (action === "apply" && local && !useVectors ? t(" 已保留原检索设置。", " Search settings unchanged.") : "") +
           (saved.applied ? "" : t(" 数据服务尚未确认向量设置，请重启后检查。", " Restart and check the embedding service.")));
         resetPlan();
       } else if (action === "start" || action === "download" || action === "load") {
@@ -160,7 +163,7 @@ export function SetupAssistant({ en, onSaved, openTab, confirmLeave }: Props) {
     : data.rag.retrieval.search_mode === "lexical" ? t("仅关键词", "Keyword only") : "";
   const status = { ready: t("运行中", "Running"), stopped: t("未启动", "Stopped"), not_found: t("未找到", "Not found"),
     unavailable: t("无法连接", "Unreachable") }[runtime?.service ?? "unavailable"];
-  const reset = !!selected || balanced || !useVectors || !!api.fast || !!api.main || api.background;
+  const reset = !!selected || balanced || useVectors !== recommendIndex || !!api.fast || !!api.main || api.background;
   const switchPlan = (target: "local" | "api") => confirmLeave(() => {
     resetPlan();
     void operate("check", target);
@@ -250,10 +253,12 @@ export function SetupAssistant({ en, onSaved, openTab, confirmLeave }: Props) {
         {balanced ? t("。远程模型可能收到相关资料并计费。", ". Remote models can receive excerpts and incur charges.") :
           t("。本地小模型适合日常任务，复杂任务建议选能力更强的主模型。", ". For demanding tasks, consider a stronger main model.")}</p>
       <label className="sa-check"><input type="checkbox" checked={plan.includeEmbedding}
-        disabled={!!busy || data.text_only_core} onChange={e => setUseVectors(e.target.checked)}/>
-        {t("混合检索与偏好匹配", "Hybrid search and preference matching")} · {plan.vector.name}</label>
+        disabled={!!busy || data.text_only_core} onChange={e => setVectorChoice(e.target.checked)}/>
+        {t("本次同时配置混合检索与偏好匹配", "Also set up hybrid search and preference matching")} · {plan.vector.name}</label>
       {data.text_only_core ? <p>{t("独立核心仅支持关键词或本地哈希。使用完整模式可切换向量模型。", "Standalone core keeps keywords or local hashing. Start the full app to change embeddings.")}</p> :
-        !plan.includeEmbedding ? <p>{t("保留原检索设置。已有的远程向量服务仍可能收到检索内容。", "Keeping search settings. Existing remote embedding services may still receive search data.")}</p> :
+        !plan.includeEmbedding ? <p>{t("保留原检索设置", "Keep search settings")} · {embed.model_id || embed.protocol}
+          {!loopback && embed.verified && embed.protocol !== "local_hash" && embed.protocol !== "disabled" &&
+            t("。已有的远程向量服务仍可能收到检索内容。", ". Existing remote embedding services may still receive search data.")}</p> :
         !isLocalVector && <p>{t("切换向量模型后，旧索引可能需要重建。", "Changing embeddings may require reindexing.")}</p>}
       <p>{t("步数自动 · 单步超时 ", "Automatic steps · Step timeout ")}{Math.max(timeout, 120)}s
         {t("。不会开启外部记录读取。归纳模型变动后需重新授权。", ". No history access is granted. Reauthorize after changing review models.")}</p>

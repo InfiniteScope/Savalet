@@ -1,5 +1,14 @@
 import { ApiError, manageOllama, saveSetup, type LocalModels, type SetupPreview } from "./api.ts";
 
+// Don't replace a chosen search mode or a user's existing vector space just
+// because they want to run a chat model locally.
+export function suggestLocalIndex(preview: SetupPreview) {
+  const { embedding } = preview.registry;
+  const { search_mode, preference_embedding_enabled } = preview.rag.retrieval;
+  return !preview.text_only_core && search_mode === "hybrid" && preference_embedding_enabled !== false &&
+    embedding.source === "env_default" && (embedding.protocol === "local_hash" || embedding.protocol === "disabled");
+}
+
 export function setupPlan(preview: SetupPreview, selected: string, useVectors = true) {
   const models = preview.runtime?.models ?? [];
   const chat = models.find(m => m.kind === "chat" && m.name === selected)

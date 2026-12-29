@@ -1,7 +1,19 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import type { SetupPreview } from "./api.ts";
-import { setupError, setupPlan, usageWarning } from "./setup-flow.ts";
+import { setupError, setupPlan, suggestLocalIndex, usageWarning } from "./setup-flow.ts";
+
+test("chat setup suggests an index on first use and respects deliberate retrieval choices", () => {
+  const saved = (source = "env_default", protocol = "local_hash", mode = "hybrid", preference = true) =>
+    ({ registry: { embedding: { source, protocol } },
+      rag: { retrieval: { search_mode: mode, preference_embedding_enabled: preference } } } as unknown as SetupPreview);
+  assert.ok(suggestLocalIndex(saved()));
+  assert.ok(!suggestLocalIndex(saved("user", "disabled")));
+  assert.ok(!suggestLocalIndex(saved("env_default", "openai")));
+  assert.ok(!suggestLocalIndex(saved("env_default", "local_hash", "lexical")));
+  assert.ok(!suggestLocalIndex(saved("env_default", "local_hash", "hybrid", false)));
+  assert.ok(!suggestLocalIndex({ ...saved(), text_only_core: true }));
+});
 
 test("local setup accounts for installed models, and refuses an API-only preview", () => {
   const preview = { recommended: "small", runtime: { models: [
