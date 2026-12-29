@@ -127,9 +127,10 @@ test("simultaneous authorized readers share one compilation for the current snap
   const summary = ipc.catalogSummary!, list = ipc.listCatalog, slice = ipc.sliceDocument;
   const gate = Promise.withResolvers<void>();
   const callers = 8;
-  let snapshots = 0, catalogs = 0, slices = 0;
+  let snapshots = 0, membershipChecks = 0, catalogs = 0, slices = 0;
   ipc.catalogSummary = async params => {
-    if (++snapshots === callers) gate.resolve();
+    if (!params.include_snapshot) membershipChecks++;
+    else if (++snapshots === callers) gate.resolve();
     await gate.promise;
     return summary(params);
   };
@@ -142,6 +143,7 @@ test("simultaneous authorized readers share one compilation for the current snap
   for (const profile of profiles) assert.equal(profile?.summary, "协作笔记");
   assert.deepEqual({ calls: llm.callCount, catalogs, slices }, { calls: 1, catalogs: 1, slices: 2 });
   assert.equal(snapshots, callers + 1, "check each read plus one final snapshot");
+  assert.equal(membershipChecks, 1, "one shared membership check before sending any sample");
 });
 
 test("in-flight profiles do not authorize readers, block exports or overwrite newer snapshots", { timeout: 5000 }, async t => {
@@ -583,5 +585,29 @@ test("multi-root partition (pt_*) compiles unified CorpusProfile across multiple
     assert.notEqual(second!.source_snapshot, first!.source_snapshot);
   } finally {
     await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("freezing during sampling or generation discards the entire in-flight summary", async t => {
+  const data_dir = await mkdtemp(join(tmpdir(), "corpus-frozen-"));
+  t.after(() => rm(data_dir, { recursive: true, force: true }));
+  for (const phase of ["before-slice", "after-slice", "model"]) {
+    const ipc = createMockSavaletdClient({ files: FILES, changes: [], evidences: EVIDENCES });
+    const freeze = () => ipc.setWorkspaceActivity!({ workspace_id: "ws_blog", frozen: true });
+    const slice = ipc.sliceDocument;
+    if (phase !== "model") ipc.sliceDocument = async args => {
+      if (phase === "before-slice") await freeze();
+      const r = await slice(args);
+      if (phase === "after-slice") await freeze();
+      return r;
+    };
+    const llm = new MockLlmGateway({ handler: async () => {
+      await freeze();
+      return { text: JSON.stringify({ summary: "obsolete" }) };
+    } });
+    const service = createCorpusProfileService({ ipc, llm, data_dir });
+    assert.equal(await service.getOrCompile(guestCtx(), "pt_blog", "blog-public"), null);
+    assert.equal(llm.callCount, phase === "model" ? 1 : 0);
+    assert.equal(await service.readCurrent(guestCtx(), "pt_blog", "blog-public", ["ws_blog"]), null);
   }
 });

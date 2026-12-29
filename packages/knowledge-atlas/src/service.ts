@@ -59,7 +59,20 @@ async function readSemanticCache(
   features: readonly AtlasDocFeature[],
 ): Promise<AtlasSemanticSnapshot | null> {
   const snapshot = await readJsonFile<AtlasSemanticSnapshot>(file);
-  if (!snapshot || snapshot.heuristic_revision === HEURISTIC_REVISION) return snapshot;
+  if (!snapshot) return null;
+  // A topic label or summary may describe a document that disappeared
+  // from a mixed workspace. Filtering the leaves would still expose it in
+  // the graph, in a fallback, or in the next incremental model request.
+  // Retain only membership hashes for delta detection, never old text.
+  const visible = new Set(features.map(f => f.doc_id));
+  if (Object.keys(snapshot.doc_hashes ?? {}).some(id => !visible.has(id)) ||
+      snapshot.domains.some(domain => domain.topics.some(topic => topic.doc_ids.some(id => !visible.has(id))))) {
+    return {
+      ...snapshot, compiler: "deterministic_semantic", domains: [], pending_doc_ids: [],
+      degraded: false, degraded_reason: undefined,
+    };
+  }
+  if (snapshot.heuristic_revision === HEURISTIC_REVISION) return snapshot;
   // 旧版兜底分类写死了领域和摘要。保留模型已归纳的专题，人工重命名和钉选仍在物化时应用。
   if (snapshot.compiler !== "llm_semantic") return null;
   const semantic = snapshot.domains.map((domain) => ({
@@ -408,6 +421,21 @@ export function createKnowledgeAtlasService(
     return { resolver, partitionOptions, activePartition, scopedFiles };
   }
 
+  // Feature extraction can span many RPCs. Check the current catalog
+  // again before sending a batch or returning a graph assembled earlier.
+  async function verifyRoots(files: readonly FileRecord[], visibleScopes: readonly string[]) {
+    if (!files.length || !deps.ipc.catalogSummary) return;
+    const latest = await deps.ipc.catalogSummary({ visible_scopes: [...visibleScopes] }).catch(error => {
+      if (error?.code === "METHOD_NOT_FOUND") return undefined;
+      throw error;
+    });
+    if (!latest) return;
+    const visible = new Set(latest.workspaces.map(row => JSON.stringify([row.workspace_id, row.visibility])));
+    if (files.some(f => !visible.has(JSON.stringify([f.workspace_id, f.visibility])))) {
+      throw new Error("Atlas partition unavailable");
+    }
+  }
+
   function computeDeltaDocIds(
     files: readonly FileRecord[],
     cached: AtlasSemanticSnapshot | null,
@@ -482,13 +510,20 @@ export function createKnowledgeAtlasService(
       return degradedSnap;
     }
 
+    const delta = computeDeltaDocIds(params.files, cached);
+    // A visibility-only reduction (including freeze) must not incur a
+    // full model run. Reads build a deterministic view until a new edit
+    // or an explicit full refresh. Unfreezing can reuse the original tree.
+    if (params.strategy === "incremental" && cached && !delta.addedOrChanged.length && delta.removed.length) {
+      return cached;
+    }
+    await verifyRoots(params.files, params.visibleScopes);
     const canIncremental =
       params.strategy === "incremental" &&
       cached !== null &&
       cached.compiler === "llm_semantic" &&
       cached.domains.length > 0;
 
-    const delta = computeDeltaDocIds(params.files, cached);
     // 若增量变更超过总文档的 50% 或新增文档 > 40 篇，自动升级为全量语义归纳以保持顶层结构均衡。
     const useIncremental =
       canIncremental &&
@@ -497,10 +532,7 @@ export function createKnowledgeAtlasService(
 
     try {
       let domains: AtlasTaxonomyDomain[] | null = null;
-      if (useIncremental && delta.addedOrChanged.length === 0 && delta.removed.length > 0) {
-        // 纯删除场景无需调 LLM，直接清理已删除文档并更新快照！
-        domains = syncDomainsHeuristically(cached!.domains, params.features, new Set(), false);
-      } else if (useIncremental && delta.addedOrChanged.length === 0 && delta.removed.length === 0) {
+      if (useIncremental && delta.addedOrChanged.length === 0) {
         domains = cached!.domains;
       } else if (useIncremental) {
         domains = await compileSemanticIncrementalWithLlm(
@@ -626,6 +658,7 @@ export function createKnowledgeAtlasService(
       now(),
     );
     const overrides = await readOverrides(overridePath(params.audience));
+    await verifyRoots(scopedFiles, params.visibleScopes);
     const nowIso = new Date(now()).toISOString();
     const currentSnapshot = computeFilesSnapshot(scopedFiles);
     const flightKey = `${params.audience}:${effectivePartitionId ?? "all"}`;
@@ -660,6 +693,7 @@ export function createKnowledgeAtlasService(
     const cacheFile = semanticCachePath(params.audience, effectivePartitionId);
     const cachedSemantic = await readSemanticCache(cacheFile, features);
     const delta = computeDeltaDocIds(scopedFiles, cachedSemantic);
+    const reducedOnly = delta.removed.length > 0 && !delta.addedOrChanged.length;
     const hasDrift =
       !cachedSemantic ||
       cachedSemantic.source_snapshot !== currentSnapshot ||
@@ -692,12 +726,12 @@ export function createKnowledgeAtlasService(
       degradedReason = degraded
         ? "尚未配置可用大模型，当前展示零成本确定性主题聚类"
         : undefined;
-      pendingDocs = llmAvailable() ? scopedFiles.length : 0;
+      pendingDocs = llmAvailable() && !reducedOnly ? scopedFiles.length : 0;
     }
 
     // 仅允许主人请求在有变更/待升级时异步触发后台增量整理；公开访客请求绝不触发在线 LLM！
     let compiling = inFlight.has(flightKey);
-    if (params.allowBackgroundLlm && hasDrift && scopedFiles.length > 0 && llmAvailable()) {
+    if (params.allowBackgroundLlm && hasDrift && !reducedOnly && scopedFiles.length > 0 && llmAvailable()) {
       triggerBackgroundCompile(flightKey, async () => {
         await runSemanticCompile({
           audience: params.audience,

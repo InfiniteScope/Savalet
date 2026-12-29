@@ -11,6 +11,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import {
+  ApiError,
   runRecallTest,
   saveRagSettings,
   updateKnowledgePartition,
@@ -25,6 +26,7 @@ import type {
   SearchMode,
 } from "../lib/types.ts";
 import { modelDiagnostic, modelError } from "../lib/model-services.ts";
+import { allFrozen, folderLabel } from "../lib/folder-activity.ts";
 import { SearchIcon } from "./icons.tsx";
 import { RecallMissNotebook } from "./RecallMissNotebook.tsx";
 
@@ -237,6 +239,7 @@ export function RecallTestPanel({
   }, [scopeKey, partitions]);
 
   const missingPartition = scopeKey.startsWith("pt:") && !selectedPartition;
+  const frozen = allFrozen(selectedPartition?.roots ?? []);
 
   const effectiveBase = useMemo<RagRetrievalSettings>(() => {
     const ov = selectedPartition?.rag_overrides;
@@ -260,7 +263,7 @@ export function RecallTestPanel({
   const [lastRun, setLastRun] = useState<{
     scope: string; query: string; params: RagRetrievalSettings; response: RecallTestResponse;
   } | null>(null);
-  const result = !missingPartition && lastRun && lastRun.scope === scopeKey &&
+  const result = !missingPartition && !frozen && lastRun && lastRun.scope === scopeKey &&
     lastRun.query === query.trim() && lastRun.params === testParams ? lastRun.response : null;
 
   useEffect(() => {
@@ -281,7 +284,7 @@ export function RecallTestPanel({
 
   const executeSearch = async (rawQuery: string) => {
     const trimmed = rawQuery.trim();
-    if (!trimmed || running || missingPartition) return;
+    if (!trimmed || running || missingPartition || frozen) return;
     setLastRun(null);
     setRunning(true);
     setError(null);
@@ -302,7 +305,9 @@ export function RecallTestPanel({
       ].slice(0, MAX_HISTORY);
       setHistory(nextHistory);
     } catch (err) {
-      setError(modelError(en, err, tr("召回测试失败", "Recall test failed. Try again.")));
+      setError(err instanceof ApiError && err.code === "WORKSPACE_FROZEN"
+        ? tr("目录已冻结，请先解冻或选择其他范围。", "Unfreeze the folder or choose another scope.")
+        : modelError(en, err, tr("召回测试失败", "Recall test failed. Try again.")));
     } finally {
       setRunning(false);
     }
@@ -366,8 +371,8 @@ export function RecallTestPanel({
           {missingPartition && <option disabled value={scopeKey}>{tr("分区不可用，请重新选择", "Partition unavailable. Choose another.")}</option>}
           <option value="all">{tr("全部默认检索范围", "Default search scope")}</option>
           {partitions.map((pt) => (
-            <option key={pt.id} value={`pt:${pt.id}`}>
-              {tr("分区：", "Partition · ")}{pt.name} ({pt.indexed_count}/{pt.file_count})
+            <option key={pt.id} value={`pt:${pt.id}`} disabled={allFrozen(pt.roots)}>
+              {tr("分区：", "Partition · ")}{pt.name} ({folderLabel(pt.roots, en) || `${pt.indexed_count}/${pt.file_count}`})
             </option>
           ))}
         </select>
@@ -445,7 +450,7 @@ export function RecallTestPanel({
         <button
           type="submit"
           className="v2-mc-primary"
-          disabled={running || missingPartition || query.trim().length === 0}
+          disabled={running || missingPartition || frozen || query.trim().length === 0}
         >
           {running ? tr("检索中…", "Searching…") : tr("执行测试", "Run test")}
         </button>

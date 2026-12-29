@@ -54,6 +54,7 @@ import {
   saveHarnessSettings,
   scanPartition,
   scanWorkspace,
+  setFolderActivity,
   streamChat,
   synthesizeProfileFromKnowledge,
   toggleMaximizeDesktopWindow,
@@ -144,6 +145,8 @@ import { EvidencePanel } from "./components/EvidencePanel.tsx";
 import { CitationGuideOverlay } from "./components/CitationGuideOverlay.tsx";
 import { TurnMinimapRail } from "./components/TurnMinimapRail.tsx";
 import { KnowledgeOrgPanel } from "./components/KnowledgeOrgPanel.tsx";
+import { allFrozen, folderScopeKey, type ChangeFolderActivity } from "./lib/folder-activity.ts";
+import type { FolderOperation } from "./components/FolderActivity.tsx";
 import { TraceTimeline } from "./components/TraceTimeline.tsx";
 import { useSidebarCounts } from "./lib/use-sidebar-counts.ts";
 import { CloseChoice, useDesktopShell } from "./components/DesktopShell.tsx";
@@ -321,6 +324,9 @@ function newMessageId(prefix: string): string {
 
 function describeError(error: unknown, fallback: string, en = false): string {
   if (error instanceof ApiError) {
+    if (error.code === "WORKSPACE_FROZEN") return en ? "Folder frozen. Unfreeze it or choose another library." : "目录已冻结，请先解冻或选择其他知识库。";
+    if (error.code === "WORKSPACE_ACTIVITY_UNSUPPORTED") return en ? "Update the local data service first." : "请先更新本地数据服务。";
+    if (error.code === "WORKSPACE_ACTIVITY_UNAVAILABLE") return en ? "Cannot verify folder status. Try again." : "未能确认目录状态，请重试。";
     if (error.code === "WORK_TASK_CONFLICT") return en ? "Progress or workspace changed. Check the task and files." : "进度或工作区已变更，请重新核对任务和文件。";
     if (error.code === "WORK_TASK_FORBIDDEN") return en ? "Current permissions prevent resuming this task." : "当前权限无法继续此任务。";
     if (error.code === "SKILL_COMMAND_INVALID") return en ? "Use /skill followed by the resource ID and your task." : "请在 /skill 后填写资源标识和任务，两者用空格分隔。";
@@ -629,6 +635,11 @@ export function App() {
   const [workspaces, setWorkspaces] = useState<WorkspaceInfo[]>([]);
   const [knowledgeGroups, setKnowledgeGroups] = useState<KnowledgeGroup[]>([]);
   const [knowledgePartitions, setKnowledgePartitions] = useState<KnowledgePartitionInfo[]>([]);
+  const availableFolders = useMemo(() => folderScopeKey(knowledgePartitions), [knowledgePartitions]);
+  const frozenPartitions = useMemo(() => new Set(knowledgePartitions.filter(p => allFrozen(p.roots)).map(p => p.id)), [knowledgePartitions]);
+  useEffect(() => { setAtlasSummary(null); }, [availableFolders]);
+  const [folderOperation, setFolderOperation] = useState<FolderOperation>();
+  const folderSaving = useRef<FolderOperation | null>(null);
   const [knowledgeLoading, setKnowledgeLoading] = useState(false);
   const [knowledgeError, setKnowledgeError] = useState("");
   const knowledgeFetchSeq = useRef(0);
@@ -871,6 +882,8 @@ export function App() {
               name: root.name,
               visibility: partition.scope,
               allow_owner_write: root.allow_owner_write,
+              frozen: root.frozen,
+              auto_update: root.auto_update,
               path: root.path,
             })),
           ),
@@ -1201,6 +1214,8 @@ export function App() {
     setKnowledgeLoading(false);
     setKnowledgeError("");
     setCanManageLocal(false);
+    setFolderOperation(undefined);
+    folderSaving.current = null;
     setKnowledgePartitions([]);
     setKnowledgeGroups([]);
     setWorkspaces([]);
@@ -1841,6 +1856,7 @@ export function App() {
 
   const handleCompactNow = useCallback(async (): Promise<void> => {
     if (!isOwner || compacting || busy) return;
+    const en = language === "en";
     setCompacting(true);
     try {
       const result = await compactPersistedSession(sessionId);
@@ -1848,18 +1864,22 @@ export function App() {
       setActiveCheckpoints(result.session.checkpoints ?? []);
       if (result.compacted && result.checkpoint) {
         showToast(
-          `压缩完成：${formatCompactTokens(result.checkpoint.tokens_before)} → ${formatCompactTokens(result.checkpoint.tokens_after)} tokens（原文完整保留）`,
+          en ? `Compacted from ${formatCompactTokens(result.checkpoint.tokens_before)} to ${formatCompactTokens(result.checkpoint.tokens_after)} tokens. Original messages kept.`
+            : `压缩完成：${formatCompactTokens(result.checkpoint.tokens_before)} → ${formatCompactTokens(result.checkpoint.tokens_after)} tokens（原文完整保留）`,
         );
       } else {
-        showToast(result.reason ?? "当前活跃消息较少，暂无需压缩。");
+        showToast(en ? "No messages to compact yet." : result.reason ?? "当前活跃消息较少，暂无需压缩。");
       }
       await loadSessions();
     } catch (error) {
-      showToast(describeError(error, "手动压缩上下文失败"), "error");
+      showToast(error instanceof ApiError && error.code === "WORKSPACE_FROZEN"
+        ? (en ? "This chat may include frozen folders. Unfreeze them before compacting."
+          : "此会话可能包含已冻结目录的资料，请先解冻相关目录再压缩。")
+        : describeError(error, en ? "Could not compact this chat." : "手动压缩上下文失败", en), "error");
     } finally {
       setCompacting(false);
     }
-  }, [busy, compacting, isOwner, loadSessions, sessionId, showToast]);
+  }, [busy, compacting, isOwner, language, loadSessions, sessionId, showToast]);
 
   const handleExportSessionMarkdown = useCallback(
     async (targetId: string): Promise<void> => {
@@ -1951,6 +1971,10 @@ export function App() {
       if (ownerView && activePartitionId && !current.knowledgePartitions.some(row => row.id === activePartitionId)) {
         showToast(current.en ? "Choose an available folder or All knowledge before sending."
           : "原目录不可用。请重新选择范围，或明确选择「全部知识库」。");
+        return;
+      }
+      if (ownerView && activePartitionId && allFrozen(current.knowledgePartitions.find(row => row.id === activePartitionId)?.roots ?? [])) {
+        showToast(current.en ? "Folder frozen. Unfreeze it or choose another library." : "目录已冻结，请先解冻或选择其他知识库。");
         return;
       }
       if (!task && raw && (input.trim() || attachments.length)) {
@@ -2400,6 +2424,51 @@ export function App() {
   }, [authMode, language, resetConversation, showToast]);
 
   // ---------- 知识库分区、分组与扫描 ----------
+  const changeFolderActivity = useCallback<ChangeFolderActivity>(async (root, field, value) => {
+    const { ownerView, knowledgePartitions } = currentComposer.current;
+    if (!ownerView || !canManageLocal || folderSaving.current) return;
+    const current = knowledgePartitions.flatMap(p => p.roots).find(r => r.workspace_id === root.workspace_id);
+    if (!current || current.path !== root.path || current.added_at !== root.added_at ||
+        current.frozen !== root.frozen || current.auto_update !== root.auto_update || current.activity_error) {
+      showToast(currentComposer.current.en ? "Folder changed. Refresh and try again." : "目录状态已变化，请刷新后重试。");
+      return;
+    }
+    const operation = { root, field, value };
+    folderSaving.current = operation;
+    setFolderOperation(operation);
+    const valid = () => folderSaving.current === operation && currentComposer.current.ownerView;
+    try {
+      const lastSaved = await setFolderActivity(root.workspace_id, field, value);
+      if (!valid()) return;
+      // Invalidate older GETs immediately. Reloading the catalog may fail
+      // after the daemon has already persisted this change.
+      ++knowledgeFetchSeq.current;
+      setKnowledgePartitions(rows => rows.map(p => ({ ...p, roots: p.roots.map(r =>
+        r.workspace_id === root.workspace_id && r.path === root.path && r.added_at === root.added_at
+          ? { ...r, ...lastSaved, activity_error: undefined } : r) })));
+      setWorkspaces(rows => rows.map(r => r.id === root.workspace_id ? { ...r, ...lastSaved, activity_error: undefined } : r));
+      setCatalogRefreshToken(token => token + 1);
+      setFolderOperation(undefined);
+      const en = currentComposer.current.en;
+      showToast(root.name + " · " + (lastSaved.frozen ? (en ? "Frozen" : "已冻结")
+        : lastSaved.auto_update ? (en ? "Auto-update on" : "已开启自动更新") : (en ? "Manual updates" : "已切换为手动更新")));
+      void loadKnowledgeOrg();
+    } catch (err) {
+      if (!valid()) return;
+      const en = currentComposer.current.en;
+      const error = err instanceof ApiError && err.code.startsWith("WORKSPACE_")
+        ? describeError(err, en ? "Could not save" : "保存失败", en)
+        : en ? "Save not confirmed. Check the folder and retry." : "未确认保存，请核对目录后重试。";
+      setFolderOperation({ ...operation, error });
+      // The response could have been lost after a successful write.
+      void loadKnowledgeOrg();
+    } finally {
+      if (folderSaving.current === operation) folderSaving.current = null;
+    }
+  }, [canManageLocal, loadKnowledgeOrg, showToast]);
+  const folderControls = useMemo(() => ({ operation: folderOperation, change: changeFolderActivity, reload: loadKnowledgeOrg }),
+    [folderOperation, changeFolderActivity, loadKnowledgeOrg]);
+
   const handleScanWorkspace = useCallback(
     async (workspaceIdToScan: string): Promise<void> => {
       try {
@@ -2408,9 +2477,10 @@ export function App() {
         const changes = result.results.reduce((sum, item) => sum + Number(item.changes_count ?? 0), 0);
         await loadKnowledgeOrg();
         setCatalogRefreshToken((token) => token + 1);
-        showToast(`目录增量扫描完成：${files} 个文件，${changes} 条变更。`);
+        showToast(currentComposer.current.en ? `Scan complete · ${files} files · ${changes} changes` : `目录增量扫描完成：${files} 个文件，${changes} 条变更。`);
       } catch (error) {
-        throw new Error(describeError(error, "扫描失败"));
+        const en = currentComposer.current.en;
+        throw new Error(describeError(error, en ? "Scan failed" : "扫描失败", en));
       }
     },
     [loadKnowledgeOrg, showToast],
@@ -2427,13 +2497,15 @@ export function App() {
         const changes = result.results.reduce((sum, item) => sum + Number(item.changes_count ?? 0), 0);
         await loadKnowledgeOrg();
         setCatalogRefreshToken((token) => token + 1);
-        showToast(
-          mode === "full"
-            ? `分区全量重建索引已启动：共 ${files} 个文件正在后台按最新分块/向量设置重算。`
-            : `分区增量扫描完成：${files} 个文件，${changes} 条变更。`,
-        );
+        const en = currentComposer.current.en;
+        const count = result.skipped_frozen?.length;
+        const skipped = count ? (en ? ` · Skipped ${count} frozen` : ` · 已跳过 ${count} 个冻结目录`) : "";
+        showToast((mode === "full"
+          ? en ? `Rebuild queued · ${files} files` : `已提交重建任务 · ${files} 个文件`
+          : en ? `Scan complete · ${files} files · ${changes} changes` : `增量扫描完成 · ${files} 个文件 · ${changes} 条变更`) + skipped);
       } catch (error) {
-        throw new Error(describeError(error, mode === "full" ? "分区全量重建失败" : "分区扫描失败"));
+        const en = currentComposer.current.en;
+        throw new Error(describeError(error, en ? "Scan failed" : mode === "full" ? "分区全量重建失败" : "分区扫描失败", en));
       }
     },
     [loadKnowledgeOrg, showToast],
@@ -4353,6 +4425,8 @@ export function App() {
 
           {centerView === "atlas" && ownerView ? (
             <AtlasView
+              key={availableFolders}
+              frozenPartitions={frozenPartitions}
               en={language === "en"}
               publicAccess={publicAccess}
               audience="owner"
@@ -4506,6 +4580,7 @@ export function App() {
                 onDeletePartition={handleDeletePartition}
                 onScanPartition={handleScanPartition}
                 onScanWorkspace={handleScanWorkspace}
+                folderControls={folderControls}
                 onRemovePartitionRoot={handleRemovePartitionRoot}
                 onToggleRootWritePolicy={handleToggleWorkspaceWritePolicy}
                 onOpenDefaultNotesSettings={handleOpenDefaultNotesSettings}

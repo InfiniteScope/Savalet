@@ -323,6 +323,19 @@ export async function fetchWorkspaces(includePaths = false): Promise<WorkspaceIn
 
 export interface ScanResult {
   results: { workspace_id: string; scanned_files?: number; changes_count?: number }[];
+  skipped_frozen?: string[];
+}
+
+export async function setFolderActivity(workspaceId: string, field: "frozen" | "auto_update", value: boolean) {
+  const result = await requestJson<{ workspace_id: string; frozen: boolean; auto_update: boolean }>(
+    `/api/admin/workspaces/${encodeURIComponent(workspaceId)}/activity`,
+    { method: "PATCH", body: JSON.stringify({ [field]: value }) },
+  );
+  if (result?.workspace_id !== workspaceId || result[field] !== value ||
+      typeof result.frozen !== "boolean" || typeof result.auto_update !== "boolean") {
+    throw new ApiError(502, "WORKSPACE_ACTIVITY_UNAVAILABLE");
+  }
+  return { frozen: result.frozen, auto_update: result.auto_update };
 }
 
 export async function scanWorkspace(workspaceId?: string): Promise<ScanResult> {
@@ -795,6 +808,7 @@ export async function scanPartition(
     results: Array.isArray(payload.results)
       ? (payload.results as ScanResult["results"])
       : [],
+    skipped_frozen: Array.isArray(payload.skipped_frozen) ? payload.skipped_frozen as string[] : [],
     profile_compiling: payload.profile_compiling === true,
   };
 }

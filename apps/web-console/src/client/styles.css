@@ -2657,6 +2657,7 @@ select:disabled { opacity: .6; cursor: not-allowed; }
 /* 分区的分组选择器在详情内，列表只保留打开、切换范围。 */
 .korg-pt-card {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   padding: 0 8px;
   border-radius: var(--r-item);
@@ -2701,6 +2702,14 @@ select:disabled { opacity: .6; cursor: not-allowed; }
   color: inherit;
   font-size: 11px;
 }
+.sv-folder-status { color: var(--accent-teal); font-weight: 550; }
+.sv-folder-notice {
+  flex-basis: 100%; display: flex; align-items: center; gap: 6px;
+  font-size: 12px; color: var(--ink-secondary); line-height: 1.5; padding: 2px 0 6px;
+}
+.sv-folder-notice span { min-width: 0; overflow-wrap: anywhere; }
+.sv-folder-notice[role=alert] { color: var(--accent-red); }
+.sv-folder-notice button { flex: none; }
 .korg-attributes .tag::before { content: "·"; margin-right: 8px; }
 .korg-use, .korg-more, .korg-refresh, .korg-group-head .korg-xs-btn {
   flex: none;
@@ -3956,6 +3965,11 @@ select:disabled { opacity: .6; cursor: not-allowed; }
 }
 .sv-action-menu button svg { flex: none; }
 .sv-action-menu button span { flex: 1; min-width: 0; }
+.sv-action-menu button:has(small) { padding-block: 6px; }
+.sv-action-menu button small {
+  display: block; max-width: 22em; margin-top: 2px; color: var(--ink-muted);
+  font-size: 12px; line-height: 1.5; white-space: normal; overflow-wrap: anywhere;
+}
 .sv-action-menu button[aria-checked=true] { color: var(--accent-teal); font-weight: 600; }
 .sv-action-menu button:is(:hover,:focus-visible) { background: var(--bg-hover); outline-offset: -2px; }
 .sv-action-menu button[data-danger=true] { color: var(--accent-red); }

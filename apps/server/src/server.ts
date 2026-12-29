@@ -28,6 +28,7 @@ import { homedir, platform, release, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { transferRequest } from "./data-transfer.ts";
+import { activityBlock, activityFields, activityForFolders, historyStart, needsSourceScope, workspaceActivity } from "./workspace-activity.ts";
 import { TransferError } from "./transfer-snapshot.ts";
 import {
   isPreviewSensitiveFile, pathsOverlap, realPathOrSelf, resolveNotesDirectory,
@@ -1407,6 +1408,7 @@ export async function createSavaletServer(
 
   const DOMAIN_SCOPE_RE = /^domain:[a-z0-9_-]{2,40}$/;
   let learningEpoch = 0;
+  let folderEpoch = 0;
   let pendingExtractions = 0;
   let profileSyncInFlight: Promise<{
     created: UserProfileEntry[];
@@ -1444,11 +1446,15 @@ export async function createSavaletServer(
     }
   }
 
-  async function recentProfileConversations(): Promise<ConversationProfileSource[]> {
+  async function recentProfileConversations(status?: Awaited<ReturnType<typeof folderActivity>>): Promise<ConversationProfileSource[]> {
     const conversations: ConversationProfileSource[] = [];
     try {
+      const blocked = blockedFolders(status ?? await folderActivity());
       for (const session of await sessionStore.recentSessions(30)) {
         if (session.messages.length === 0) continue;
+        if (blocked.size && (session.cached_sources
+          ? [...session.cached_sources].some(id => !id || blocked.has(id))
+          : historyStart(session.messages, blocked))) continue;
         conversations.push({
           session_id: session.session_id,
           title: session.messages.some(msg => msg.exclude_from_profile) ? "" : session.title,
@@ -1502,9 +1508,12 @@ export async function createSavaletServer(
     }
 
     const epoch = learningEpoch;
+    const catalogEpoch = folderEpoch;
     const work = background.run("profile", async () => {
+      const activity = await folderActivity();
       const privateWorkspaces = conversationsOnly ? [] : config.workspaces.filter(
         (ws) =>
+          !activityBlock(activity, ws.id) &&
           !ws.visibility.startsWith("blog-public") &&
           ctx.viewer.visible_scopes.includes(ws.visibility),
       );
@@ -1514,6 +1523,7 @@ export async function createSavaletServer(
       let totalScannedFiles = 0;
 
       for (const ws of privateWorkspaces.slice(0, 12)) {
+        if (catalogEpoch !== folderEpoch) break;
         try {
           const scopes = workspaceScopeAliases(ws).filter(scope =>
             !scope.startsWith("blog-public") && ctx.viewer.visible_scopes.includes(scope));
@@ -1590,10 +1600,11 @@ export async function createSavaletServer(
         }
       }
 
-      const conversations = await recentProfileConversations();
+      const conversations = await recentProfileConversations(activity);
 
       const hasSources = sources.length > 0 || conversations.length > 0;
-      if ((!hasSources && conversationsOnly) || (trigger === "auto" && (epoch !== learningEpoch || !isAutoProfileSyncEnabled()))) {
+      if (catalogEpoch !== folderEpoch ||
+          (!hasSources && conversationsOnly) || (trigger === "auto" && (epoch !== learningEpoch || !isAutoProfileSyncEnabled()))) {
         if (!hasSources) lastAutoProfileSyncAt = Date.now();
         return {
           created: [],
@@ -1624,7 +1635,8 @@ export async function createSavaletServer(
         conversations,
         conversations_only: conversationsOnly,
         mode: synthMode,
-        canLearn: () => trigger !== "auto" || (epoch === learningEpoch && isAutoProfileSyncEnabled()),
+        canLearn: () => catalogEpoch === folderEpoch &&
+          (trigger !== "auto" || (epoch === learningEpoch && isAutoProfileSyncEnabled())),
       });
       lastAutoProfileSyncAt = Date.now();
       // Only the explicit profile refresh returns entries to the owner.
@@ -1896,6 +1908,8 @@ export async function createSavaletServer(
         (args.scope !== undefined && args.scope !== "" && args.scope !== scope)) {
       return denied("SCOPE_FORBIDDEN");
     }
+    const paused = activityBlock(await workspaceActivity(options.ipc, workspaceId), workspaceId);
+    if (paused) return denied(paused);
 
     const { rel_path } = args;
     if (typeof rel_path !== "string") return denied("INVALID_ARGUMENTS");
@@ -2487,6 +2501,27 @@ export async function createSavaletServer(
       const publicPartition = knowledgeOrg.findPartitionByScope(PUBLIC_GUEST_SCOPE);
       activePartitionOverrides = retrievalOverrides(publicPartition);
     }
+    // Never silently broaden an explicit scope. A multi-root library stays
+    // usable when only some of the mounted folders are paused.
+    const turnFolderEpoch = folderEpoch;
+    const folderStatus = owner && config.workspaces.length ? await folderActivity() : undefined;
+    const blocked = blockedFolders(folderStatus);
+    if (folderStatus) {
+      const explicit = ctx.location.workspace_id;
+      const targets = explicit ? [explicit] : selectedPartition?.roots.map(root => root.workspace_id);
+      if (targets?.length && targets.every(id => activityBlock(folderStatus, id))) {
+        if (targets.every(id => activityBlock(folderStatus, id) === "WORKSPACE_FROZEN")) {
+          return sendFailure(res, 409, "WORKSPACE_FROZEN");
+        }
+        return sendFailure(res, 503, "WORKSPACE_ACTIVITY_UNAVAILABLE");
+      }
+      if (blocked.size) {
+        ctx.viewer.visible_scopes = activeScopes(ctx.viewer.visible_scopes, blocked);
+        const allowed = allowedAutoWriteWorkspaces;
+        allowedAutoWriteWorkspaces = new Set(config.workspaces.filter(ws => !blocked.has(ws.id) &&
+          (!allowed || allowed.has(ws.id))).map(ws => ws.id));
+      }
+    }
     const effectiveRagConfig = ragSettings.resolveRetrieval(activePartitionOverrides);
     const activeRerankExecutor = effectiveRagConfig.rerank_enabled
       ? createRerankExecutor()
@@ -2525,14 +2560,16 @@ export async function createSavaletServer(
     // 主人多轮会话投影与检查点自动压缩（访客绝不读写主人持久化会话）。
     let autoCompaction: { checkpoint: CompactionCheckpoint; stats: SessionContextStats } | undefined;
     let projectedSessionCreatedAt: string | undefined;
+    let contextStart = 0;
     if (owner && !delegation && !command) {
       try {
         const currentSession = await sessionStore.ensureSession(ctx.session_id, {
           ...(requestedPartitionId ? { partition_id: requestedPartitionId } : {}),
         });
         projectedSessionCreatedAt = currentSession.created_at;
-        let projection = await sessionStore.projectContext(ctx.session_id, message);
-        if (projection.stats.needs_compaction) {
+        contextStart = historyStart(currentSession.messages, blocked);
+        let projection = await sessionStore.projectContext(ctx.session_id, message, contextStart);
+        if (!contextStart && projection.stats.needs_compaction && turnFolderEpoch === folderEpoch) {
           const compacted = await background.run("compression", () => sessionStore.compactSession(ctx.session_id, {
             mode: "auto",
             ...(llm ? { llm } : {}),
@@ -2594,7 +2631,7 @@ export async function createSavaletServer(
     let followUp: FileFollowUp | undefined;
     const resumeId = body.value.work_task_id;
     if (resumeId === undefined && owner && ctx.session_window) {
-      const { messages } = await sessionStore.ensureSession(ctx.session_id);
+      const messages = (await sessionStore.ensureSession(ctx.session_id)).messages.slice(contextStart);
       if (messages.at(-1)?.file_receipt) {
         const active = config.workspaces.find(item => item.id === ctx.location?.workspace_id);
         const root = active && approvalRoot(active.id);
@@ -2736,7 +2773,8 @@ export async function createSavaletServer(
                     const done = () => { pendingExtractions--; };
                     trackProfileJob(work.then(done, done));
                   },
-                  canLearn: () => learnFromExchange && exchangeEpoch === learningEpoch && isAutoProfileSyncEnabled(),
+                  canLearn: () => learnFromExchange && exchangeEpoch === learningEpoch &&
+                    turnFolderEpoch === folderEpoch && isAutoProfileSyncEnabled(),
                   partition_id: selectedPartition?.id ?? null,
                 }),
             }
@@ -2774,6 +2812,7 @@ export async function createSavaletServer(
         }
         const scopeIds = new Set(loopCtx.viewer.visible_scopes);
         const readable = config.workspaces.filter((ws) => scopeIds.has(ws.visibility) &&
+          (!folderStatus || !activityBlock(folderStatus, ws.id)) &&
           (!loopCtx.location?.workspace_id || loopCtx.location.workspace_id === ws.id) &&
           (!selectedPartition || selectedPartition.roots.some((root) => root.workspace_id === ws.id)));
         const readGuidance = [
@@ -2953,6 +2992,7 @@ export async function createSavaletServer(
         turnAbort.abort();
       }
     };
+    if (owner && turnFolderEpoch !== folderEpoch) return sendFailure(res, 503, "WORKSPACE_ACTIVITY_UNAVAILABLE");
     if (trackWork && (intent.change || resumeId)) {
       try {
         task = await serializeWorkspaceMutation(startWork);
@@ -3122,6 +3162,10 @@ export async function createSavaletServer(
         const externalLookup = answer.trace?.some(step => step.tool_name === "dsh.search");
         const recorded = await sessionStore.recordExchange(ctx.session_id, {
           expected_created_at: projectedSessionCreatedAt,
+          context_start: contextStart,
+          ...(needsSourceScope(answer) ? { source_folders: config.workspaces
+            .filter(ws => !blocked.has(ws.id) && workspaceScopeAliases(ws).some(scope => ctx.viewer.visible_scopes.includes(scope)))
+            .map(ws => ws.id) } : {}),
           user_message: recordedMessage,
           exclude_from_profile: !learnFromExchange || !!externalLookup,
           ...((command || externalLookup) && { exclude_from_context: true }),
@@ -3472,6 +3516,64 @@ export async function createSavaletServer(
 
   function workspaceListPayload() {
     return config.workspaces.map(workspaceSummary);
+  }
+
+  function folderActivity() {
+    return activityForFolders(options.ipc, config.workspaces.map(ws => ws.id));
+  }
+
+  // Check the target again when the owner accepts a proposal. Returning a
+  // cached receipt still takes precedence. A paused proposal can be retried
+  // or cancelled normally until its existing expiry; it never runs on thaw.
+  async function checkProposalFolder(res: ServerResponse, entry?: { workspace: string; running?: boolean }, direct?: unknown) {
+    const id = entry?.workspace ?? direct;
+    if (typeof id !== "string" || !id) return true;
+    const reason = activityBlock(await workspaceActivity(options.ipc, id), id);
+    if (!reason) return true;
+    if (entry) entry.running = false;
+    sendFailure(res, reason === "WORKSPACE_FROZEN" ? 409 : 503, reason);
+    return false;
+  }
+
+  function blockedFolders(status?: Awaited<ReturnType<typeof folderActivity>>) {
+    return new Set(config.workspaces.filter(ws => status && activityBlock(status, ws.id)).map(ws => ws.id));
+  }
+
+  function activeScopes(scopes: readonly string[], blocked: ReadonlySet<string>) {
+    const excluded = new Set(config.workspaces.filter(ws => blocked.has(ws.id)).flatMap(workspaceScopeAliases));
+    for (const ws of config.workspaces) {
+      if (!blocked.has(ws.id)) for (const alias of workspaceScopeAliases(ws)) excluded.delete(alias);
+    }
+    return scopes.filter(scope => !excluded.has(scope));
+  }
+
+  async function scanFolders(ids: string[], mode: "full" | "incremental") {
+    const status = await activityForFolders(options.ipc, ids);
+    if (ids.some(id => activityBlock(status, id) === "WORKSPACE_ACTIVITY_UNAVAILABLE")) {
+      throw new IpcClientError("WORKSPACE_ACTIVITY_UNAVAILABLE", "Cannot check folder activity");
+    }
+    const results = [];
+    const skipped: string[] = [];
+    for (const id of ids) {
+      if (activityBlock(status, id)) { skipped.push(id); continue; }
+      try {
+        const result = await options.ipc.scanWorkspace({ workspace_id: id, mode });
+        results.push({ workspace_id: id, ...result });
+      } catch (error) {
+        if (!(error instanceof IpcClientError) || error.code !== "WORKSPACE_FROZEN") throw error;
+        skipped.push(id);
+      }
+    }
+    if (skipped.length && !results.length) throw new IpcClientError("WORKSPACE_FROZEN", "Folder frozen");
+    return { results, ...(skipped.length ? { skipped_frozen: skipped } : {}) };
+  }
+
+  function scanFailure(res: ServerResponse, error: unknown) {
+    if (error instanceof IpcClientError) {
+      if (error.code === "WORKSPACE_FROZEN") return sendFailure(res, 409, error.code);
+      if (error.code === "WORKSPACE_ACTIVITY_UNAVAILABLE") return sendFailure(res, 503, error.code);
+    }
+    sendFailure(res, 502, "SCAN_FAILED");
   }
 
   function defaultNotesPayload() {
@@ -4166,7 +4268,7 @@ export async function createSavaletServer(
       (authenticateOwner(req).method !== "session_cookie" || isSameOriginStateChange(req));
   }
 
-  function compileOwnerPack(input: Record<string, unknown>) {
+  async function compileOwnerPack(input: Record<string, unknown>) {
     const { profile_only, partition_id, domain, include_drafts } = input;
     if ((profile_only !== undefined && typeof profile_only !== "boolean") ||
         (include_drafts !== undefined && typeof include_drafts !== "boolean") ||
@@ -4174,14 +4276,33 @@ export async function createSavaletServer(
         (domain !== undefined && typeof domain !== "string")) {
       throw new ContextPackError("INVALID_ARGUMENTS", "请重新选择画像场景和知识范围。");
     }
+    const previous = folderEpoch;
     const org = knowledgeOrg.list();
-    return compileContextPack({
-      ipc: options.ipc, allowed_scopes: ownerVisibleScopes(config),
-      groups: org.groups, partitions: org.partitions,
+    const status = profile_only ? undefined : await folderActivity();
+    const blocked = blockedFolders(status);
+    const partitions = org.partitions.flatMap(partition => {
+      const roots = partition.roots.filter(root => !blocked.has(root.workspace_id));
+      if (roots.length === partition.roots.length) return [partition];
+      if (status && partition.roots.some(root => activityBlock(status, root.workspace_id) === "WORKSPACE_ACTIVITY_UNAVAILABLE") &&
+          (!partition_id || partition_id === partition.id)) {
+        throw new ContextPackError("WORKSPACE_ACTIVITY_UNAVAILABLE", "目录状态暂时不可用，请稍后重试。", 503);
+      }
+      if (!roots.length && partition_id === partition.id) {
+        throw new ContextPackError("WORKSPACE_FROZEN", "所选分区已冻结，请先解冻目录。", 409);
+      }
+      return roots.length ? [{ ...partition, roots }] : [];
+    });
+    const pack = await compileContextPack({
+      ipc: options.ipc, allowed_scopes: activeScopes(ownerVisibleScopes(config), blocked),
+      groups: org.groups, partitions,
       profile_user: services.profile_user, profile_corpus: services.corpus_profile,
       user_id: OWNER_USER_ID, source_mode: "daemon", now: clock,
       domain, include_drafts, profile_only, partition_id,
     });
+    if (!profile_only && previous !== folderEpoch) {
+      throw new ContextPackError("CONTEXT_PACK_CHANGED", "目录状态已变化，请重新预览。", 409);
+    }
+    return pack;
   }
 
   async function handleAdmin(
@@ -4198,6 +4319,7 @@ export async function createSavaletServer(
     // A confirmed write must use the same workspace state for authorization and filesystem access.
     const workspaceMutation = deployment.mode === "local" && (
       (method === "PUT" && path === "/api/admin/workspaces/default-notes") ||
+      (method === "PATCH" && /^\/api\/admin\/workspaces\/[^/]+\/activity$/.test(path)) ||
       ((method === "PATCH" || method === "DELETE") &&
         /^\/api\/admin\/(?:workspaces|partitions)\/[^/]+$/.test(path)) ||
       (method === "DELETE" && /^\/api\/admin\/partitions\/[^/]+\/roots\/[^/]+$/.test(path)) ||
@@ -4531,6 +4653,7 @@ export async function createSavaletServer(
       const ctx = ownerContext({}, "");
       const { entry: boundApproval, reply } = await approvalRegistry.begin(ctx.viewer.user_id, VERIFIER_RUN_TOOL, body.value);
       if (reply) return sendJson(res, reply.status, reply.body);
+      if (!await checkProposalFolder(res, boundApproval, body.value.workspace_id)) return;
       const taskContext = { ...ctx, session_id: boundApproval?.session ?? ctx.session_id };
       let proposed: WorkRun | undefined;
       if (boundApproval?.work) {
@@ -4585,16 +4708,18 @@ export async function createSavaletServer(
 
     if (path === "/api/admin/workspaces") {
       if (req.method === "GET") {
-        if (url.searchParams.get("include_paths") === "1") {
+        const includePaths = url.searchParams.get("include_paths") === "1";
+        if (includePaths) {
           if (!requireLocalMachineAdmin(req, res)) return;
           if (hasProxyHeaders(req)) return sendFailure(res, 403, "ACTION_FORBIDDEN");
-          return sendJson(res, 200, {
-            workspaces: config.workspaces.map(ws => ({
-              ...workspaceSummary(ws), ...(isWorkspaceOwnerWritable(ws) ? { root_path: workspaceRoot(ws, cwd) } : {}),
-            })),
-          });
         }
-        sendJson(res, 200, { workspaces: workspaceListPayload() });
+        const activity = await folderActivity();
+        sendJson(res, 200, {
+          workspaces: config.workspaces.map(ws => ({
+            ...workspaceSummary(ws), ...activityFields(activity, ws.id),
+            ...(includePaths && isWorkspaceOwnerWritable(ws) ? { root_path: workspaceRoot(ws, cwd) } : {}),
+          })),
+        });
         return;
       }
       if (req.method !== "POST") return sendMethodNotAllowed(res, "GET, POST");
@@ -4778,6 +4903,49 @@ export async function createSavaletServer(
       return;
     }
 
+    const activityRoute = /^\/api\/admin\/workspaces\/([^/]+)\/activity$/.exec(path);
+    if (activityRoute) {
+      if (req.method !== "PATCH") return sendMethodNotAllowed(res, "PATCH");
+      if (deployment.mode !== "local" || !isLocalExtensionRequest(req)) return sendFailure(res, 403, "LOCAL_ONLY");
+      let id: string;
+      try { id = decodeURIComponent(activityRoute[1]!); } catch { return sendFailure(res, 400, "INVALID_ARGUMENTS"); }
+      if (!WORKSPACE_ID_PATTERN.test(id)) return sendFailure(res, 400, "INVALID_ARGUMENTS");
+      const body = await readJsonBody(req, 512);
+      if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+      const keys = Object.keys(body.value);
+      const field = keys[0];
+      if (keys.length !== 1 || (field !== "auto_update" && field !== "frozen")) return sendFailure(res, 400, "INVALID_ARGUMENTS");
+      const value = body.value[field];
+      if (typeof value !== "boolean") return sendFailure(res, 400, "INVALID_ARGUMENTS");
+      if (!config.workspaces.some(ws => ws.id === id)) return sendFailure(res, 404, "WORKSPACE_NOT_FOUND");
+      const before = await workspaceActivity(options.ipc, id);
+      if (!options.ipc.setWorkspaceActivity || before === "unsupported") return sendFailure(res, 501, "WORKSPACE_ACTIVITY_UNSUPPORTED");
+      const previous = before instanceof Map && before.get(id);
+      if (!previous) return sendFailure(res, 503, "WORKSPACE_ACTIVITY_UNAVAILABLE");
+      if (field === "auto_update" && previous.frozen) return sendFailure(res, 409, "WORKSPACE_FROZEN");
+      if (previous[field] === value) return sendJson(res, 200, { workspace_id: id, ...activityFields(before, id) });
+      try {
+        const row = await options.ipc.setWorkspaceActivity({ workspace_id: id, [field]: value });
+        if (row.workspace_id !== id || row[field] !== value ||
+            typeof row.auto_update !== "boolean" || typeof row.frozen !== "boolean") {
+          return sendFailure(res, 503, "WORKSPACE_ACTIVITY_UNAVAILABLE");
+        }
+        activeAudit.record(ownerContext({ workspace_id: id }, ""), "workspace.set_activity",
+          { workspace_id: id, [field]: value }, decisionOf(true, "ALLOWED"));
+        sendJson(res, 200, { workspace_id: id, frozen: row.frozen, auto_update: row.auto_update });
+      } catch (error) {
+        if (error instanceof IpcClientError) {
+          if (error.code === "METHOD_NOT_FOUND") return sendFailure(res, 501, "WORKSPACE_ACTIVITY_UNSUPPORTED");
+          if (error.code === "WORKSPACE_NOT_FOUND") return sendFailure(res, 404, "WORKSPACE_NOT_FOUND");
+        }
+        sendFailure(res, 503, "WORKSPACE_ACTIVITY_UNAVAILABLE");
+      } finally {
+        // The daemon may have committed a change even when its reply was lost.
+        if (field === "frozen") folderEpoch++;
+      }
+      return;
+    }
+
     const workspaceRoute = /^\/api\/admin\/workspaces\/([^/]+)$/.exec(path);
     if (workspaceRoute) {
       if (req.method !== "PATCH" && req.method !== "DELETE") return sendMethodNotAllowed(res, "PATCH, DELETE");
@@ -4862,7 +5030,7 @@ export async function createSavaletServer(
     async function knowledgeOrgPayload(reqObj: IncomingMessage): Promise<Record<string, unknown>> {
       knowledgeOrg.syncWithWorkspaces(config.workspaces);
       const { groups, partitions } = knowledgeOrg.list();
-      const stats = await collectWorkspaceFileStats();
+      const [stats, activity] = await Promise.all([collectWorkspaceFileStats(), folderActivity()]);
       const wsById = new Map(config.workspaces.map((ws) => [ws.id, ws]));
       const local = deployment.mode === "local" && isDirectLoopback(reqObj) && !hasProxyHeaders(reqObj);
       const enrichedPartitions = partitions.map((partition) => {
@@ -4875,6 +5043,7 @@ export async function createSavaletServer(
           totalIndexed += stat.indexed_count;
           return {
             ...root,
+            ...activityFields(activity, root.workspace_id),
             ...(local && wsCfg ? { resolved_path: workspaceRoot(wsCfg, cwd) } : {}),
             ...(typeof wsCfg?.embed_enabled === "boolean"
               ? { embed_enabled: wsCfg.embed_enabled }
@@ -5363,24 +5532,17 @@ export async function createSavaletServer(
         decisionOf(true, "ALLOWED"),
       );
       try {
-        const results = [];
-        for (const root of targetPartition.roots) {
-          const result = await options.ipc.scanWorkspace({
-            workspace_id: root.workspace_id,
-            mode,
-          });
-          results.push({ workspace_id: root.workspace_id, ...result });
-        }
+        const scan = await scanFolders(targetPartition.roots.map(root => root.workspace_id), mode);
         const profileCompiling = scheduleCorpusProfile(ctx, targetPartition.id, targetPartition.scope);
         knowledgeAtlas.scheduleAutoSync(ownerVisibleScopes(config), partitionId);
         scheduleAutoProfileSync(1500);
         sendJson(res, 200, {
           partition_id: partitionId,
-          results,
+          ...scan,
           profile_compiling: profileCompiling,
         });
-      } catch {
-        sendFailure(res, 502, "SCAN_FAILED");
+      } catch (error) {
+        scanFailure(res, error);
       }
       return;
     }
@@ -5937,16 +6099,12 @@ export async function createSavaletServer(
         decisionOf(true, "ALLOWED"),
       );
       try {
-        const results = [];
-        for (const workspaceId of targets) {
-          const result = await options.ipc.scanWorkspace({ workspace_id: workspaceId, mode });
-          results.push({ workspace_id: workspaceId, ...result });
-        }
+        const scan = await scanFolders(targets, mode);
         knowledgeAtlas.scheduleAutoSync(ownerVisibleScopes(config), null);
         scheduleAutoProfileSync(1500);
-        sendJson(res, 200, { results });
-      } catch {
-        sendFailure(res, 502, "SCAN_FAILED");
+        sendJson(res, 200, scan);
+      } catch (error) {
+        scanFailure(res, error);
       }
       return;
     }
@@ -6571,6 +6729,7 @@ export async function createSavaletServer(
       const tool = isPatch ? (patchPlugin === LOCAL_NOTES_PLUGIN_ID ? LOCAL_PATCH_TOOL : RESEARCH_PATCH_TOOL) : LOCAL_NOTES_TOOL_NAME;
       const { entry: boundApproval, reply } = await approvalRegistry.begin(ctx.viewer.user_id, tool, body.value);
       if (reply) return sendJson(res, reply.status, reply.body);
+      if (!await checkProposalFolder(res, boundApproval, isPatch ? workspaceId : undefined)) return;
       const taskContext = { ...ctx, session_id: boundApproval?.session ?? ctx.session_id };
       let proposed: WorkRun | undefined;
       if (boundApproval?.work) {
@@ -6807,6 +6966,14 @@ export async function createSavaletServer(
       if (req.method !== "POST") return sendMethodNotAllowed(res, "POST");
       const sessionId = decodeURIComponent(sessionCompactMatch[1] ?? "");
       try {
+        const activity = await folderActivity();
+        const paused = blockedFolders(activity);
+        if (paused.size && historyStart((await sessionStore.getSession(sessionId))?.session.messages ?? [], paused)) {
+          if ([...paused].some(id => activityBlock(activity, id) === "WORKSPACE_ACTIVITY_UNAVAILABLE")) {
+            return sendFailure(res, 503, "WORKSPACE_ACTIVITY_UNAVAILABLE");
+          }
+          return sendFailure(res, 409, "WORKSPACE_FROZEN");
+        }
         const result = await background.run("compression", () => sessionStore.compactSession(sessionId, {
           mode: "manual",
           ...(llm ? { llm } : {}),
@@ -8337,6 +8504,13 @@ export async function createSavaletServer(
         }
       }
 
+      const activity = await folderActivity();
+      const selectedIds = targetWorkspaceId ? [targetWorkspaceId] :
+        partitionId ? knowledgeOrg.findPartition(partitionId)?.roots.map(root => root.workspace_id) : undefined;
+      if (selectedIds?.length && selectedIds.every(id => activityBlock(activity, id))) {
+        if (selectedIds.every(id => activityBlock(activity, id) === "WORKSPACE_FROZEN")) return sendFailure(res, 409, "WORKSPACE_FROZEN");
+        return sendFailure(res, 503, "WORKSPACE_ACTIVITY_UNAVAILABLE");
+      }
       const rawOverrides = isRecord(body.value.overrides) ? body.value.overrides : undefined;
       const effectiveParams = ragSettings.resolveRetrieval(
         targetPartitionOverrides,

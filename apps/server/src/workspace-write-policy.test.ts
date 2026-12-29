@@ -12,7 +12,7 @@ import {
 import { LlmGatewayError, MockLlmGateway } from "@savalet/llm-gateway";
 import { handleRequest } from "@savalet/orchestrator";
 import { ToolRuntime } from "@savalet/tool-runtime";
-import { createSavaletServer, normalizeAppConfig, parseConfigYaml, type SavaletServerOptions } from "./index.ts";
+import { confirmCliPatch, createSavaletServer, normalizeAppConfig, parseConfigYaml, type SavaletServerOptions } from "./index.ts";
 import { createWorkspaceTools } from "./workspace-tools.ts";
 import { createApprovalRegistry } from "./approvals.ts";
 import { createSessionStore } from "./sessions.ts";
@@ -149,6 +149,169 @@ const PATCH_NOTE = {
   workspace_id: MOUNTED_ID, scope: "ws:mounted", rel_path: "research.md",
   target_text: "original", replacement_text: "revised",
 };
+
+test("folder activity belongs to the local owner, survives an app restart and never edits the write grant", async t => {
+  const f = await start(t);
+  const path = WORKSPACES + "/" + MOUNTED_ID + "/activity";
+  const change = (body: unknown) => f.request("PATCH", path, body);
+  const snapshot = async () => {
+    const row = await f.root(MOUNTED_ID);
+    return [row.frozen, row.auto_update, row.allow_owner_write];
+  };
+  assert.deepEqual(await snapshot(), [false, true, false]);
+  assert.notEqual((await f.request("PATCH", path, { frozen: true }, false)).status, 200);
+  assert.equal((await f.request("PATCH", path, { frozen: true }, true, { "X-Forwarded-For": "127.0.0.1" })).status, 403);
+  for (const body of [{}, { frozen: "false" }, { auto_update: 0 }, { frozen: true, auto_update: false },
+    { frozen: true, allow_owner_write: true }, { frozen: false, workspace_id: "ws_public" }]) {
+    assert.equal((await change(body)).status, 400);
+  }
+  assert.equal((await f.request("PATCH", WORKSPACES + "/absent/activity", { frozen: true })).status, 404);
+  assert.equal((await change({ auto_update: false })).status, 200);
+  assert.deepEqual(await snapshot(), [false, false, false]);
+  const scan = () => f.request("POST", "/api/admin/scan", { workspace_id: MOUNTED_ID });
+  assert.equal((await scan()).status, 200);
+  assert.equal((await change({ frozen: true })).status, 200);
+  assert.equal((await change({ auto_update: true })).status, 409);
+  assert.deepEqual(await snapshot(), [true, false, false]);
+  assert.equal((await scan()).body.error, "WORKSPACE_FROZEN");
+  const all = await f.request("POST", "/api/admin/scan", {});
+  assert.deepEqual(all.body.skipped_frozen, [MOUNTED_ID]);
+  assert.equal(all.body.results.length, 2);
+  const org = (await f.request("GET", "/api/admin/knowledge")).body;
+  const partition = org.partitions.find((pt: {scope: string}) => pt.scope === "ws:mounted");
+  assert.equal((await f.request("POST", "/api/admin/partitions/" + partition.id + "/scan", {mode:"full"})).body.error, "WORKSPACE_FROZEN");
+  for (const target of [{ workspace_id: MOUNTED_ID }, { partition_id: partition.id }]) {
+    const response = await f.request("POST", "/api/chat", { message: "What files do I have?", ...target });
+    assert.equal(response.body.error, "WORKSPACE_FROZEN");
+  }
+  await f.restart();
+  assert.deepEqual(await snapshot(), [true, false, false]);
+  assert.equal((await change({ frozen: false })).status, 200);
+  assert.deepEqual(await snapshot(), [false, false, false]);
+  assert.equal((await scan()).status, 200);
+  assert.equal((await change({ auto_update: true })).status, 200);
+  assert.deepEqual(await snapshot(), [false, true, false]);
+  assert.equal(f.changes.length, 0);
+  const hosted = await start(t, { serverMode: true });
+  assert.equal((await hosted.request("PATCH", path, { frozen: true })).status, 403);
+});
+
+test("folder activity distinguishes a failed save, an offline daemon and an outdated daemon", async t => {
+  const f = await start(t);
+  const path = WORKSPACES + "/" + MOUNTED_ID + "/activity";
+  const change = () => f.request("PATCH", path, { frozen: true });
+  const { workspaceActivity, setWorkspaceActivity } = f.ipc;
+  const offline = async () => { throw new IpcClientError("IPC_TIMEOUT", "not a UI message"); };
+  f.ipc.setWorkspaceActivity = offline;
+  assert.equal((await change()).status, 503);
+  assert.equal((await f.root(MOUNTED_ID)).frozen, false);
+  f.ipc.setWorkspaceActivity = setWorkspaceActivity;
+  assert.equal((await change()).status, 200);
+  f.ipc.workspaceActivity = offline;
+  const unknown = await f.root(MOUNTED_ID);
+  assert.equal(unknown.activity_error, "unavailable");
+  assert.equal(unknown.frozen, undefined);
+  assert.equal((await change()).status, 503);
+  assert.equal((await f.request("POST", "/api/admin/scan", { workspace_id: MOUNTED_ID })).status, 503);
+  f.ipc.workspaceActivity = workspaceActivity;
+  assert.equal((await f.root(MOUNTED_ID)).frozen, true);
+  const old = await start(t);
+  old.ipc.workspaceActivity = async () => { throw new IpcClientError("METHOD_NOT_FOUND", "old"); };
+  assert.equal((await old.root(MOUNTED_ID)).activity_error, "unsupported");
+  assert.equal((await old.request("PATCH", path, { frozen: true })).status, 501);
+  f.ipc.workspaceActivity = old.ipc.workspaceActivity;
+  assert.equal((await f.root(MOUNTED_ID)).activity_error, "unavailable", "losing a previously known flag is not an old install");
+});
+
+test("folder activity isolates old sources, derived answers, checkpoints and briefs while preserving local history", async t => {
+  const received: string[] = [];
+  const f = await start(t, { persistSessions: true, handler: async ctx => {
+    received.push(JSON.stringify(ctx.session_window ?? {}));
+    const read = ctx.message === "read";
+    return {
+      text: read ? "hidden-answer" : ctx.message === "paraphrase" ? "hidden-derivative" : "unrelated-response",
+      route: read ? "LOCAL_RAG" : ctx.message === "clean" ? "AGENT_LOOP" : "DIRECT_QUERY",
+      ...(ctx.message === "clean" ? {trace: [{ call_id: "one", tool_name: "catalog.query", label: "list",
+        status: "success" as const, duration_ms: 5, summary: "available folders" }] } : {}),
+      evidence_ids: read ? ["hidden-reference"] : [],
+      ...(read ? { evidences: [{ evidence_id: "hidden-reference", doc_id: "one", source_type: "note" as const,
+        title: "hidden-title", excerpt: "hidden-excerpt", locator: { workspace_id: MOUNTED_ID }, visibility: "ws:mounted" }] } : {}),
+      content_version: "test", warnings: [],
+      usage: { model_calls: 0, model_tier: "none", input_tokens: 0, output_tokens: 0, cached_tokens: 0, latency_ms: 1 },
+    };
+  } });
+  const path = WORKSPACES + "/" + MOUNTED_ID + "/activity";
+  const session_id = "folder-history";
+  const sessionPath = "/api/admin/sessions/" + session_id;
+  const briefPath = "/api/admin/context-pack/preview";
+  const chat = async (message: string) => {
+    const result = await f.request("POST", "/api/chat", { message, session_id });
+    assert.equal(result.status, 200);
+    return received.at(-1)!;
+  };
+  const partition = (await f.request("GET", "/api/admin/knowledge")).body.partitions
+    .find((p: {scope: string}) => p.scope === "ws:mounted");
+  const selected = () => f.request("GET", briefPath + "?partition_id=" + partition.id);
+  await chat("read");
+  assert.match(await chat("paraphrase"), /hidden-answer/);
+  for (let i = 0; i < 6; i++) await chat("extra" + i);
+  const compact = () => f.request("POST", sessionPath + "/compact", {});
+  assert.equal((await compact()).body.compacted, true);
+  assert.equal((await selected()).status, 200);
+  assert.equal((await f.request("PATCH", path, {frozen: true})).status, 200);
+  assert.equal((await compact()).body.error, "WORKSPACE_FROZEN");
+  assert.equal((await selected()).body.error, "WORKSPACE_FROZEN");
+  const all = (await f.request("GET", briefPath)).body;
+  assert.doesNotMatch(all.combined_markdown, /ws:mounted|hidden-answer/);
+  assert.equal((await f.request("GET", briefPath + "?profile_only=1")).status, 200);
+  assert.doesNotMatch(await chat("clean"), /hidden-|summary|extra[0-9]/);
+  await f.restart();
+  const isolated = await chat("continue");
+  assert.match(isolated, /clean/);
+  assert.doesNotMatch(isolated, /hidden-|summary|extra[0-9]/);
+  assert.match(JSON.stringify((await f.request("GET", sessionPath)).body), /hidden-answer/);
+  assert.match(JSON.stringify((await f.request("GET", sessionPath + "/export")).body), /hidden-derivative/);
+  assert.equal((await f.request("PATCH", path, {frozen: false})).status, 200);
+  assert.match(await chat("restored"), /summary/);
+  assert.equal((await selected()).status, 200);
+});
+
+test("folder activity checks uncited patch previews and pending CLI and Work approvals without revoking manual notes", async t => {
+  const f = await start(t, { handler: async (ctx, deps) => {
+    await deps.tools!.invoke(ctx, { call_id: "edit", tool_name: "local_notes.patch", arguments: PATCH_NOTE });
+    return { text: "Check the diff", route: "AGENT_LOOP", evidence_ids: [], content_version: "test", warnings: [],
+      usage: { model_calls: 0, model_tier: "none", input_tokens: 0, output_tokens: 0, cached_tokens: 0, latency_ms: 1 } };
+  } });
+  const path = WORKSPACES + "/" + MOUNTED_ID + "/activity";
+  const file = join(f.mountedPath, PATCH_NOTE.rel_path);
+  writeFileSync(file, "# sample\noriginal\n");
+  assert.equal((await f.patch(MOUNTED_ID, { allow_owner_write: true })).status, 200);
+  const ctx: RequestContext = { request_id: "edit", session_id: "edit",
+    message: "review", received_at: new Date().toISOString(), location: { kind: "local" },
+    viewer: { role: "owner", user_id: "owner", visible_scopes: [PATCH_NOTE.scope] } };
+  const preview = (tool_name: string) => f.server.runtime.tools.invoke(ctx, { tool_name, call_id:"edit", arguments:PATCH_NOTE });
+  const ask = await f.request("POST", "/api/chat", {message: "review"});
+  const approval = ask.body.approvals[0];
+  assert.ok(approval?.expected_sha256);
+  const confirm = () => f.request("POST", CONFIRM, { ...approval.arguments, approval_id: approval.approval_id });
+  assert.equal((await f.request("PATCH", path, { frozen:true })).status, 200);
+  for (const name of ["research.patch_note", "local_notes.patch"]) {
+    const result = await preview(name);
+    assert.equal(result.status, "denied");
+    assert.equal(result.content.reason_code, "WORKSPACE_FROZEN");
+    assert.equal(result.content.diff_preview, undefined);
+  }
+  assert.equal((await confirmCliPatch(ctx, f.ipc, f.config, f.server.runtime, f.cwd, approval)).reason_code, "WORKSPACE_FROZEN");
+  assert.equal((await confirm()).body.error, "WORKSPACE_FROZEN");
+  const manual = { workspace_id: MOUNTED_ID, rel_path: "normal.md", mode: "create", content: "manual" };
+  assert.equal((await f.request("POST", CONFIRM, manual)).status, 200);
+  assert.equal(readFileSync(file,"utf8"), "# sample\noriginal\n");
+  assert.equal((await f.request("PATCH", path, { frozen:false })).status, 200);
+  assert.equal((await confirm()).status, 200);
+  assert.equal(readFileSync(file, "utf8"), "# sample\nrevised\n");
+  assert.equal((await f.request("PATCH", path, { frozen:true })).status, 200);
+  assert.equal((await confirm()).status, 200, "completed receipts stay idempotent");
+});
 
 test("workspace write policy toggles both write paths, persistence and live registration", async (t) => {
   const toolResults: unknown[] = [];

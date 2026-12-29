@@ -14,6 +14,7 @@ import {
   ToolRuntime,
   createCoreToolAdapters,
   createWebToolAdapters,
+  type RegisteredTool,
   type ToolDescriptor,
 } from "@savalet/tool-runtime";
 import { PluginHost } from "@savalet/plugin-host";
@@ -29,7 +30,8 @@ import type { OrchestratorDeps } from "@savalet/orchestrator";
 import { configuredLlm, isPublicWorkspace, noteScopeForWorkspace, supportsPublicArticles, workspaceRoot, type SavaletAppConfig, type WorkspaceConfig } from "./config.ts";
 import { COMPANION_PLUGIN_ID, HARNESS_DOCK_PLUGIN_ID } from "./desktop-bridge.ts";
 import { OFFICIAL_PLUGINS, canEnablePlugin, type PluginSettingsStore } from "./plugin-settings.ts";
-import { createWorkspaceTools } from "./workspace-tools.ts";
+import { createWorkspaceTools, guardFolderAccess } from "./workspace-tools.ts";
+import { activityBlock, workspaceActivity } from "./workspace-activity.ts";
 import type { OfficeCorrections } from "./work-journal.ts";
 
 /**
@@ -191,13 +193,15 @@ function isFilePatch(name: string): boolean {
 }
 
 // The CLI holds its own proposal object. Bind confirmation to the same plugin and file revision.
-export function confirmCliPatch(ctx: RequestContext, ipc: SavaletdClient, config: SavaletAppConfig,
+export async function confirmCliPatch(ctx: RequestContext, ipc: SavaletdClient, config: SavaletAppConfig,
   runtime: PluginRuntime, cwd: string, proposal: PendingApproval) {
   const { workspace_id, scope, rel_path, target_text, replacement_text } = proposal.arguments;
   const tool = proposal.tool_name;
   if (!isFilePatch(tool) || !proposal.expected_sha256 ||
       typeof workspace_id !== "string" || typeof scope !== "string" || typeof rel_path !== "string" ||
       typeof target_text !== "string" || typeof replacement_text !== "string") throw new Error("INVALID_ARGUMENTS");
+  const blocked = activityBlock(await workspaceActivity(ipc, workspace_id), workspace_id);
+  if (blocked) return { status: "denied" as const, reason_code: blocked, rel_path };
   return executeApprovedNotePatch(ctx, ipc, {
     workspace_id, scope, rel_path, target_text, replacement_text,
     expected_sha256: proposal.expected_sha256,
@@ -221,7 +225,15 @@ export async function createPluginRuntime(
   options: PluginRuntimeOptions = {},
 ): Promise<PluginRuntime> {
   const audit = options.audit ?? new AuditTrail({ max_entries: 2000 });
-  const tools = new ToolRuntime({
+  // Plugins can be disabled and registered again. Check both preview and
+  // execution on every registration, including the standalone CLI runtime.
+  class FolderAwareRuntime extends ToolRuntime {
+    override register(tool: RegisteredTool): this {
+      return super.register(isFilePatch(tool.name) || tool.name === LOCAL_NOTES_TOOL_NAME || tool.name === VERIFIER_RUN_TOOL
+        ? guardFolderAccess(config, ipc, tool) : tool);
+    }
+  }
+  const tools = new FolderAwareRuntime({
     audit,
     max_content_chars: 2400,
     max_items: 20,

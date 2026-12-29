@@ -73,6 +73,7 @@ export function DiscoveryNote({ item, en, workspaces, onClose, onIndexed }: {
         file = result.rel_path || relative;
         setSaved(file);
       }
+      if (target.frozen) return;
       await scanWorkspace(workspace);
       const { files } = await fetchCatalog({ workspace_id: workspace, path: file, limit: 10 });
       const record = files.find(f => f.workspace_id === workspace && f.rel_path === file);
@@ -80,7 +81,9 @@ export function DiscoveryNote({ item, en, workspaces, onClose, onIndexed }: {
       else setError(t("文件已保存，尚未确认入库。请检查工作区索引设置或重试。", "Saved. Check indexing settings or retry.") +
         (record ? " (" + record.index_state + ")" : ""));
     } catch (err) {
-      setError(file ? t("文件已保存，索引检查失败。重试不会重复写入。", "Saved. Retry indexing without rewriting.")
+      setError(file && err instanceof ApiError && err.code === "WORKSPACE_FROZEN"
+        ? t("文件已保存，目录已冻结，未索引。", "File saved. Folder frozen, indexing paused.")
+        : file ? t("文件已保存，索引检查失败。重试不会重复写入。", "Saved. Retry indexing without rewriting.")
         : err instanceof ApiError && err.code === "TARGET_EXISTS" ? t("同名文件已存在，请更改文件名。", "File exists. Choose a new name.")
         : t("保存失败，请检查路径和写入权限。", "Check the path and write permissions.") + " " + String(err));
     } finally { setBusy(false); }
@@ -106,21 +109,23 @@ export function DiscoveryNote({ item, en, workspaces, onClose, onIndexed }: {
       {workspaces.length ? <div className="note-destination">
         <label>{t("工作区", "Workspace")}
           <select value={workspace} disabled={busy || !!saved} onChange={e => setWorkspace(e.target.value)}>
-            {workspaces.map(w => <option key={w.id} value={w.id}>{w.name}</option>)}
+            {workspaces.map(w => <option key={w.id} value={w.id}>{w.name}{w.frozen && t(" · 已冻结", " · Frozen")}</option>)}
           </select>
         </label>
         <label>{t("相对路径（含文件名）", "Relative path and filename")}
           <input value={path} maxLength={512} disabled={busy || !!saved} onChange={e => setPath(e.target.value)} />
         </label>
       </div> : <small>{t("如需入库，请启用本地笔记插件，并设置允许写入和索引的私人工作区。", "Enable Local Notes and a writable, indexed private workspace to save.")}</small>}
+      {target?.frozen && <small role="status">{saved ? t("已保存文件，目录冻结中，未索引。", "File saved. Indexing paused while frozen.")
+        : t("目录已冻结，只保存文件，暂不索引。", "Folder frozen. Saving the file will not index it.")}</small>}
       {!valid && <small>{t("请使用工作区内的相对路径，例如 阅读/笔记.md", "Use a relative path like reading/note.md")}</small>}
     </div>}
     {error && <p role="alert">{error}</p>}
     <footer className="discover-bar">
       <button className="v2-btn-pill" disabled={busy} onClick={onClose}>{saved ? t("关闭", "Close") : t("取消", "Cancel")}</button>
       {error && content === null && item.blog && <button className="v2-btn-pill primary" onClick={() => setAttempt(attempt + 1)}>{t("重新总结", "Retry")}</button>}
-      {content !== null && target && <button className="v2-btn-pill primary" disabled={busy || !valid || !content?.trim()} onClick={() => void save()}>
-        {busy ? t("处理中…", "Working…") : saved ? t("重试入库", "Retry indexing") : t("确认保存并入库", "Save and index")}
+      {content !== null && target && !(saved && target.frozen) && <button className="v2-btn-pill primary" disabled={busy || !valid || !content?.trim()} onClick={() => void save()}>
+        {busy ? t("处理中…", "Working…") : target.frozen ? t("仅保存文件", "Save only") : saved ? t("重试入库", "Retry indexing") : t("确认保存并入库", "Save and index")}
       </button>}
     </footer>
   </dialog>;

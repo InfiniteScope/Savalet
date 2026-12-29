@@ -8,6 +8,7 @@ import { JSON_AGENT_CLIENTS, jsonAgentSnippet, type JsonAgentId } from "@savalet
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useScenarios } from "./ProfileScenarios.tsx";
 import { settingsMessage } from "../lib/settings-feedback.ts";
+import { allFrozen, folderScopeKey } from "../lib/folder-activity.ts";
 import { changedMcp, connectionNextStep, mcpCheckText, type McpCheck } from "../lib/mcp-doctor.ts";
 import { SettingLabel } from "./SettingHelp.tsx";
 import { AgentLearning } from "./AgentLearning.tsx";
@@ -1830,7 +1831,10 @@ function ContextPackPanel({ en, partitions, local, onNotify }: PackSelectionProp
   const [copied, setCopied] = useState("");
   const profileOnly = knowledge === "profile";
   const partitionId = knowledge.startsWith("partition:") ? knowledge.slice("partition:".length) : undefined;
-  const missing = partitionId !== undefined && !partitions.some(p => p.id === partitionId);
+  const collection = partitions.find(p => p.id === partitionId);
+  const frozen = !!collection && allFrozen(collection.roots);
+  const missing = partitionId !== undefined && (!collection || frozen);
+  const scopeKey = profileOnly ? "" : folderScopeKey(collection ? [collection] : partitions);
   // Retain the identity of the request, including explicit refreshes. A previous
   // result must never become actionable while a narrower preview is loading.
   const request = useMemo(() => ({
@@ -1839,7 +1843,7 @@ function ContextPackPanel({ en, partitions, local, onNotify }: PackSelectionProp
       domain, include_drafts: drafts, profile_only: profileOnly,
       ...(partitionId !== undefined ? { partition_id: partitionId } : {}),
     },
-  }), [domain, drafts, profileOnly, partitionId, revision, missing]);
+  }), [domain, drafts, profileOnly, partitionId, revision, missing, scopeKey]);
   const current = snapshot?.request === request ? snapshot : undefined;
   const preview = current?.preview;
   const loading = !current && !missing;
@@ -1930,11 +1934,13 @@ function ContextPackPanel({ en, partitions, local, onNotify }: PackSelectionProp
           <span className="v2-setting-label">{en ? "Library scope" : "知识范围"}</span>
           <select aria-label={en ? "Library scope" : "知识范围"} className="select-input" value={knowledge} disabled={!!busy} onChange={e => setKnowledge(e.target.value)}>
             <option value="profile">{en ? "Preferences only" : "仅协作偏好"}</option>
-            {missing && <option disabled value={knowledge}>{en ? "Selected collection unavailable" : "所选分区不可用"}</option>}
+            {missing && !frozen && <option disabled value={knowledge}>{en ? "Selected collection unavailable" : "所选分区不可用"}</option>}
             {partitions.length > 0 && (
               <optgroup label={en ? "Include one collection" : "附带一个分区"}>
                 {partitions.map(p => (
-                  <option key={p.id} value={`partition:${p.id}`}>{p.name} · {p.file_count}{en ? " files" : " 个文件"}</option>
+                  <option key={p.id} value={`partition:${p.id}`} disabled={allFrozen(p.roots)}>
+                    {p.name} · {allFrozen(p.roots) ? en ? "Frozen" : "已冻结" : p.file_count + (en ? " files" : " 个文件")}
+                  </option>
                 ))}
               </optgroup>
             )}
@@ -1968,7 +1974,8 @@ function ContextPackPanel({ en, partitions, local, onNotify }: PackSelectionProp
         </button>
       </div>
       {missing || current?.error ? (
-        <div role="alert" className="answer-error">{missing ? en ? "The collection was removed. Choose another scope." : "分区已移除，请重新选择知识范围。" : current?.error}</div>
+        <div role="alert" className="answer-error">{frozen ? en ? "Unfreeze a folder or choose another scope." : "请先解冻目录或选择其他知识范围。"
+          : missing ? en ? "The collection was removed. Choose another scope." : "分区已移除，请重新选择知识范围。" : current?.error}</div>
       ) : null}
       {preview && (
         <>

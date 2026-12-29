@@ -58,6 +58,7 @@ export interface AtlasViewProps {
   en: boolean;
   publicAccess?: boolean;
   audience: AtlasAudience;
+  frozenPartitions?: ReadonlySet<string>;
   onBackToChat?: () => void;
   onAskAboutTopic?: (prompt: string, partitionId?: string | null) => void;
   onSummaryLoaded?: (stats: { domains: number; total_docs: number; pending_docs: number }) => void;
@@ -233,6 +234,7 @@ export function AtlasView({
   en,
   publicAccess = false,
   audience,
+  frozenPartitions,
   onBackToChat,
   onAskAboutTopic,
   onSummaryLoaded,
@@ -912,8 +914,8 @@ export function AtlasView({
             >
               <option value="">{en ? "All partitions" : "全部知识库（跨分区聚合）"}</option>
               {partitions.map((part) => (
-                <option key={part.id} value={part.id}>
-                  {part.name} ({part.doc_count})
+                <option key={part.id} value={part.id} disabled={frozenPartitions?.has(part.id)}>
+                  {part.name} ({frozenPartitions?.has(part.id) ? text("已冻结", "Frozen") : part.doc_count})
                 </option>
               ))}
             </select>

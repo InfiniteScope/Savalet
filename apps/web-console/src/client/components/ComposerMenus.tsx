@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
+import { allFrozen, folderLabel } from "../lib/folder-activity.ts";
 import type { KeyboardEvent } from "react";
 import type { ChatPermissionMode, KnowledgeGroup, KnowledgePartitionInfo } from "../lib/types.ts";
 import type { UiLanguage } from "../lib/theme.ts";
@@ -55,7 +56,8 @@ export function WorkspaceMenu({
   const list = useRef<HTMLDivElement>(null);
   const pathToggle = useRef<HTMLButtonElement>(null);
   const options = workspaceOptions(partitions, groups, query, t(language, "nav.allKb"));
-  const firstTab = options.some(o => o.id === activeId) ? activeId : options[0]?.id;
+  const available = options.filter(o => !allFrozen(o.partition?.roots ?? []));
+  const firstTab = available.some(o => o.id === activeId) ? activeId : available[0]?.id;
   const label = en ? "Conversation workspace" : "本对话工作区";
   const searchLabel = en ? "Find a workspace, group or folder" : "搜索工作区、分组或目录";
 
@@ -121,7 +123,8 @@ export function WorkspaceMenu({
       <div id={listId} className="v2-ws-pop-list" ref={list} role="listbox" aria-label={label}>
         {options.map(({ id, name, group, partition }) => {
           const roots = partition?.roots ?? [];
-          const writable = !partition?.protected && roots.some(root => root.allow_owner_write);
+          const writable = !partition?.protected && roots.some(root => root.allow_owner_write && !root.frozen);
+          const frozen = allFrozen(roots);
           const workOnly = roots.length > 0 && roots.every(root => workOnlyIds?.has(root.workspace_id));
           const details = !partition ? (en ? "Search across collections" : "跨分组检索")
             : workOnly ? (en ? "Work only · Not indexed" : "仅工作目录 · 未加入知识库")
@@ -131,15 +134,15 @@ export function WorkspaceMenu({
           return (
             <button key={id} type="button" role="option" tabIndex={id === firstTab ? 0 : -1}
               className={id === activeId ? "v2-pop-item selected" : "v2-pop-item"} aria-selected={id === activeId}
-              disabled={attaching} onClick={() => { onSelect(id); onClose(); }}>
+              disabled={attaching || frozen} onClick={() => { onSelect(id); onClose(); }}>
               <span className="v2-pop-item-info">
                 <span className="v2-pop-item-title">
                   <span className="v2-ws-opt-name" title={name}>{name}</span>
                   {id === (defaultId ?? "") && <span className="v2-ws-default">{en ? "Default" : "默认"}</span>}
                 </span>
-                <span className="v2-pop-item-desc">{[group, details].filter(Boolean).join(" · ")}</span>
+                <span className="v2-pop-item-desc">{[group, folderLabel(roots, en), !frozen && details].filter(Boolean).join(" · ")}</span>
               </span>
-              {partition && <span className="v2-ws-access">{access}</span>}
+              {partition && !frozen && <span className="v2-ws-access">{access}</span>}
               <span className="v2-pop-check"><CheckIcon width={15} height={15}/></span>
             </button>
           );

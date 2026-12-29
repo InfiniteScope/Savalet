@@ -1,6 +1,8 @@
 import { useState, type ReactNode } from "react";
 import type { KnowledgeGroup, KnowledgePartitionInfo, PartitionRagOverrides } from "../lib/types.ts";
 import { indexLabel } from "../lib/library-list.ts";
+import { activityExplanation, allFrozen, folderLabel } from "../lib/folder-activity.ts";
+import { FolderNotice, folderActions, type FolderControls } from "./FolderActivity.tsx";
 import { usePathActions } from "./PathActions.tsx";
 import { ActionMenu, ConfirmAction, type ActionItem } from "./ActionMenu.tsx";
 import {
@@ -9,6 +11,7 @@ import {
 } from "./icons.tsx";
 
 export interface LibraryActions {
+  folderControls: FolderControls;
   groups: KnowledgeGroup[];
   canManageLocal: boolean;
   onSelectChatPartition: (partitionId: string) => void;
@@ -27,6 +30,7 @@ export interface LibraryActions {
 
 interface Props extends LibraryActions {
   item: KnowledgePartitionInfo;
+  initiallyExpanded: boolean;
   en: boolean;
   active: boolean;
   busy: boolean;
@@ -59,6 +63,7 @@ export function disconnectDetails(item: KnowledgePartitionInfo, en: boolean) {
 }
 
 export function LibraryDetails({
+  folderControls, initiallyExpanded,
   item, en, active, busy, groups, canManageLocal, onSelectChatPartition, onOpenRecallTestForPartition,
   onUpdatePartition, onDeletePartition, onScanPartition, onScanWorkspace, onRemovePartitionRoot,
   onToggleRootWritePolicy, onOpenDefaultNotesSettings, onBack, run, addFolder, togglePath, manualForm,
@@ -67,8 +72,11 @@ export function LibraryDetails({
   const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
   const [rename, setRename] = useState<string | null>(null);
   const [prompt, setPrompt] = useState<Confirming | null>(null);
-  const [showFolders, setShowFolders] = useState(false);
+  const [showFolders, setShowFolders] = useState(initiallyExpanded);
   const { id, roots } = item;
+  const frozen = allFrozen(roots);
+  const mixed = !frozen && roots.some(root => root.frozen);
+  const status = folderLabel(roots, en);
   const local = canManageLocal && !item.protected;
   const hasDefault = roots.some(root => root.is_default_notes);
   const canUnlink = local && !hasDefault;
@@ -79,11 +87,12 @@ export function LibraryDetails({
   if (canManageLocal) items.push({
     label: en ? "Rename" : "重命名", icon: <EditIcon width={16} height={16}/>, select: () => setRename(item.name),
   });
-  if (onOpenRecallTestForPartition) items.push({
+  if (!frozen && onOpenRecallTestForPartition) items.push({
     label: en ? "Test retrieval" : "召回测试", icon: <SearchIcon width={16} height={16}/>,
     select: () => onOpenRecallTestForPartition(id),
   });
-  items.push({
+  if (canManageLocal && !busy) items.push(...folderActions(folderControls, roots, en, () => setShowFolders(true)));
+  if (!frozen) items.push({
     label: en ? "Rebuild index" : "全量重建索引", icon: <RefreshIcon width={16} height={16}/>,
     select: () => setPrompt({ action: "rebuild" }),
   });
@@ -101,12 +110,12 @@ export function LibraryDetails({
       ...disconnectDetails(item, en), destructive: true,
       execute: async () => { await onDeletePartition(id); onBack(); },
     };
-    if (prompt.action === "rebuild") return {
+    if (prompt.action === "rebuild" && !frozen) return {
       title: en ? "Rebuild the entire index?" : "重建全部索引？",
-      explanation: en ? "Reprocess " + item.file_count + " files in “" + item.name +
+      explanation: (mixed ? (en ? "Frozen folders will be skipped. " : "将跳过已冻结的目录。") : "") + (en ? "Reprocess " + item.file_count + " files in “" + item.name +
         "”. Remote parsing or embedding may send content to your provider and incur fees."
         : "将按当前设置重新处理「" + item.name + "」中的 " + item.file_count.toLocaleString() +
-          " 个文件。启用远程解析或向量模型时，文档内容会发送到所选服务，可能产生费用。",
+          " 个文件。启用远程解析或向量模型时，文档内容会发送到所选服务，可能产生费用。"),
       confirm: en ? "Rebuild" : "确认重建", destructive: false,
       execute: () => onScanPartition(id, "full"), message: en ? "Rebuild queued." : "已提交重建任务。",
     };
@@ -137,7 +146,7 @@ export function LibraryDetails({
       <button type="button" className="sv-folder-back" onClick={onBack}>
         <ChevronLeftIcon width={16} height={16}/>{back}
       </button>
-      <button type="button" className="sv-folder-use" aria-pressed={active}
+      <button type="button" className="sv-folder-use" aria-pressed={active} disabled={!active && frozen}
         title={active ? (en ? "Search all libraries" : "恢复检索全部知识库") : (en ? "Limit chat to this library" : "限定对话的检索范围")}
         onClick={() => onSelectChatPartition(active ? "" : id)}>
         {active ? <CheckIcon width={15} height={15}/> : <ChatFolderIcon width={15} height={15}/>}
@@ -163,12 +172,14 @@ export function LibraryDetails({
         <button type="submit" disabled={busy || !rename.trim()} className="primary-btn korg-mini-btn">{en ? "Save" : "保存"}</button>
         <button type="button" onClick={() => setRename(null)} className="ghost-btn korg-mini-btn">{en ? "Cancel" : "取消"}</button>
       </form>}
-      <div>{indexLabel(item, en)}{groupName && <span> · {groupName}</span>}
+      <div>{status && <span className="sv-folder-status">{status}{!frozen && " · "}</span>}
+        {!frozen && indexLabel(item, en)}{groupName && <span> · {groupName}</span>}
         {item.protected && <span> · {en ? "Public" : "公开"}</span>}
       </div>
     </div>
 
-<div className="sv-folder-access">
+    <FolderNotice controls={folderControls} roots={roots} en={en}/>
+    <div className="sv-folder-access">
       <button type="button" className="korg-rag-toggle" aria-expanded={showFolders} onClick={() => setShowFolders(!showFolders)}>
         <span className="korg-rag-toggle-title"><ChevronDownIcon width={14} height={14}/>{en ? "Folders & access" : "目录与权限"}</span>
         <small>{roots.length}{en ? (roots.length === 1 ? " folder" : " folders") : " 个目录"} · {canWrite
@@ -188,9 +199,9 @@ export function LibraryDetails({
           </select>
         </div>}
         <div className="sv-folder-actions">
-          <button type="button" disabled={busy} onClick={() => void run("scan", () => onScanPartition(id),
+          <button type="button" disabled={busy || frozen} onClick={() => void run("scan", () => onScanPartition(id),
             en ? "Scan complete." : "已完成增量扫描。")}>
-            <RefreshIcon width={14} height={14}/>{en ? "Scan all" : "增量扫描"}
+            <RefreshIcon width={14} height={14}/>{mixed ? (en ? "Scan active" : "扫描未冻结目录") : en ? "Scan all" : "增量扫描"}
           </button>
           {local && <>
             <button type="button" onClick={addFolder} disabled={busy} title={en ? "Add folder to this library" : "向此分区添加目录"}>
@@ -212,7 +223,8 @@ export function LibraryDetails({
           const folderItems = () => {
             const choices: ActionItem[] = [];
             if (busy) return choices;
-            choices.push({ label: en ? "Scan folder" : "扫描此目录", icon: <RefreshIcon width={15} height={15}/>, select: scan });
+            if (!folder.frozen) choices.push({ label: en ? "Scan folder" : "扫描此目录", icon: <RefreshIcon width={15} height={15}/>, select: scan });
+            if (canManageLocal) choices.push(...folderActions(folderControls, [folder], en));
             if (canManageLocal && folder.is_default_notes && onOpenDefaultNotesSettings) choices.push({
               label: en ? "Change location" : "更改位置", icon: <FolderIcon width={15} height={15}/>, select: onOpenDefaultNotesSettings,
             });
@@ -229,9 +241,13 @@ export function LibraryDetails({
                 : folder.allow_owner_write ? (en ? "Writable" : "可写") : (en ? "Read only" : "只读")}</small>
             </div>
             <p dir="auto">{fullPath}</p>
-            {roots.length > 1 && <small>{indexLabel(folder, en)}</small>}
+            {roots.length > 1 && !folder.frozen && <small>{indexLabel(folder, en)}</small>}
+            {canManageLocal && <small>{activityExplanation(folder, en)}</small>}
             <div className="sv-folder-actions">
-              {roots.length > 1 && <button type="button" disabled={busy}
+              {canManageLocal && <button type="button" disabled={busy}
+                aria-label={(en ? "Folder actions · " : "目录操作 · ") + folder.name}
+                {...paths.trigger(fullPath, folderItems)}><MoreIcon width={16} height={16}/></button>}
+              {roots.length > 1 && !folder.frozen && <button type="button" disabled={busy}
                 onClick={scan}>{en ? "Scan folder" : "扫描此目录"}</button>}
               {canManageLocal && folder.is_default_notes && onOpenDefaultNotesSettings &&
                 <button type="button" disabled={busy} onClick={onOpenDefaultNotesSettings}>{en ? "Change location" : "更改位置"}</button>}

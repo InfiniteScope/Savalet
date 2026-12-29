@@ -21,6 +21,7 @@ interface Receipt {
   path: string;
   name: string;
   needsScan: boolean;
+  frozen?: boolean;
 }
 interface Props {
   en: boolean;
@@ -176,8 +177,9 @@ export function CompanionNotes({ en, active, mod, files, next, pick, plugins }: 
       if (!scan.results.some(row => row.workspace_id === item.workspace)) throw new Error();
       setReceipt({ ...item, needsScan: false });
       signalWorkbench("knowledge");
-    } catch {
-      setReceipt({ ...item, needsScan: true });
+    } catch (err) {
+      const frozen = code(err) === "WORKSPACE_FROZEN";
+      setReceipt({ ...item, needsScan: !frozen, frozen });
     } finally { setBusy(false); }
   }
 
@@ -218,7 +220,13 @@ export function CompanionNotes({ en, active, mod, files, next, pick, plugins }: 
       return;
     }
     advance();
-    await index({ workspace: target.id, path: fileDisplayPath(target.root_path, path), name: target.name + " / " + path, needsScan: true });
+    const location = { workspace: target.id, path: fileDisplayPath(target.root_path, path), name: target.name + " / " + path };
+    if (target.frozen) {
+      setReceipt({ ...location, needsScan: false, frozen: true });
+      setBusy(false);
+      return;
+    }
+    await index({ ...location, needsScan: true });
   }
 
   const resolving = !!file && !draft;
@@ -244,7 +252,7 @@ export function CompanionNotes({ en, active, mod, files, next, pick, plugins }: 
         {targets.length ? <select {...(target?.root_path && paths.bind(target.root_path))} aria-label={en ? "Destination" : "保存位置"} value={targetId}
           onChange={e => { setTargetId(e.target.value); setError(""); }} disabled={busy}>
           {!target && <option value={targetId} disabled>{en ? "Choose a new destination" : "原目录不可用，重新选择"}</option>}
-          {targets.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+          {targets.map(row => <option key={row.id} value={row.id}>{row.name}{row.frozen && (en ? " · Frozen" : " · 已冻结")}</option>)}
         </select> : <span>{ready === "ok" ? en ? "No writable library" : "暂无可写知识库" : en ? "Library" : "知识库"}</span>}
         <button type="button" className="sv-mini-tool" disabled={busy || ready === "loading"}
           title={en ? "Refresh destinations" : "刷新目录"} onClick={() => void refresh()}><RefreshIcon width={14} height={14} /></button>
@@ -255,7 +263,8 @@ export function CompanionNotes({ en, active, mod, files, next, pick, plugins }: 
         {en ? waiting + " waiting · Finish this note first" : "另有 " + waiting + " 份待处理，先保存或跳过当前笔记"}
       </div>}
       {ready === "ok" && receipt && targets.some(row => row.id === receipt.workspace) && <div className="sv-mini-feedback" role="status" tabIndex={0} {...paths.bind(receipt.path)}>
-        <span>{receipt.needsScan ? en ? "Saved, indexing failed" : "已保存，索引未完成" : en ? "Indexed" : "已入库"} · {receipt.name}</span>
+        <span>{receipt.frozen ? (en ? "Saved only · Frozen" : "已保存，目录冻结中")
+          : receipt.needsScan ? en ? "Saved, indexing failed" : "已保存，索引未完成" : en ? "Indexed" : "已入库"} · {receipt.name}</span>
         <button type="button" className="sv-mini-tool" title={en ? "Copy path" : "复制路径"}
           aria-label={en ? "Copy path" : "复制路径"} onClick={() => void paths.copy(receipt.path)}><CopyIcon width={14} height={14}/></button>
         {receipt.needsScan && <button type="button" disabled={busy} onClick={() => void index(receipt)}>
@@ -325,7 +334,7 @@ export function CompanionNotes({ en, active, mod, files, next, pick, plugins }: 
         }} disabled={busy}>
           {draft && !draft.file ? en ? "Clear" : "清空" : en ? "Skip" : "跳过"}</button>}
         <button type="button" className="sv-mini-primary" title={mod + "Enter"} aria-keyshortcuts="Control+Enter Meta+Enter" disabled={!savable} onClick={() => void save()}>
-          <CheckIcon width={14} height={14} />{busy ? en ? "Saving…" : "处理中…" : en ? "Save & index" : "确认入库"}
+          <CheckIcon width={14} height={14} />{busy ? en ? "Saving…" : "处理中…" : target?.frozen ? (en ? "Save only" : "仅保存文件") : en ? "Save & index" : "确认入库"}
         </button>
       </div>}
     </div>

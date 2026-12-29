@@ -74,5 +74,17 @@ export function usePathActions(en: boolean) {
         </> : en ? "Copied" : "已复制"}
       </div>, document.body)}
   </>;
-  return { bind, copyAction, copy, menu };
+  const trigger = useCallback((path: string, actions: () => ActionItem[], label?: string) => ({
+    "aria-haspopup": "menu" as const,
+    "aria-expanded": current?.anchor.dataset.menuPath === path,
+    "data-menu-path": path,
+    onClick(event: MouseEvent<HTMLButtonElement>) {
+      const anchor = event.currentTarget;
+      setNotice(null);
+      setCurrent(current?.anchor === anchor ? null : { anchor, path, actions: [
+        copyAction(path, label ?? (en ? "Copy path" : "复制路径")), ...actions(),
+      ] });
+    },
+  }), [copyAction, current, en]);
+  return { bind, trigger, copyAction, copy, menu };
 }

@@ -395,8 +395,21 @@ async function commandScan(runtime: CliRuntime, parsed: ParsedCliCommand): Promi
     runtime.io.err("没有已配置的工作区；请在配置文件中登记受控目录。");
     return 2;
   }
+  // Older daemons have no activity endpoint. Scan remains authoritative
+  // if a folder freezes after this snapshot, or the snapshot is unavailable.
+  const state = await runtime.ipc.workspaceActivity?.({}).catch(() => undefined);
+  const frozen = new Set(state?.workspaces.filter(row => row.frozen).map(row => row.workspace_id));
+  function skipFrozen(id: string) {
+    if (requested) runtime.io.err(`目录 ${id} 已冻结，请先解冻再扫描。`);
+    else runtime.io.out(`跳过已冻结的目录 ${id}。`);
+    return requested ? 1 : 0;
+  }
   let failed = 0;
   for (const workspace of targets) {
+    if (frozen.has(workspace.id)) {
+      failed += skipFrozen(workspace.id);
+      continue;
+    }
     try {
       const result = await runtime.ipc.scanWorkspace({
         workspace_id: workspace.id,
@@ -406,6 +419,10 @@ async function commandScan(runtime: CliRuntime, parsed: ParsedCliCommand): Promi
         `已扫描 ${workspace.id}：${result.scanned_files} 个文件，${result.changes_count} 个变更，${result.dirty_dirs.length} 个脏目录。`,
       );
     } catch (error) {
+      if (error instanceof IpcClientError && error.code === "WORKSPACE_FROZEN") {
+        failed += skipFrozen(workspace.id);
+        continue;
+      }
       failed += 1;
       const code = error instanceof Error ? error.message.slice(0, 160) : "SCAN_FAILED";
       runtime.io.err(`扫描失败 ${workspace.id}：${code}`);

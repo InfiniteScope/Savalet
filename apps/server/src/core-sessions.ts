@@ -1,5 +1,6 @@
 import type { CoreClient } from "@savalet/contracts";
 import { createSessionQueue } from "./session-queue.ts";
+import { historySources } from "./workspace-activity.ts";
 import {
   assertValidSessionId, createSessionStore, SessionStoreError,
   type PersistedSession, type SessionStore, type SessionStoreOptions, type SessionSummaryItem,
@@ -17,7 +18,7 @@ type Snapshot = SessionSummaryItem & { custom_threshold: number | null };
 export async function createCoreSessions(options: SessionStoreOptions, core: CoreClient): Promise<AsyncSessions> {
   const settings = createSessionStore({ ...options, settings_only: true });
   const summaries = new Map<string, Snapshot>();
-  const recent = new Map<string, PersistedSession>();
+  const recent = new Map<string, PersistedSession & { cached_sources: Set<string | null> }>();
   const build = (value?: PersistedSession | null) => {
     const store = createSessionStore({ ...options, persist: false,
       ...(value ? { initial_session: value } : {}) });
@@ -38,8 +39,13 @@ export async function createCoreSessions(options: SessionStoreOptions, core: Cor
     // The profile generator sees only a bounded tail, never the full evidence or tool traces.
     recent.delete(s.session_id);
     if (s.archived) return;
+    // Preserve provenance, not private evidence text, across the bounded cache.
+    const cached_sources = new Set<string | null>();
+    for (const message of s.messages) {
+      for (const id of historySources(message)) cached_sources.add(id);
+    }
     recent.set(s.session_id, {
-      ...s, checkpoints: [], title: s.messages.some(m => m.exclude_from_profile) ? "" : s.title,
+      ...s, cached_sources, checkpoints: [], title: s.messages.some(m => m.exclude_from_profile) ? "" : s.title,
       messages: s.messages.slice(-24).map(m => ({
         id: m.id, created_at: m.created_at, role: m.role, text: m.exclude_from_profile ? "" : m.text.slice(0, 1200),
         ...(m.exclude_from_profile ? { exclude_from_profile: true } : {}),
@@ -127,8 +133,8 @@ export async function createCoreSessions(options: SessionStoreOptions, core: Cor
         return true;
       });
     },
-    async projectContext(id, pending) {
-      return build(await sessions.ensureSession(id)).projectContext(id, pending);
+    async projectContext(id, pending, start) {
+      return build(await sessions.ensureSession(id)).projectContext(id, pending, start);
     },
     async recordExchange(id, exchange) {
       return write(id, async () => {

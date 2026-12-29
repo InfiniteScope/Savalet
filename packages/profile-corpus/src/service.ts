@@ -582,6 +582,11 @@ function createService(deps: CorpusProfileServiceDeps): CorpusProfileService {
       (!multiRoot && row.workspace_id !== workspaceId) ||
       (exportRoots && !exportRoots.includes(row.workspace_id)))) return null;
     const current = summary?.source_snapshot;
+    // A stale result may be useful after an edit, but must never carry
+    // evidence across removal of an entire directory from the scope.
+    const rootsStillVisible = (latest?: CatalogSummary) => !summary ||
+      !!latest && summary.workspaces.every(before => latest.workspaces.some(after =>
+        after.workspace_id === before.workspace_id && after.visibility === before.visibility && after.file_count > 0));
     cached = memory.get(key) ?? cached;
     if (usable(cached) && cached.source_snapshot === current) {
       memory.set(key, cached);
@@ -622,12 +627,18 @@ function createService(deps: CorpusProfileServiceDeps): CorpusProfileService {
       const samples = listed.slice(0, MAX_SAMPLE_DOCS);
       const base = deterministicProfile(workspaceId, scope, snapshot, files, total, samples);
       if ((sampled && !current) || (current && snapshot !== current) || files.length !== Math.min(total, MAX_CATALOG_SAMPLE)) {
+        if (summary && !rootsStillVisible(await deps.ipc.catalogSummary?.(query).catch(() => undefined))) return null;
         return { ...base, state: "stale" };
       }
       let profile = base;
       if (deps.llm && files.length > 0) {
         const evidences = await sampleEvidence(deps.ipc, [scope], samples);
         if (evidences.length > 0) {
+          // Sampling can span several requests. Recheck membership before
+          // transmitting the text, without hashing the entire library.
+          if (summary && !rootsStillVisible(await deps.ipc.catalogSummary?.({
+            ...query, include_snapshot: false,
+          }).catch(() => undefined))) return null;
           try {
             profile = await compileWithModel(deps.llm, base, listed, evidences);
           } catch {
@@ -638,9 +649,10 @@ function createService(deps: CorpusProfileServiceDeps): CorpusProfileService {
       }
 
       // A scan or edit may have finished while the model was running or pages were loading.
-      if (profile.state === "fresh" && current && (sampled || profile !== base)) {
+      if (summary && (sampled || profile !== base || (deps.llm && files.length))) {
         const latest = await deps.ipc.catalogSummary?.(query).catch(() => undefined);
-        if (latest?.source_snapshot !== current) return { ...profile, state: "stale" };
+        if (!rootsStillVisible(latest)) return null;
+        if (current && latest?.source_snapshot !== current) return { ...profile, state: "stale" };
       }
       if (profile.state === "fresh") {
         memory.set(key, profile);

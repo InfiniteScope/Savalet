@@ -24,6 +24,8 @@ import { usePathActions, type PathMenuBindings } from "./PathActions.tsx";
 import { disconnectDetails, libraryPaths, LibraryDetails, type LibraryActions } from "./LibraryDetails.tsx";
 import { ActionMenu, ConfirmAction, type ActionItem } from "./ActionMenu.tsx";
 import { libraryList, indexLabel } from "../lib/library-list.ts";
+import { allFrozen, folderLabel } from "../lib/folder-activity.ts";
+import { folderActions, FolderNotice, type FolderControls } from "./FolderActivity.tsx";
 import { CloseIcon, EditIcon, SearchIcon, TrashIcon, ChatFolderIcon, CheckIcon, ChevronDownIcon, ChevronRightIcon, FolderIcon, MoreIcon, PlusIcon, RefreshIcon } from "./icons.tsx";
 import { t } from "../lib/i18n.ts";
 import type { UiLanguage } from "../lib/theme.ts";
@@ -342,18 +344,26 @@ function PartitionRagOverrideBox({
 }
 
 const LibraryRow = memo(function LibraryRow({
-  partition, isCurrentChat, language, setSelectedPartitionId, onSelectChatPartition, bindMenu,
+  partition, isCurrentChat, language, setSelectedPartitionId, onSelectChatPartition, bindMenu, folderControls,
 }: {
   partition: KnowledgePartitionInfo;
   isCurrentChat: boolean;
-  bindMenu: (item: KnowledgePartitionInfo, active: boolean) => PathMenuBindings | undefined;
+  bindMenu: (item: KnowledgePartitionInfo, active: boolean) => {
+    context: PathMenuBindings; button: ReturnType<ReturnType<typeof usePathActions>["trigger"]>;
+  } | undefined;
+  folderControls: FolderControls;
   language: UiLanguage;
   setSelectedPartitionId: (id: string) => void;
   onSelectChatPartition: (id: string) => void;
 }) {
   const scopeLabel = t(language, isCurrentChat ? "korg.clearScope" : "korg.useInChat");
+  const en = language === "en";
+  const actions = bindMenu(partition, isCurrentChat);
+  const frozen = allFrozen(partition.roots);
+  const status = folderLabel(partition.roots, en);
+  const more = (en ? "Folder actions · " : "目录操作 · ") + partition.name;
   return (
-    <article {...bindMenu(partition, isCurrentChat)} tabIndex={-1} className={isCurrentChat ? "korg-pt-card korg-pt-card-active" : "korg-pt-card"}>
+    <article {...actions?.context} tabIndex={-1} className={isCurrentChat ? "korg-pt-card korg-pt-card-active" : "korg-pt-card"}>
       <button type="button" className="korg-open" data-library={partition.id}
         aria-label={t(language, "korg.enter") + " " + partition.name}
         onClick={() => setSelectedPartitionId(partition.id)}>
@@ -361,7 +371,8 @@ const LibraryRow = memo(function LibraryRow({
         <span className="korg-info">
           <strong>{partition.name}</strong>
           <span className="korg-attributes">
-            <span>{indexLabel(partition, language === "en")}</span>
+            {status && <span className="sv-folder-status">{status}</span>}
+            {!frozen && <span>{indexLabel(partition, en)}</span>}
             {partition.roots.length > 1 && <span className="tag">
               {partition.roots.length}{language === "en" ? " folders" : " 个目录"}
             </span>}
@@ -385,9 +396,12 @@ const LibraryRow = memo(function LibraryRow({
         </span>
       </button>
       <button type="button" className="korg-use" title={scopeLabel} aria-label={scopeLabel + " · " + partition.name}
+        disabled={frozen && !isCurrentChat}
         aria-pressed={isCurrentChat} onClick={() => onSelectChatPartition(isCurrentChat ? "" : partition.id)}>
         {isCurrentChat ? <CheckIcon/> : <ChatFolderIcon/>}
       </button>
+      {actions && <button type="button" className="korg-more" title={more} aria-label={more} {...actions.button}><MoreIcon/></button>}
+      <FolderNotice controls={folderControls} roots={partition.roots} en={en}/>
     </article>
   );
 });
@@ -422,6 +436,7 @@ export function KnowledgeOrgPanel({
   onOpenDefaultNotesSettings,
   onScanPartition,
   onScanWorkspace,
+  folderControls,
 }: KnowledgeOrgPanelProps) {
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [showNewGroup, setShowNewGroup] = useState(false);
@@ -513,7 +528,9 @@ export function KnowledgeOrgPanel({
   }, [setSelectedPartitionId]);
 
   const [disconnect, setDisconnect] = useState<KnowledgePartitionInfo | null>(null);
-  const { bind, menu } = usePathActions(en);
+  const { bind, trigger, menu } = usePathActions(en);
+  const [manageFolders, setManageFolders] = useState<string | null>(null);
+  const savingFolder = !!folderControls.operation && !folderControls.operation.error;
   const runAction = useCallback(async (key: string, fn: () => Promise<void>, successText?: string) => {
     setBusyKey(key);
     setFeedback(null);
@@ -530,28 +547,38 @@ export function KnowledgeOrgPanel({
     const paths = libraryPaths(item);
     if (!paths) return;
     const many = item.roots.length > 1;
-    return bind(paths, () => {
+    const choicesFor = () => {
       const choices: ActionItem[] = [
-        { label: en ? "Browse files" : "查看文件", icon: <FolderIcon width={15} height={15}/>, select: () => openPartition(item.id) },
-        { label: t(language, active ? "korg.clearScope" : "korg.useInChat"), icon: <ChatFolderIcon width={15} height={15}/>,
-          select: () => onSelectChatPartition(active ? "" : item.id) },
+        { label: allFrozen(item.roots) ? (en ? "Folder details" : "查看目录详情") : en ? "Browse files" : "查看文件",
+          icon: <FolderIcon width={15} height={15}/>, select: () => openPartition(item.id) },
       ];
-      if (!busyKey) choices.push({
+      const frozen = allFrozen(item.roots);
+      if (active || !frozen) choices.push({
+        label: t(language, active ? "korg.clearScope" : "korg.useInChat"), icon: <ChatFolderIcon width={15} height={15}/>,
+        select: () => onSelectChatPartition(active ? "" : item.id),
+      });
+      if (!busyKey && !frozen && !savingFolder) choices.push({
         label: en ? "Scan for changes" : "增量扫描", icon: <RefreshIcon width={15} height={15}/>,
         select: () => void runAction("scan", () => onScanPartition(item.id)),
       });
+      if (canManageLocal && !busyKey) choices.push(...folderActions(folderControls, item.roots, en, () => {
+        setManageFolders(item.id);
+        openPartition(item.id);
+      }));
       const hasNotes = item.roots.some(r => r.is_default_notes);
       if (canManageLocal && hasNotes && onOpenDefaultNotesSettings) choices.push({
         label: en ? "Change notes location" : "更改笔记位置", icon: <FolderIcon width={15} height={15}/>,
         select: onOpenDefaultNotesSettings,
       });
-      if (!busyKey && canManageLocal && !item.protected && !hasNotes) choices.push({
+      if (!busyKey && !savingFolder && canManageLocal && !item.protected && !hasNotes) choices.push({
         label: many ? (en ? "Disconnect library" : "解绑知识库") : (en ? "Remove folder" : "移除目录"),
         icon: <TrashIcon width={15} height={15}/>, danger: true, select: () => setDisconnect(item),
       });
       return choices;
-    }, many ? (en ? "Copy all paths" : "复制全部路径") : undefined);
-  }, [bind, busyKey, canManageLocal, en, language, onOpenDefaultNotesSettings, onScanPartition, onSelectChatPartition, openPartition, runAction]);
+    };
+    const label = many ? (en ? "Copy all paths" : "复制全部路径") : undefined;
+    return { context: bind(paths, choicesFor, label), button: trigger(paths, choicesFor, label) };
+  }, [bind, trigger, busyKey, canManageLocal, en, language, folderControls, savingFolder, onOpenDefaultNotesSettings, onScanPartition, onSelectChatPartition, openPartition, runAction]);
 
   if (!canManage) {
     return (
@@ -662,7 +689,7 @@ export function KnowledgeOrgPanel({
 
   // ---------- 分区详情视图 ----------
   if (selectedPartition) {
-    const partitionWorkspaces: WorkspaceInfo[] = selectedPartition.roots.map((root) => ({
+    const partitionWorkspaces: WorkspaceInfo[] = selectedPartition.roots.filter(root => !root.frozen).map((root) => ({
       id: root.workspace_id,
       name: root.name,
       visibility: selectedPartition.scope,
@@ -677,7 +704,9 @@ export function KnowledgeOrgPanel({
         {loadError}
         {importPreviewSlot}
         <LibraryDetails item={selectedPartition} groups={groups} canManageLocal={canManageLocal}
-          en={en} active={isCurrentChat} busy={busyKey !== null} onBack={() => setSelectedPartitionId(null)}
+          en={en} active={isCurrentChat} busy={busyKey !== null || savingFolder}
+          folderControls={folderControls} initiallyExpanded={manageFolders === selectedPartition.id}
+          onBack={() => { setManageFolders(null); setSelectedPartitionId(null); }}
           onSelectChatPartition={onSelectChatPartition} onOpenRecallTestForPartition={onOpenRecallTestForPartition}
           onUpdatePartition={onUpdatePartition} onDeletePartition={onDeletePartition} onScanPartition={onScanPartition}
           onScanWorkspace={onScanWorkspace} onToggleRootWritePolicy={onToggleRootWritePolicy}
@@ -708,14 +737,18 @@ export function KnowledgeOrgPanel({
           </p>
         ) : null}
 
-        <CatalogPanel
+        {allFrozen(selectedPartition.roots) ? (
+          <p className="panel-hint">{en ? "Search and indexing are paused. Unfreeze a folder under Folders & access."
+            : "已暂停检索与索引。可在「目录与权限」中解冻目录。"}</p>
+        ) : <CatalogPanel
+            key={JSON.stringify(partitionWorkspaces.map(ws => ws.id))}
             workspaces={partitionWorkspaces}
             en={en} canEditCatalog={canManageLocal && !selectedPartition.protected} onChanged={onRefresh}
             partitionId={selectedPartition.id}
             canManage={canManage}
             refreshToken={refreshToken}
             compact
-          />
+          />}
       </section>
     );
   }
@@ -724,6 +757,7 @@ export function KnowledgeOrgPanel({
 
   const renderPartitionCard = (partition: KnowledgePartitionInfo) => (
     <LibraryRow key={partition.id} partition={partition} isCurrentChat={activePartitionId === partition.id}
+      folderControls={folderControls}
       language={language} bindMenu={bindMenu} setSelectedPartitionId={openPartition} onSelectChatPartition={onSelectChatPartition}/>
   );
   return (

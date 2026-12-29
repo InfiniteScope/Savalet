@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { createMockSavaletdClient, type Evidence, type FileRecord } from "@savalet/contracts";
-import type { LlmGateway } from "@savalet/llm-gateway";
+import { MockLlmGateway, type LlmGateway } from "@savalet/llm-gateway";
 import { createKnowledgeAtlasService, type AtlasPartitionContext } from "./index.ts";
 import { buildFeatureFromSlice } from "./extract.ts";
 import { buildDeterministicSemanticDomains, buildStructureDomains } from "./taxonomy.ts";
@@ -483,4 +483,38 @@ test("public /atlas strictly isolates blog-public and never triggers LLM on gues
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("a frozen member cannot leak labels from a mixed semantic cache or trigger a paid refresh", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "atlas-frozen-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const ipc = createMockSavaletdClient({ files: [
+    makeFile({ doc_id: "shown", rel_path: "shelf/book.md" }),
+    makeFile({ doc_id: "hidden", workspace_id: "other", rel_path: "shelf/unreleased.md" }),
+  ] });
+  const options = { visible_scopes: ["ws:notes"] };
+  const deps = { ipc, data_dir: dir, getPartitions: () => [] };
+  const first = createKnowledgeAtlasService(deps);
+  await first.refreshOwnerAtlas({ ...options, strategy: "full", sync_public: false });
+  first.dispose();
+  const path = join(dir, "owner-all.semantic.json");
+  const cache = JSON.parse(await readFile(path, "utf8"));
+  cache.compiler = "llm_semantic";
+  cache.domains[0].summary = "unreleased findings";
+  cache.domains[0].label = "mixed-secret";
+  await writeFile(path, JSON.stringify(cache));
+  const llm = new MockLlmGateway();
+  const service = createKnowledgeAtlasService({ ...deps, llm });
+  t.after(() => service.dispose());
+  assert.match(JSON.stringify(await service.getOwnerAtlas(options)), /mixed-secret/);
+  await ipc.setWorkspaceActivity!({ workspace_id: "other", frozen: true });
+  for (const mode of ["semantic", "hybrid", "structure"] as const) {
+    const graph = await service.getOwnerAtlas({ ...options, mode });
+    assert.equal(graph.stats.visible_docs, 1);
+    assert.equal(graph.sync.compiling, false);
+    assert.doesNotMatch(JSON.stringify(graph), /mixed-secret|unreleased/);
+  }
+  await ipc.setWorkspaceActivity!({ workspace_id: "other", frozen: false });
+  assert.match(JSON.stringify(await service.getOwnerAtlas(options)), /mixed-secret/);
+  assert.equal(llm.callCount, 0);
 });

@@ -168,7 +168,13 @@ export interface ChatMessage {
   profileHints?: ProfileHint[];
 }
 
-export interface WorkspaceInfo {
+export interface FolderActivity {
+  frozen?: boolean;
+  auto_update?: boolean;
+  activity_error?: "unsupported" | "unavailable";
+}
+
+export interface WorkspaceInfo extends FolderActivity {
   id: string;
   name: string;
   visibility: string;
@@ -445,7 +451,7 @@ export interface PartitionRagOverrides {
   chunk_separator?: string;
 }
 
-export interface PartitionRootInfo {
+export interface PartitionRootInfo extends FolderActivity {
   resolved_path?: string;
   workspace_id: string;
   name: string;

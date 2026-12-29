@@ -652,6 +652,7 @@ export type AuditAction = PolicyAction
   | "workspace.unregister"
   | "workspace.quick_attach"
   | "workspace.update_write_policy"
+  | "workspace.set_activity"
   | "workspace.update_default_notes"
   | "workspace.scan"
   | "document.read"

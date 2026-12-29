@@ -22,7 +22,7 @@ export function autoWriteScope(
   const targets = partitions
     .filter(partition => !partition.protected && (!partitionId || partition.id === partitionId))
     .flatMap(partition => partition.roots
-      .filter(root => root.allow_owner_write)
+      .filter(root => root.allow_owner_write && !root.frozen)
       .map(root => [root.workspace_id, root.path] as const))
     .sort(([a], [b]) => a.localeCompare(b));
   return targets.length ? JSON.stringify([sessionId, partitionId, targets]) : null;

@@ -9,6 +9,7 @@ import { checkRelativePathSafety, effectiveVisibleScopes, redactText } from "@sa
 import { documentFailure, hasDocumentText, readDocumentPage, tailPage, textPage, type RegisteredTool } from "@savalet/tool-runtime";
 import { workspaceRoot, type SavaletAppConfig } from "./config.ts";
 import { generatedOfficeCheck } from "./work-journal.ts";
+import { activityBlock, workspaceActivity } from "./workspace-activity.ts";
 
 const IGNORED_DIRECTORIES = new Set([".git", ".savalet", "node_modules", "target", "dist", "__pycache__", ".venv"]);
 const MAX_FILE_BYTES = 512 * 1024;
@@ -238,7 +239,7 @@ export function createWorkspaceTools(
   });
   const workspaceId = { type: "string", description: "要访问的工作区 ID" };
 
-  return [{
+  const entries: RegisteredTool[] = [{
     name: "workspace.aggregate",
     action: "index.read",
     description: "在同一工作区对完整 CSV/TSV/JSON 对象数组/单页 XLSX 做精确统计，无需分页读取。inspect=true 获取列名和行数。filter 列等于 equals 时计入 count，按 group_by 分组，对 sum 列求和。可按主表唯一 key 左关联 join_path，多条匹配记录先按键加总 join_sum，不重复计主表。返回 group、count、sum、joined_sum、difference（主表和减关联和）。",
@@ -663,4 +664,33 @@ export function createWorkspaceTools(
       );
     },
   }];
+
+  return entries.map(tool => guardFolderAccess(config, ipc, tool));
+}
+
+// Direct reads and plugin approval previews can both read unindexed files.
+// Keep policy and validation in ToolRuntime, then check actual folder activity
+// before opening a file and again before handing its contents to the caller.
+export function guardFolderAccess(config: SavaletAppConfig, ipc: SavaletdClient, tool: RegisteredTool): RegisteredTool {
+  const workspace = (id: unknown) => config.workspaces.find(item => item.id === id);
+  const guard = (run: RegisteredTool["execute"]): RegisteredTool["execute"] => async (ctx, args, limits) => {
+    const root = workspace(args.workspace_id);
+    if (!root || ctx.viewer.role !== "owner" ||
+        (!tool.prepareApproval && !effectiveVisibleScopes(ctx).includes(root.visibility)) ||
+        (ctx.location?.workspace_id && ctx.location.workspace_id !== root.id)) return deny("SCOPE_FORBIDDEN");
+    const blocked = async () => {
+      const snapshot = await workspaceActivity(ipc, root.id);
+      if (workspace(root.id) !== root) return "SCOPE_FORBIDDEN";
+      return activityBlock(snapshot, root.id);
+    };
+    const before = await blocked();
+    if (before) return deny(before);
+    const output = await run.call(tool, ctx, args, limits);
+    const after = await blocked();
+    return after ? deny(after) : output;
+  };
+  return {
+    ...tool, execute: guard(tool.execute),
+    ...(tool.prepareApproval ? { prepareApproval: guard(tool.prepareApproval) } : {}),
+  };
 }

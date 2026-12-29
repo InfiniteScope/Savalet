@@ -52,6 +52,10 @@ const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
 const BASE_PROMPT_OVERHEAD_TOKENS = 2_400;
 
 export interface PersistedMessage {
+  /** First original message included after a folder activity boundary. */
+  context_start?: number;
+  /** Server-derived upper bound for local observations without source IDs. */
+  source_folders?: string[];
   file_receipt?: FileReceipt;
   exclude_from_profile?: boolean;
   /** Shown in local history only. Exclude from both projection and compaction. */
@@ -173,7 +177,7 @@ export class SessionStoreError extends Error {
 
 export interface SessionStore {
   /** Only the newest non-archived conversations, without projecting each context. */
-  recentSessions(limit: number): PersistedSession[];
+  recentSessions(limit: number): (PersistedSession & { cached_sources?: ReadonlySet<string | null> })[];
   flushIndex(): void;
   getSettings(): SessionSettings;
   updateSettings(patch: Partial<SessionSettings>): SessionSettings;
@@ -199,12 +203,14 @@ export interface SessionStore {
     },
   ): { session: PersistedSession; stats: SessionContextStats };
   deleteSession(sessionId: string): boolean;
-  projectContext(sessionId: string, pendingUserMessage?: string): SessionProjection;
+  projectContext(sessionId: string, pendingUserMessage?: string, start?: number): SessionProjection;
   recordExchange(
     sessionId: string,
     exchange: {
       /** If this turn projected an existing session, never recreate or replace it. */
       expected_created_at?: string;
+      context_start?: number;
+      source_folders?: string[];
       user_message: string;
       user_created_at: string;
       answer: Answer;
@@ -823,8 +829,11 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
       return true;
     },
 
-    projectContext(sessionId: string, pendingUserMessage = ""): SessionProjection {
+    projectContext(sessionId: string, pendingUserMessage = "", start = 0): SessionProjection {
       const session = ensureSession(sessionId);
+      if (start > 0) return computeProjection({
+        ...session, messages: session.messages.slice(start), checkpoints: [],
+      }, pendingUserMessage);
       return computeProjection(session, pendingUserMessage);
     },
 
@@ -865,6 +874,8 @@ export function createSessionStore(options: SessionStoreOptions): SessionStore {
         id: generateId("msg_a"),
         role: "assistant",
         text: exchange.answer.text,
+        ...(exchange.context_start ? { context_start: exchange.context_start } : {}),
+        ...(exchange.source_folders ? { source_folders: exchange.source_folders } : {}),
         ...visibility,
         created_at: assistantAt,
         route: exchange.answer.route,

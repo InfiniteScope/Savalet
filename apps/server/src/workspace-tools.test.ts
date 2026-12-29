@@ -51,6 +51,32 @@ function fixture(path: string) {
   return { file, config, ipc, invoke, read };
 }
 
+test("direct workspace tools check frozen status before and after a read, even for unindexed files", async t => {
+  const path = mkdtempSync(join(tmpdir(), "savalet-folder-activity-"));
+  t.after(() => rmSync(path, { recursive: true, force: true }));
+  const { ipc, invoke } = fixture(path);
+  writeFileSync(join(path, "local.csv"), "count\n2\n");
+  const read = () => invoke("workspace.read_file", { workspace_id, rel_path: "local.csv" });
+  await ipc.setWorkspaceActivity!({ workspace_id, auto_update: false });
+  assert.equal((await read()).status, "success");
+  const check = ipc.checkPath;
+  ipc.checkPath = async params => {
+    await ipc.setWorkspaceActivity!({ workspace_id, frozen: true });
+    return check(params);
+  };
+  assert.equal((await read()).content.reason_code, "WORKSPACE_FROZEN");
+  ipc.checkPath = check;
+  for (const operation of ["list_files", "search_files", "read_file", "aggregate"]) {
+    const result = await invoke("workspace." + operation, { workspace_id, rel_path:"local.csv", query:"count" });
+    assert.equal(result.status, "denied");
+    assert.equal(result.content.reason_code, "WORKSPACE_FROZEN");
+  }
+  await ipc.setWorkspaceActivity!({ workspace_id, frozen: false });
+  assert.equal((await read()).status, "success");
+  ipc.workspaceActivity = async () => { throw new Error("offline"); };
+  assert.equal((await read()).content.reason_code, "WORKSPACE_ACTIVITY_UNAVAILABLE");
+});
+
 test("workspace path and document id resolve the same scoped, paginated source", async t => {
   const path = mkdtempSync(join(tmpdir(), "savalet-read-"));
   t.after(() => rmSync(path, { recursive: true, force: true }));

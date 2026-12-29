@@ -834,3 +834,21 @@ test("ask previews and confirms an exact local patch with the research plugin di
     assert.equal(readFileSync(file,"utf8"), accept?"const n = 2;\n":"const n = 1;\n");
   }
 });
+
+test("scan skips frozen folders, keeps manual ones and explains an explicit frozen target", async t => {
+  const notesRoot = mkdtempSync(join(tmpdir(), "savalet-cli-scan-"));
+  t.after(() => rmSync(notesRoot, { recursive: true, force: true }));
+  const ipc = createMockSavaletdClient({ workspaces: [
+    { workspace_id: "ws_notes", frozen: false, auto_update: false },
+    { workspace_id: "ws_blog_public", frozen: true, auto_update: true },
+  ] });
+  const scanned: string[] = [];
+  const scan = ipc.scanWorkspace;
+  ipc.scanWorkspace = params => { scanned.push(params.workspace_id); return scan(params); };
+  const runtime = await makeRuntime({ notesRoot, ipc });
+  assert.equal(await runCli(["scan"], runtime), 0);
+  assert.match(runtime.outLines.join("\n"), /跳过已冻结/);
+  assert.equal(await runCli(["scan", "--workspace", "ws_blog_public"], runtime), 1);
+  assert.match(runtime.errLines.join("\n"), /先解冻/);
+  assert.deepEqual(scanned, ["ws_notes"]);
+});
