@@ -119,10 +119,26 @@ function plain(text: string) {
     .replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim();
 }
 
-/** Segment only the current request. Keep the full intent and its qualifiers
- * as well as separate subgoals. This text is never a tool argument. */
+function sanitizedRequest(text: string) {
+  return plain(text.replace(/```[\s\S]*?(?:```|$)/g, " "));
+}
+
+// Long requests often put instructions around a pasted document. Sample
+// only after removing sensitive material. Keep the same total ranking
+// budget and separate discontinuous spans so they cannot form a phrase.
+// The full message goes to the agent independently of this projection.
+function rankingText(clean: string) {
+  const limit = 1800;
+  if (clean.length <= limit) return clean;
+  const width = Math.floor((limit - 2) / 3);
+  const last = clean.length - width;
+  return [0, Math.floor(last / 2), last]
+    .map(start => clean.slice(start, start + width).replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/g, ""))
+    .join("；");
+}
+
 function requestText(text: string) {
-  return plain(text.replace(/```[\s\S]*?(?:```|$)/g, " ")).slice(0, 1800);
+  return rankingText(sanitizedRequest(text));
 }
 
 const wordBreaks = new Intl.Segmenter("und", { granularity: "word" });
@@ -133,8 +149,9 @@ const ideographic = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
 // previous messages and tool results must never be sent to an encoder.
 function focusPhrase(request: string, hint: string) {
   if (!hint.trim() || hint.length > 180) return;
-  const clean = requestText(request);
-  if (clean.includes(hint) && request.includes(hint)) return hint;
+  const safe = sanitizedRequest(request);
+  if (safe.includes(hint) && request.includes(hint)) return hint;
+  const clean = rankingText(safe);
   const lower = hint.toLowerCase();
   const words = new Set(Array.from(wordBreaks.segment(lower), s => s.segment));
   let best = "", weight = 0;

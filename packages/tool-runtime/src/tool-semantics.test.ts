@@ -327,3 +327,23 @@ test("separate clauses within a longer request share one query batch and indepen
   assert.ok(log[0]!.includes("把录音整理成笔记"));
   assert.equal(log.length,4);
 });
+
+test("long context preserves separate opening, middle and closing goals without growing a query batch", async () => {
+  const log: string[][] = [];
+  const discovery = new ToolDiscovery({ owner: "a", endpoint, fetchImpl: mock(log) });
+  const background = "前次活动的记录已经归档。".repeat(235);
+  const request = "先找个开会的地方。" + background + "请核实人数。" + background +
+    " ```private.example``` https://invalid.example/path " + "🖊".repeat(33) + "。最后整理录音。";
+  let groups: readonly ReadonlyMap<string, number>[] = [];
+  await discovery.score(request, labels, () => true, { aspects: views => { groups = views; } });
+  const probes = log[0]!;
+  assert.ok(probes.some(text => text.includes("请核实人数")));
+  assert.ok(probes.every(text => text.length <= 1800 && !text.includes("example") &&
+    !/[\uD800-\uDFFF]/u.test(text)));
+  assert.ok(groups.some(view => view.has("media.cc") && !view.has("room.usage")));
+  assert.ok(groups.some(view => view.has("room.usage") && !view.has("media.cc")));
+  assert.equal(discovery.focus(request, "整理录音"), "整理录音");
+  assert.equal(discovery.focus(request, "private.example"), undefined);
+  assert.equal(discovery.focus(request, "invalid.example"), undefined);
+  assert.equal(log.length, 4);
+});
