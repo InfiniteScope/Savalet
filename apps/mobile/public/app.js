@@ -284,9 +284,15 @@ if (native) {
   });
 }
 
+function nearBottom(log) {
+  return log.scrollHeight - log.scrollTop - log.clientHeight < 64;
+}
+
 function showProgress(turn) {
   const log = $("messages");
-  const pinned = log.scrollHeight - log.scrollTop - log.clientHeight < 64;
+  // Sending a question starts at the new turn, even if the previous reply was
+  // taller than the viewport. Subsequent frames respect scrolling back to read.
+  const pinned = !turn.live || nearBottom(log);
   if (!log.contains(turn.live)) {
     log.querySelector(".chat-empty")?.remove();
     const section = turn.live = element("div", "", "live");
@@ -313,12 +319,12 @@ function showProgress(turn) {
     } else turn.delta.append(turn.text.slice(turn.drawn));
     turn.drawn = turn.text.length;
   }
-  if (pinned) log.scrollTop = log.scrollHeight;
   $("chat-status").hidden = !!turn.text && !turn.stopping;
   $("chat-status").textContent = t(turn.stopping ? "stopping" : turn.status ?? "waiting");
+  if (pinned) log.scrollTop = log.scrollHeight;
 }
 
-function renderChat() {
+function renderChat(readingPosition) {
   const peer = state.peer;
   const allowed = !!peer?.chat && !peer.confirmRequired;
   $("chat-locked").hidden = allowed;
@@ -341,7 +347,8 @@ function renderChat() {
       intro.append(icon("chat"), element("h2", t("chatGreeting")), element("p", t("chatEmpty")));
       log.replaceChildren(intro);
     } else log.replaceChildren(...thread.messages.map(bubble));
-    if (thread) log.lastElementChild.scrollIntoView({ block: "nearest" });
+    if (readingPosition !== undefined) log.scrollTop = readingPosition;
+    else if (thread) log.lastElementChild.scrollIntoView({ block: "nearest" });
   }
   updateComposer();
   if (sending) showProgress(sending);
@@ -445,15 +452,18 @@ $("chat-form").onsubmit = async event => {
     } else chatError = t(unsaved ? "replyNotSaved" : error.message);
   } finally {
     if (turn === sending) {
+      const log = $("messages");
+      const readingPosition = tab === "chat" && log.contains(turn.live) && !nearBottom(log)
+        ? log.scrollTop : undefined;
       turn.live?.remove();
       if (turn.frame) clearTimeout(turn.frame);
       sending = undefined;
-      if (tab !== "library" && tab !== "favorites" || !state.peer) render();
+      if (tab !== "library" && tab !== "favorites" || !state.peer) render(readingPosition);
     }
   }
 };
 
-function render() {
+function render(readingPosition) {
   connection();
   ordered = undefined;
   alignChat();
@@ -472,7 +482,7 @@ function render() {
   $("kb-refresh").hidden = tab !== "knowledge";
   knowledge.show(tab === "knowledge");
   if (tab === "sync") renderSync();
-  else if (tab === "chat") renderChat();
+  else if (tab === "chat") renderChat(readingPosition);
   else if (!$("shelf").hidden) renderList();
 }
 
