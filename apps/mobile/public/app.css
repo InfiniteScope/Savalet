@@ -103,6 +103,9 @@ nav button { flex: 1; padding: 6px 0; color: var(--muted); font-size: .76rem; fl
 nav button[aria-current=page] { color: var(--accent); background: var(--wash); }
 .panel { padding: 20px; background: var(--surface); border: 1px solid var(--line); border-radius: 22px; margin-bottom: 16px; }
 #peer-address, #target { font-weight: 600; color: var(--accent); }
+#relay-details { background: var(--wash); border-radius: 14px; padding: 10px 14px; }
+#relay-details p { margin: 0; color: var(--ink); font-size: .83rem; }
+#relay-consent { display: flex; gap: 8px; align-items: center; overflow-wrap: anywhere; min-height: 44px; margin-top: 6px; }
 dialog {
   width: min(100%, 600px);
   max-width: 100%;

@@ -2,6 +2,7 @@ import { createCoreClient } from "@savalet/contracts";
 import { createCoreSessions, type WorkbenchSessions } from "./core-sessions.ts";
 import { createSessionQueue } from "./session-queue.ts";
 import { createMobilePairing, MobileError } from "./mobile/pairing.ts";
+import { relayConfig } from "./mobile/relay-config.ts";
 import { listenHttp } from "@savalet/contracts/listen";
 import { spawn } from "node:child_process";
 import { checkMcp, type McpCheck } from "./mcp-doctor.ts";
@@ -1505,7 +1506,13 @@ export async function createSavaletServer(
         label, gateway: createSingleTargetGateway(target),
       };
     } catch { return; }
-  });
+  }, deployment.mode === "local" ? relayConfig(
+    // Installed shells discard inherited SAVALET_* overrides. Keep the
+    // relay credential outside exports, workspace settings and the UI.
+    env.SAVALET_PACKAGED_ROOT && env.SAVALET_HOME
+      ? join(env.SAVALET_HOME, "config", "mobile-relay.json")
+      : env.SAVALET_MOBILE_RELAY_CONFIG,
+  ) : undefined);
   const profileJobs = new Set<Promise<unknown>>();
 
   function trackProfileJob(job: Promise<unknown>): void {

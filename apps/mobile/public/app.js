@@ -1,6 +1,6 @@
 import { t, locale } from "./i18n.js";
-import { applyPage, canSend, chatBody, chatThread, forget, invitation, matches, MAX_MESSAGE, MAX_TEXT,
-  noteFrom, openLibrary, PAGE_SIZE, paired, prepare, saveReply, transact } from "./library.js";
+import { applyPage, canSend, chatBody, chatThread, confirmPeer, DEFAULT_RELAY, forget, invitation, matches,
+  MAX_MESSAGE, MAX_TEXT, noteFrom, openLibrary, PAGE_SIZE, paired, prepare, recordTransport, saveReply, transact } from "./library.js";
 
 const $ = id => document.getElementById(id);
 const native = typeof window.__TAURI_INTERNALS__?.invoke === "function";
@@ -108,14 +108,24 @@ function renderList() {
   $("empty-action").textContent = t(query ? "clear" : tab === "favorites" ? "all" : "add");
 }
 
+function connectionLabel(peer) {
+  if (!peer?.fingerprint) return peer?.origin ?? (native ? "" : location.origin);
+  const transport = peer.transport === "relay" ? t("viaRelay", peer.relayHost ?? DEFAULT_RELAY)
+    : peer.transport === "direct" ? t("viaDirect")
+    : peer.relayHost ? t("autoRoute", peer.relayHost) : t("directOnly");
+  return transport + " · " + peer.fingerprint;
+}
+
 function renderSync() {
   const peer = state.peer;
-  $("pair-status").textContent = t(peer ? "connected" : "disconnected");
-  $("peer-address").textContent = native ? (peer?.origin ?? "") : location.origin;
+  $("pair-status").textContent = t(peer?.confirmRequired ? "pendingConfirm" : peer ? "connected" : "disconnected");
+  $("peer-address").textContent = connectionLabel(peer);
   $("device").textContent = peer ? peer.deviceName + " · " + peer.libraryId.slice(0, 8) : "";
-  $("sync-time").textContent = !peer ? "" : peer.lastSync ? t("syncTime", stamp(peer.lastSync)) : t("never");
+  $("sync-time").textContent = !peer || peer.confirmRequired ? "" : peer.lastSync ? t("syncTime", stamp(peer.lastSync)) : t("never");
   $("connect").hidden = !!peer;
-  $("paired").hidden = !peer;
+  $("pair-actions").hidden = !peer;
+  $("pending-confirmation").hidden = !peer?.confirmRequired;
+  $("paired").hidden = !peer || !!peer.confirmRequired;
   $("chat-access").textContent = peer?.chat ? t("chatTo", peer.chatTarget) : t("noChat");
   $("receive").textContent = t(peer?.hasMore ? "resume" : "receive");
   const count = list().filter(note => canSend(note, peer)).length;
@@ -151,10 +161,11 @@ function updateComposer() {
 
 function renderChat() {
   const peer = state.peer;
-  $("chat-locked").hidden = !!peer?.chat;
-  $("chat-ready").hidden = !peer?.chat;
-  if (!peer?.chat) {
-    $("chat-help").textContent = t(!native ? "browserChat" : peer ? "chat_disabled" : "needPair");
+  const allowed = !!peer?.chat && !peer.confirmRequired;
+  $("chat-locked").hidden = allowed;
+  $("chat-ready").hidden = !allowed;
+  if (!allowed) {
+    $("chat-help").textContent = t(!native ? "browserChat" : peer?.confirmRequired ? "confirmHelp" : peer ? "chat_disabled" : "needPair");
     $("chat-connect").textContent = t(!native || peer ? "sync" : "connect");
     return;
   }
@@ -224,7 +235,10 @@ $("chat-form").onsubmit = async event => {
     const reply = unsaved?.reply ?? await request("chat", body, peer);
     if (turn !== sending) return;
     unsaved = { id, length, reply };
-    await commit(latest => saveReply(latest, peer, id, length, body.message, reply?.text));
+    await commit(latest => {
+      saveReply(latest, peer, id, length, body.message, reply?.text);
+      recordTransport(latest, reply);
+    });
     if (turn !== sending) return;
     unsaved = undefined;
     threadId = id;
@@ -240,7 +254,7 @@ $("chat-form").onsubmit = async event => {
   } finally {
     if (turn === sending) {
       sending = undefined;
-      if (tab === "chat" || !state.peer) render();
+      if (tab === "chat" || tab === "sync" || !state.peer) render();
     }
   }
 };
@@ -293,7 +307,9 @@ async function refresh() {
   busy = true;
   try {
     db ??= await openLibrary();
+    const firstOpen = !state;
     state = await transact(db, undefined, state);
+    if (firstOpen && state.peer?.confirmRequired) tab = "sync";
     if (sheet.open && ((mode === "reader" && !state.notes.has(activeId))
       || (targetPeer && targetPeer.token !== state.peer?.token) || (mode === "pair" && state.peer)
       || (mode === "deleteChat" && !state.chats.some(item => item.id === activeId)))) {
@@ -371,6 +387,9 @@ window.addEventListener("beforeunload", event => {
 function closeSheet() {
   sheet.close();
   $("text").value = $("code").value = $("content").textContent = "";
+  $("trust-relay").checked = false;
+  $("relay-details").hidden = true;
+  $("relay-host").textContent = $("target").textContent = "";
   $("options").replaceChildren();
   targetPeer = activeId = selected = mode = undefined;
 }
@@ -424,7 +443,7 @@ function openSheet(next, id) {
   for (const key of ["compose", "reader", "pair", "send"]) $(key).hidden = key !== mode;
   const protectedAction = ["send", "forget", "disconnect", "deleteChat"].includes(mode);
   targetPeer = protectedAction ? state.peer : null;
-  $("target").textContent = protectedAction ? (targetPeer.origin ?? location.origin) + " · " + targetPeer.libraryId.slice(0, 8)
+  $("target").textContent = protectedAction ? connectionLabel(targetPeer) + " · " + targetPeer.libraryId.slice(0, 8)
     : mode === "pair" && !native ? location.origin : "";
   $("warning").textContent = mode === "pair" && native ? t("nativeWarning")
     : protectedAction || mode === "pair" ? t(mode + "Warning") : "";
@@ -457,17 +476,34 @@ $("connect").onclick = () => openSheet("pair");
 $("choose").onclick = () => openSheet("send");
 $("disconnect").onclick = () => openSheet("disconnect");
 $("forget").onclick = () => openSheet("forget");
+const fingerprint = pin => pin.slice(0, 8) + "…" + pin.slice(-8);
+const needsConsent = options => !!options.relayHost && options.relayHost !== DEFAULT_RELAY;
+$("trust-relay").onchange = () => { $("confirm").disabled = !$("trust-relay").checked; };
 $("code").oninput = () => {
+  notify();
   $("confirm").disabled = !$("code").value.trim();
   if (!native) return;
+  $("trust-relay").checked = false;
+  $("relay-details").hidden = true;
+  $("warning").textContent = t("nativeWarning");
   try {
-    const { origin, pin } = invitation($("code").value);
-    $("target").textContent = origin + " · " + pin.slice(0, 8) + "…" + pin.slice(-8);
+    const options = invitation($("code").value);
+    let label = options.origin;
+    if (options.origins) {
+      const relayOnly = options.origins.every(origin => origin.startsWith("https://127.0.0.1:"));
+      label = options.relayId ? t(relayOnly ? "relayOnly" : "autoRoute", options.relayHost) : t("directOnly");
+      $("relay-details").hidden = !options.relayId;
+      $("relay-consent").hidden = !needsConsent(options);
+      $("relay-host").textContent = needsConsent(options) ? t("trustRelay", options.relayHost) : "";
+      $("confirm").disabled = needsConsent(options);
+    } else $("warning").textContent = t("legacyRoute") + " " + t("nativeWarning");
+    $("target").textContent = label + " · " + t("fingerprint", fingerprint(options.pin));
   } catch { $("target").textContent = ""; }
 };
 $("scan").onclick = () => perform("scanning", async () => {
   $("code").value = "";
   $("code").oninput();
+  notify(t("scanning"));
   const result = await request("scan", {});
   if (typeof result?.invitation !== "string") throw Error("invalidInvitation");
   invitation(result.invitation);
@@ -508,7 +544,20 @@ async function request(action, body, peer) {
     if (sheet.open && targetPeer?.token === peer.token) closeSheet();
     throw Error("expired");
   }
-  if (!response.ok) throw Error(result?.error === "invalid_invitation" ? "invalidInvitation" : result?.error || "protocol");
+  if (!response.ok) {
+    const reason = result?.error;
+    if (reason === "invalid_invitation") throw Error("invalidInvitation");
+    if (reason === "delivery_unknown") {
+      const message = { pair: "pairLost", confirm: "confirmLost", chat: "chatLost", revoke: "revokeLost" }[action];
+      throw Error(message || (body.changes?.length ? "receipt" : "unavailable"));
+    }
+    if (reason === "unavailable" && native && !body.changes?.length) {
+      if (body.relayId || peer?.relayHost) throw Error("relay_unavailable");
+      if (body.origins || peer?.fingerprint) throw Error("directUnavailable");
+      if (body.origin || peer?.origin) throw Error("legacyUnavailable");
+    }
+    throw Error(reason || "protocol");
+  }
   return result;
 }
 
@@ -524,12 +573,17 @@ async function pair() {
   const options = native ? invitation(input) : { code: input };
   const { code } = options;
   const name = $("name").value.trim();
+  if (needsConsent(options) && (!$("trust-relay").checked || $("relay-host").textContent !== t("trustRelay", options.relayHost)))
+    throw Error("consentRequired");
   if (!/^[\w-]{24}$/.test(code) || !name || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name)) throw Error("invalidPair");
   if (native) notify(t("awaitApproval"));
   const result = await request("pair", { ...options, deviceName: name });
   if (native && !["read", "append"].includes(result?.access)) throw Error("protocol");
   const peer = paired(result, name);
-  if (native) peer.origin = options.origin;
+  if (options.origins) {
+    peer.fingerprint = fingerprint(options.pin);
+    peer.relayHost = options.relayHost;
+  } else if (native) peer.origin = options.origin;
   try {
     await commit(current => {
       if (current.peer) throw Error("changed");
@@ -542,10 +596,30 @@ async function pair() {
     throw Error("pairingLost");
   }
   closeSheet();
+  if (peer.confirmRequired) {
+    const returnTo = tab;
+    tab = "sync";
+    render();
+    notify(t("confirming"));
+    $("sync").setAttribute("aria-busy", "true");
+    try {
+      const message = await confirmPair(peer);
+      tab = returnTo;
+      return message;
+    } finally { $("sync").removeAttribute("aria-busy"); }
+  }
+  return t("pairOk");
+}
+
+async function confirmPair(peer) {
+  if (!peer?.confirmRequired) throw Error("changed");
+  const result = await request("confirm", {}, peer);
+  await commit(current => confirmPeer(current, peer, result));
   return t("pairOk");
 }
 
 async function sync(initial, ids) {
+  if (!initial || initial.confirmRequired) throw Error("changed");
   let peer = initial;
   let changes = [];
   if (ids.length) await commit(current => { changes = prepare(current, peer, ids); });
@@ -573,6 +647,7 @@ async function sync(initial, ids) {
     + (peer.hasMore ? " " + t("partial") : "");
 }
 
+$("reconfirm").onclick = () => perform("confirming", () => confirmPair(state.peer));
 $("receive").onclick = () => perform("receiving", () => sync(state.peer, []));
 $("confirm").onclick = () => {
   if (mode === "reader") return bookmark(state.notes.get(activeId));

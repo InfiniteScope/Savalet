@@ -34,6 +34,7 @@ test-results/
 .env.*
 !.env.example
 .envrc
+mobile-relay.json
 *.local.yaml
 *.local.yml
 *.local.json

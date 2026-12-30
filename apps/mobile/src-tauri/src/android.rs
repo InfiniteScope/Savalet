@@ -16,6 +16,7 @@ async fn mobile_request(
     let valid = match action.as_str() {
         "scan" => handle.is_none() && body.as_object().is_some_and(|map| map.is_empty()),
         "pair" => handle.is_none() && body.is_object(),
+        "confirm" => handle.is_some() && body.as_object().is_some_and(|map| map.is_empty()),
         "sync" | "chat" => handle.is_some() && body.is_object(),
         "revoke" | "forget" => handle.is_some(),
         _ => false,

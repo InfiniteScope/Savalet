@@ -52,7 +52,8 @@ $settings = (Get-Content -Raw -LiteralPath $gradle).Replace('Sdk = 37','Sdk = 36
 if (!$settings.Contains('targetSdk = 36')) { throw 'Review the Tauri Android target SDK' }
 # The AAR declares CAMERA and optional camera hardware. Decoding stays on the
 # device and has no Play Services dependency. Pin the core decoder explicitly.
-foreach ($dependency in @('com.journeyapps:zxing-android-embedded:4.3.0', 'com.google.zxing:core:3.5.4')) {
+foreach ($dependency in @('com.journeyapps:zxing-android-embedded:4.3.0', 'com.google.zxing:core:3.5.4',
+                         'com.squareup.okhttp3:okhttp:5.3.2')) {
   $line = 'implementation("' + $dependency + '")'
   if (!$settings.Contains($line)) {
     $settings = $settings.Replace('dependencies {', "dependencies {`n    $line")
@@ -62,7 +63,7 @@ foreach ($dependency in @('com.journeyapps:zxing-android-embedded:4.3.0', 'com.g
 $settings.TrimEnd() | Set-Content -Encoding utf8NoBOM -LiteralPath $gradle
 $licenses = "$app/src/main/assets/licenses"
 New-Item -ItemType Directory -Force -Path $licenses | Out-Null
-Copy-Item -LiteralPath "$root/LICENSE", "src-tauri/android/ZXing-NOTICE.txt" -Destination $licenses -Force
+Copy-Item -LiteralPath "$root/LICENSE", "src-tauri/android/ZXing-NOTICE.txt", "src-tauri/android/OkHttp-NOTICE.txt" -Destination $licenses -Force
 $src = "$app/src/main/java/site/infinitescope/savalet/alpha"
 Copy-Item -Path 'src-tauri/android/*.kt' -Destination $src -Force
 $tests = $src.Replace('/main/', '/test/')

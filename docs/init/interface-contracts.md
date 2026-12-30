@@ -760,4 +760,8 @@ SSE 中的提案带 `approval_id`、`call_id`、`tool_name`、`arguments: { agen
 
 仅本机直连的已认证主人可访问 `/api/admin/mobile-pairing`。GET 返回可选网卡、模型显示名、当前临时区、等待确认的设备和已授权列表。仅带 `?notes=1` 时返回最近 20 条笔记。邀请、二维码和状态不缓存。POST 接受 `start`（已分配的私网地址或测试回环地址）、`refresh`、`approve`、`deny`、`revoke`、`stop`。已开启后前端附当前 `sessionId`，旧会话返回 `MOBILE_STALE`。审批按请求编号选择只读或追加，对话须显式批准并匹配当前接收方。停用即清空。
 
-[手机 HTTPS 协议](../mobile-transport.md)使用单独监听端口，无权访问管理、知识库或工具接口。手机凭据仅限对应设备与临时区。没有新增 Rust 数据面 IPC 方法。
+`start` 还接受 `host: "auto"` 和可选的 `relay: true`。中继凭据只能由本机配置提供。未配置或已过期返回 `MOBILE_RELAY_UNAVAILABLE`。状态公开 `relayAvailable`、可选的 `relayHost`、`relayState`（off / connecting / online / retrying / expired），设备附 `confirmed`、`lastSeenAt`（毫秒）与 `transport`（direct / relay）。已连上中继不代表手机已配对。
+
+自动或中继邀请采用 `sv3|地址列表|SHA256指纹|一次性码|中继会话号`，最多四个逗号分隔的 HTTPS 地址。仅直连时最后一项为空。自建中继另加一项 `|域名`。保留手选直连的三段邀请。桌面配对响应可带 `confirmRequired: true`，手机持久化后用设备 Bearer 凭据 POST `/api/mobile/confirm` 和空对象，允许幂等重试。成功的同步或对话也能证明旧客户端已收到授权。5 分钟未确认自动撤销。
+
+[手机 HTTPS 协议](../mobile-transport.md)使用独立处理器，无权访问管理、知识库或工具接口。手机凭据仅限对应设备与临时区。没有新增 Rust 数据面 IPC 方法。

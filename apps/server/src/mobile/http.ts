@@ -17,14 +17,20 @@ const routes = new Set(["/api/mobile/pair", "/api/mobile/sync", "/api/mobile/rev
 async function jsonBody(req: IncomingMessage) {
   if (!/^application\/json(?:;\s*charset=utf-8)?$/i.test(req.headers["content-type"] ?? "")
     || req.headers["content-encoding"]) throw new PeerError(400, "invalid_request");
-  if (Number(req.headers["content-length"]) > MAX_BODY) throw new PeerError(413, "too_large");
+  // Closing a socket while a bounded upload is still arriving can reset it
+  // on Windows before the caller sees the 413. Discard modest overshoots
+  // without buffering them. Never drain an unbounded body or parse overflow.
+  const length = Number(req.headers["content-length"] ?? 0);
+  const drainLimit = MAX_BODY + 64 * 1024;
+  if (length > drainLimit) throw new PeerError(413, "too_large");
   let bytes = 0;
   const chunks: Buffer[] = [];
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     bytes += chunk.length;
-    if (bytes > MAX_BODY) throw new PeerError(413, "too_large");
-    chunks.push(chunk);
+    if (bytes > drainLimit) throw new PeerError(413, "too_large");
+    if (length <= MAX_BODY && bytes <= MAX_BODY) chunks.push(chunk);
   }
+  if (bytes > MAX_BODY) throw new PeerError(413, "too_large");
   try {
     return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks))) as unknown;
   } catch {
@@ -36,6 +42,7 @@ export type Grant = { access: Access; targetId?: string; chatTarget?: string };
 export type Approval = (device: string, response: ServerResponse) => Promise<Access | Grant>;
 type DeviceHooks = {
   paired: (id: string, grant: Grant) => void;
+  confirmed: (id: string) => void;
   revoked: (id: string) => void;
   chat: (id: string, body: unknown, response: ServerResponse) => Promise<{ text: string }>;
 };
@@ -62,7 +69,8 @@ export function mobileHandler(library: MobileLibrary, origin: () => string, appr
         return;
       }
       const chat = approve && hooks && url === "/api/mobile/chat";
-      if (req.method !== "POST" || !(routes.has(url) || chat)) throw new PeerError(404, "not_found");
+      const confirm = approve && hooks && url === "/api/mobile/confirm";
+      if (req.method !== "POST" || !(routes.has(url) || chat || confirm)) throw new PeerError(404, "not_found");
       if (site !== undefined && site !== "same-origin") throw new PeerError(403, "forbidden");
       const auth = req.headers.authorization;
       if (url !== "/api/mobile/pair") library.authenticate(auth);
@@ -76,12 +84,18 @@ export function mobileHandler(library: MobileLibrary, origin: () => string, appr
         const grant = typeof permission === "string" ? { access: permission } : permission;
         const paired = library.pair(body, grant.access);
         hooks?.paired(paired.deviceId, grant);
-        result = !hooks ? paired : { ...paired, chat: !!grant.targetId, chatTarget: grant.chatTarget };
+        result = !hooks ? paired : { ...paired, confirmRequired: true, chat: !!grant.targetId, chatTarget: grant.chatTarget };
+      } else if (confirm) {
+        if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length)
+          throw new PeerError(400, "invalid_request");
+        hooks.confirmed(library.authenticate(auth));
+        result = { ok: true };
       } else if (chat) {
         result = await hooks.chat(library.authenticate(auth), body, res);
-        library.authenticate(auth);
+        hooks.confirmed(library.authenticate(auth));
       } else if (url === "/api/mobile/sync") {
         result = library.sync(body, auth);
+        hooks?.confirmed(library.authenticate(auth));
       } else {
         const id = library.authenticate(auth);
         result = library.revoke(body, auth);

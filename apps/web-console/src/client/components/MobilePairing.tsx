@@ -9,7 +9,9 @@ import { CopyIcon, RefreshIcon } from "./icons.tsx";
 function pairingError(code: string, en: boolean) {
   switch (code) {
     case "MOBILE_HOST_UNAVAILABLE":
-      return en ? "That address is no longer available. Check the network and reload." : "地址已不可用，请检查网络并重新获取。";
+      return en ? "No usable network address. Check your Wi-Fi or select an address under Advanced." : "未找到可用的网络地址，请检查 Wi-Fi 或在高级选项中手动选择地址。";
+    case "MOBILE_RELAY_UNAVAILABLE":
+      return en ? "The relay is unavailable. Reload to review your options or connect on the same network." : "中继暂不可用。请重新获取状态，或在同一网络下直连。";
     case "MOBILE_START_FAILED":
       return en ? "Could not start sharing. Check the network or try another address." : "未能开启共享，请检查网络或换一个地址。";
     case "MOBILE_STALE":
@@ -73,6 +75,80 @@ function usePairing() {
 type ChoiceProps = { en: boolean; busy: boolean; run: (action: MobileSessionAction) => void };
 type CopyKey = (value: string) => Promise<boolean>;
 
+function StartSharing({ en, state, busy, run }: {
+  en: boolean; state: MobilePairingState; busy: boolean; run: (action?: MobilePairingAction) => void;
+}) {
+  const [host, setHost] = useState("auto");
+  const [consent, setConsent] = useState(false);
+  const available = state.relayAvailable && !!state.relayHost;
+  const relay = available && consent;
+  const hasAddress = host === "auto" ? state.hosts.length > 0 : state.hosts.includes(host);
+  const ready = hasAddress || (relay && host === "auto");
+  return <>
+    <div className="sv-phone-block">
+      <strong>{en ? "Pair by QR code or key" : "扫码或使用密钥配对"}</strong>
+      <span className="v2-setting-desc">{en
+        ? "On the same network, start sharing and scan the code with your phone. For mobile data, enable the relay below first."
+        : "同一网络下，开启共享后用手机扫码即可。使用移动数据时，请先启用下方的公网中继。"}</span>
+    </div>
+    <div className="sv-phone-block">
+      <label><input type="checkbox" checked={relay} disabled={busy || !available} aria-describedby="phone-relay-privacy"
+        onChange={event => setConsent(event.target.checked)} />
+        {en ? "Allow an internet relay for this session" : "本次共享允许公网中继"}</label>
+      <span id="phone-relay-privacy" className="v2-setting-desc">
+        {available ? <>
+          <bdi>{state.relayHost}</bdi>
+          {en ? " is a fallback when a direct connection fails. The relay sees IP addresses, timing, traffic volume and a random session ID. It cannot read notes or chats."
+            : " 仅在直连失败后转发手机通信。中继可见 IP 地址、通信时间、流量和随机会话标识，无法读取笔记和对话。"}
+        </> : <>
+          {en ? "No relay configured. Direct pairing still works on the same network. " : "暂未配置中继，同一网络下仍可直连。"}
+          <a href="https://github.com/InfiniteScope/Savalet/blob/main/docs/mobile-relay.md" target="_blank" rel="noopener noreferrer">
+            {en ? "Set up your own relay" : "自建中继指南"}</a>
+        </>}
+      </span>
+    </div>
+    <details className="sv-phone-network">
+      <summary>{en ? "Advanced" : "高级选项"} · {host === "auto" ? en ? "Automatic" : "自动选择网络" : host}</summary>
+      <div className="sv-phone-row">
+        <select className="select-input" aria-label={en ? "Network address" : "网络地址"} disabled={busy}
+          value={host} onChange={event => setHost(event.target.value)}>
+          <option value="auto">{en ? "Automatic" : "自动选择"}</option>
+          {host !== "auto" && !hasAddress && <option value={host} disabled>{host}</option>}
+          {state.hosts.map(item => <option key={item} value={item}>{item}</option>)}
+        </select>
+        <button type="button" className="v2-btn-pill" disabled={busy} onClick={() => run()}>
+          <RefreshIcon width={14} height={14} />{en ? "Refresh addresses" : "刷新地址"}</button>
+      </div>
+    </details>
+    <div className="sv-phone-row">
+      <button type="button" className="v2-btn-pill primary" disabled={busy || !ready}
+        onClick={() => run({ action: "start", host, relay })}>{en ? "Start sharing" : "开启共享"}</button>
+      {!ready && <span role="status" className="v2-setting-desc">{host === "auto"
+        ? en ? "No local address. Check your network, then refresh addresses under Advanced." : "未找到可用地址，请连接网络后在高级选项中刷新地址。"
+        : en ? "Address unavailable. Select a different one." : "所选地址已不可用，请重新选择。"}</span>}
+    </div>
+  </>;
+}
+
+function RelayStatus({ en, state }: { en: boolean; state: MobilePairingState }) {
+  if (!state.relayState || state.relayState === "off") return null;
+  const labels = {
+    connecting: en ? "Connecting this computer to the relay…" : "电脑正在连接中继…",
+    online: en ? "This computer is connected to the relay" : "电脑已连接中继",
+    retrying: en ? "Relay unreachable. Retrying…" : "当前中继不可达，正在重试…",
+    expired: en ? "Relay access expired" : "中继授权已到期",
+  };
+  return <div className="sv-phone-block">
+    <span className="v2-setting-desc" role="status">{labels[state.relayState]} · <bdi>{state.relayHost}</bdi></span>
+    {state.relayState === "expired" && <span className="v2-setting-desc">{en
+      ? "Existing phones can still use available direct connections. To pair again, save any shared notes and restart sharing on the same network."
+      : "已配对的手机仍可使用可达的直连地址。若要重新配对，请先保留需要的笔记，再在同一网络下重新开启共享。"}</span>}
+    {state.relayState === "retrying" && <span className="v2-setting-desc">{en
+      ? "Direct connections take priority. To switch to direct only, copy any shared notes, stop sharing, start again without the relay and rescan on the same network."
+      : "手机会优先尝试直连。如需仅直连，请先复制要保留的笔记，再停止共享。不勾选中继重新开启，在同一网络下再次扫码。"}</span>}
+  </div>;
+}
+
 function PendingPhone({ en, busy, run, phone, target }: ChoiceProps & {
   phone: NonNullable<MobilePairingState["pending"]>; target: string | null;
 }) {
@@ -101,23 +177,42 @@ function PendingPhone({ en, busy, run, phone, target }: ChoiceProps & {
   </div>;
 }
 
+// Match the route summary on the phone. Automatic invitations may carry
+// several addresses, including a loopback-only placeholder for relay use.
+function invitationRoute(state: MobilePairingState, en: boolean) {
+  if (!state.invitation?.startsWith("sv3|")) return state.origin;
+  if (!state.relayState || state.relayState === "off") {
+    return en ? "Direct only · Use the same local network" : "仅直连 · 请使用同一局域网";
+  }
+  if (!state.relayHost) return en ? "Encrypted relay" : "加密中继";
+  if (state.origin?.startsWith("https://127.0.0.1:")) {
+    return en ? "Encrypted relay via " + state.relayHost : "经 " + state.relayHost + " 加密中继";
+  }
+  return en ? "Direct first · Encrypted fallback via " + state.relayHost : "直连优先 · 可经 " + state.relayHost + " 加密中继";
+}
+
 function InvitePhone({ en, busy, run, state, onCopy }: ChoiceProps & {
   state: MobilePairingState; onCopy: CopyKey;
 }) {
   const { invitation, expiresAt, qr } = state;
   const [copy, setCopy] = useState<"idle" | "copying" | "copied" | "failed">("idle");
   const valid = invitation && expiresAt && expiresAt > Date.now();
+  const pin = invitation?.split("|", 3)[invitation.startsWith("sv3|") ? 2 : 1];
+  // Multi-address invitations can be dense. Keep each QR module an
+  // integer number of CSS pixels at the default zoom, even on large codes.
+  const edge = qr && qr.size * Math.max(3, Math.ceil(216 / qr.size));
   return <div className="sv-phone-row">
     {!!valid && qr && <svg className="sv-phone-qr" role="img" aria-label={en ? "Pairing QR code" : "配对二维码"}
-      viewBox={"0 0 " + qr.size + " " + qr.size}><path d={qr.path} /></svg>}
+      width={edge} height={edge} viewBox={"0 0 " + qr.size + " " + qr.size}><path d={qr.path} /></svg>}
     <div className="sv-phone-block">
-      <strong>{valid
-        ? en ? "Open Savalet on your phone" : "打开手机上的 Savalet"
-        : en ? "Generate a new invitation to pair a phone" : "配对新手机时，请重新生成邀请"}</strong>
       {!!valid && <>
+        <strong role="status">{en ? "Waiting for a scan or a key" : "等待手机扫码或输入密钥"}</strong>
+        {pin && /^[0-9a-f]{64}$/i.test(pin) && <span className="sv-phone-pin">
+          {invitationRoute(state, en)} · {en ? "Fingerprint " : "指纹 "}{pin.slice(0, 8)}…{pin.slice(-8)}
+        </span>}
         <span className="v2-setting-desc">{en
-          ? "Scan the code or paste the key. Check that the address and fingerprint match. Keep this panel open to approve the request. Keep the invitation private."
-          : "扫码或粘贴密钥，核对两端的地址和指纹。请留在此页确认请求，勿外传二维码或密钥。"}</span>
+          ? "Open Savalet on your phone and verify the fingerprint. Stay here to approve the request. Keep the invitation private."
+          : "在手机上打开 Savalet，核对两端指纹。请留在此页确认请求，勿外传二维码或密钥。"}</span>
         <span className="v2-setting-desc">{(en ? "Expires at " : "邀请到期时间 ") + new Date(expiresAt).toLocaleTimeString(en ? "en" : "zh-CN")}</span>
       </>}
       <div className="sv-phone-row">
@@ -129,7 +224,8 @@ function InvitePhone({ en, busy, run, state, onCopy }: ChoiceProps & {
           <CopyIcon width={14} height={14} />{copy === "copied" ? en ? "Key copied" : "已复制密钥" : en ? "Copy key" : "复制密钥"}
         </button>}
         <button type="button" className="v2-btn-pill" disabled={busy || copy === "copying"} onClick={() => run({ action: "refresh" })}>
-          <RefreshIcon width={14} height={14} />{en ? "New invitation" : "刷新邀请"}</button>
+          <RefreshIcon width={14} height={14} />{valid ? en ? "New invitation" : "刷新邀请"
+            : en ? "Pair another phone" : "重新生成配对邀请"}</button>
       </div>
       {copy === "failed" && <span role="alert" className="answer-error">{en
         ? "Copy failed. Try again or scan the code." : "复制失败，请重试或扫码。"}</span>}
@@ -139,15 +235,12 @@ function InvitePhone({ en, busy, run, state, onCopy }: ChoiceProps & {
 
 export function MobilePairing({ en, onCopy }: { en: boolean; onCopy: CopyKey }) {
   const { state, busy, error, run } = usePairing();
-  const [address, setAddress] = useState("");
   const [confirmation, setConfirm] = useState<{ sessionId: string; device?: { id: string; name: string } }>();
   const sessionId = state?.sessionId;
-  const pin = state?.invitation?.split("|", 2)[1];
   const confirm = sessionId && confirmation?.sessionId === sessionId ? confirmation : undefined;
   const perform = (action: MobileSessionAction) => {
     if (sessionId) void run({ ...action, sessionId });
   };
-  const host = state?.hosts.includes(address) ? address : state?.hosts[0];
   const stop = en ? "Stop sharing" : "停止共享";
   const revoke = en ? "Revoke" : "撤销授权";
   const warning = en
@@ -163,20 +256,28 @@ export function MobilePairing({ en, onCopy }: { en: boolean; onCopy: CopyKey }) 
     {state && <>
       {state.running ? <>
         <div className="sv-phone-row">
-          <strong className="sv-phone-active">
-            {en ? "Sharing on " : "正在共享 · "}{state.origin}
-            {pin && /^[0-9a-f]{64}$/i.test(pin) && " · " + pin.slice(0, 8) + "…" + pin.slice(-8)}
-          </strong>
+          <strong className="sv-phone-active">{en ? "Sharing enabled on this computer" : "电脑已开启共享"}</strong>
           <button type="button" className="v2-btn-pill danger" disabled={busy || !sessionId}
             onClick={() => sessionId && setConfirm({ sessionId })}>{stop}</button>
         </div>
+        <RelayStatus en={en} state={state} />
         {state.pending
           ? <PendingPhone key={JSON.stringify([sessionId, state.pending.id, state.chatTarget])}
               en={en} busy={busy} run={perform} phone={state.pending} target={state.chatTarget} />
-          : <InvitePhone key={sessionId + "-" + state.expiresAt} en={en} busy={busy} run={perform} state={state} onCopy={onCopy} />}
+          : state.relayState !== "expired" && <InvitePhone key={sessionId + "-" + state.expiresAt} en={en} busy={busy} run={perform} state={state} onCopy={onCopy} />}
         {state.devices.map(device => <div key={device.id} className="sv-phone-row sv-phone-device">
           <div className="sv-phone-block">
-            <strong><bdi>{device.name}</bdi></strong>
+            <strong><bdi>{device.name}</bdi> · <span role="status">{device.confirmed
+              ? en ? "Confirmed by phone" : "手机已确认"
+              : en ? "Approved, waiting for the phone" : "已授权，等待手机确认"}</span></strong>
+            {!device.confirmed && <span className="v2-setting-desc">{en
+              ? "Keep Savalet open on the phone. Approval expires after 5 minutes without confirmation."
+              : "请在手机上保持 Savalet 打开。若 5 分钟内未确认，将自动撤销授权。"}</span>}
+            {device.confirmed && !!device.lastSeenAt && <span className="v2-setting-desc">
+              {en ? "Last contact " : "上次通信 "}{new Date(device.lastSeenAt).toLocaleString(en ? "en" : "zh-CN")}
+              {device.transport === "relay" && (en ? " · Relay" : " · 中继")}
+              {device.transport === "direct" && (en ? " · Direct" : " · 直连")}
+            </span>}
             <span className="v2-setting-desc">
               {device.access === "append" ? en ? "Read & add notes" : "可读和新增" : en ? "Read-only" : "只读"}
               {device.chat && (en ? " · Chat enabled" : " · 允许对话")}
@@ -194,26 +295,7 @@ export function MobilePairing({ en, onCopy }: { en: boolean; onCopy: CopyKey }) 
             setConfirm(undefined);
             perform(confirm.device ? { action: "revoke", id: confirm.device.id } : { action: "stop" });
           }} />}
-      </> : <>
-        <div className="sv-phone-block">
-          <strong>{en ? "Connect over a trusted network" : "在可信网络中连接"}</strong>
-          <span className="v2-setting-desc">{en
-            ? "Connect both devices to the same network. Choose the computer’s address and start sharing to get a QR code and key."
-            : "让手机和电脑连上同一网络。选择电脑的网络地址，开启共享后即可获取二维码和密钥。"}</span>
-        </div>
-        <div className="sv-phone-row">
-          {host ? <>
-            <select className="select-input" aria-label={en ? "Network address" : "网络地址"} disabled={busy}
-              value={host} onChange={e => setAddress(e.target.value)}>
-              {state.hosts.map(item => <option key={item} value={item}>{item}</option>)}
-            </select>
-            <button type="button" className="v2-btn-pill primary" disabled={busy} onClick={() => void run({ action: "start", host })}>
-              {en ? "Start sharing" : "开启共享"}</button>
-          </> : <span role="status" className="v2-setting-desc">{en ? "No usable address. Check your connection." : "未找到可用地址，请检查网络。"}</span>}
-          <button type="button" className="v2-btn-pill" disabled={busy} onClick={() => void run()}>
-            <RefreshIcon width={14} height={14} />{en ? "Refresh addresses" : "刷新地址"}</button>
-        </div>
-      </>}
+      </> : <StartSharing key={state.relayAvailable ? state.relayHost : undefined} en={en} state={state} busy={busy} run={run} />}
       <span className="v2-setting-desc">{warning}</span>
     </>}
   </section>;

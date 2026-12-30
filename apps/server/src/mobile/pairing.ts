@@ -3,6 +3,8 @@ import { once } from "node:events";
 import { createServer } from "node:https";
 import type { ServerResponse } from "node:http";
 import type { LlmGateway, PromptHistoryMessage } from "@savalet/llm-gateway";
+import { DEFAULT_HOST, type RelayConfig } from "./relay-config.ts";
+import type { connectRelay } from "./relay-client.ts";
 import { mobileHosts, checkHost } from "./hosts.ts";
 import { mobileHandler, type Approval, type Grant } from "./http.ts";
 import { DEVICE_TTL, PAIR_TTL, PeerError, openLibrary } from "./library.ts";
@@ -72,7 +74,7 @@ function deviceChats(resolve: ResolveTarget) {
   };
 }
 
-async function listen(host: string, resolve: ResolveTarget) {
+async function listen(hosts: string[], resolve: ResolveTarget, automatic: boolean, relay?: RelayConfig) {
   // Neither the QR encoder nor the X.509 generator loads at app startup.
   // selfsigned is CommonJS. Node exposes a synthetic named export in dev,
   // while the split desktop bundle only exposes module.exports as default.
@@ -83,11 +85,12 @@ async function listen(host: string, resolve: ResolveTarget) {
     notBeforeDate: new Date(Date.now() - 60_000), notAfterDate: new Date(deadline),
     extensions: [
       { name: "basicConstraints", critical: true, cA: false },
-      { name: "subjectAltName", altNames: [{ type: 7, ip: host }] },
+      { name: "subjectAltName", altNames: [...new Set(relay ? [...hosts, "127.0.0.1"] : hosts)]
+        .map(ip => ({ type: 7 as const, ip })) },
     ],
   });
   const certificate = new X509Certificate(identity.cert);
-  if (!certificate.checkIP(host) || !certificate.verify(certificate.publicKey)) throw new Error("Invalid mobile certificate");
+  if (hosts.some(ip => !certificate.checkIP(ip)) || !certificate.verify(certificate.publicKey)) throw new Error("Invalid mobile certificate");
   const pin = certificate.fingerprint256.replaceAll(":", "").toLowerCase();
   const library = openLibrary();
   const sessionId = library.libraryId;
@@ -111,32 +114,70 @@ async function listen(host: string, resolve: ResolveTarget) {
     pending = { id: randomUUID(), name, targetId: resolve()?.id, finish };
     res.once("close", deny);
   });
-  const handler = mobileHandler(library, () => origin, approve, {
-    paired(id, grant) {
-      invite = undefined;
-      if (grant.targetId) chats.grant(id, grant.targetId);
-    },
-    revoked: chats.revoke, chat: chats.chat,
-  });
-  const server = createServer({
-    cert: identity.cert, key: identity.private, minVersion: "TLSv1.2", handshakeTimeout: 8000,
-    requestTimeout: 15_000, headersTimeout: 8000, connectionsCheckingInterval: 2000,
-  }, handler);
-  server.maxConnections = 24;
+  type Transport = "direct" | "relay";
+  type DeviceState = { transport: Transport; timer?: NodeJS.Timeout; lastSeenAt?: number };
+  const devices = new Map<string, DeviceState>();
+  const servers: ReturnType<typeof createServer>[] = [];
+  const origins: string[] = [];
+  let link: ReturnType<typeof connectRelay> | undefined;
+  function forget(id: string) {
+    clearTimeout(devices.get(id)?.timer);
+    devices.delete(id);
+    chats.revoke(id);
+  }
+  function revoke(id: string) {
+    if (!library.revokeDevice(id)) throw new MobileError("MOBILE_STALE");
+    forget(id);
+  }
+  function endpoint(transport: Transport, localOrigin: () => string) {
+    const handler = mobileHandler(library, localOrigin, approve, {
+      paired(id, grant) {
+        invite = undefined;
+        if (grant.targetId) chats.grant(id, grant.targetId);
+        // Approval alone does not prove delivery. A dropped response or a
+        // failed phone vault write must not leave a live, orphaned grant.
+        const timer = setTimeout(() => {
+          if (devices.get(id)?.timer === timer) revoke(id);
+        }, PAIR_TTL).unref();
+        devices.set(id, { transport, timer });
+      },
+      confirmed(id) {
+        clearTimeout(devices.get(id)?.timer);
+        devices.set(id, { transport, lastSeenAt: Date.now() });
+      },
+      revoked: forget, chat: chats.chat,
+    });
+    const server = createServer({
+      cert: identity.cert, key: identity.private, minVersion: "TLSv1.2", handshakeTimeout: 8000,
+      requestTimeout: 15_000, headersTimeout: 8000, connectionsCheckingInterval: 2000,
+    }, handler);
+    server.maxConnections = 24;
+    servers.push(server);
+    return server;
+  }
   let closed = false;
   function close() {
     if (closed) return;
     closed = true;
     pending?.finish();
+    link?.close();
+    for (const device of devices.values()) clearTimeout(device.timer);
     chats.close();
-    server.close();
-    server.closeAllConnections();
+    for (const server of servers) {
+      server.close();
+      server.closeAllConnections();
+    }
     library.close();
   }
   function refresh() {
+    if (relay?.until && relay.until <= Date.now()) throw new MobileError("MOBILE_RELAY_UNAVAILABLE");
     pending?.finish();
-    const expiresAt = Math.min(deadline, Date.now() + PAIR_TTL);
-    const invitation = [origin, pin, library.issueCode()].join("|");
+    const expiresAt = Math.min(deadline, Date.now() + PAIR_TTL, relay?.until ?? Infinity);
+    const code = library.issueCode();
+    const invitation = automatic || relay
+      ? ["sv3", origins.join(","), pin, code, link?.id ?? "",
+          ...(relay && relay.host !== DEFAULT_HOST ? [relay.host] : [])].join("|")
+      : [origin, pin, code].join("|");
     const { size, data } = encode(invitation, { ecc: "M", border: 4 });
     let path = "";
     data.forEach((row, y) => {
@@ -151,11 +192,33 @@ async function listen(host: string, resolve: ResolveTarget) {
     invite = { invitation, expiresAt, qr: { size, path } };
   }
   try {
-    server.listen(0, checkHost(host));
-    await once(server, "listening");
-    const address = server.address();
-    if (!address || typeof address === "string") throw new Error("Expected private IP");
-    origin = "https://" + host + ":" + address.port;
+    // An adapter can disappear while the certificate is being generated.
+    // A relay-only invitation still needs a pinned inner HTTPS identity.
+    for (const host of new Set(relay ? [...hosts, "127.0.0.1"] : hosts)) {
+      if (relay && host === "127.0.0.1" && origins.length) break;
+      let local = "";
+      const server = endpoint("direct", () => local);
+      try {
+        server.listen(0, checkHost(host));
+        await once(server, "listening");
+        const address = server.address();
+        if (!address || typeof address === "string") throw new Error("Expected private IP");
+        local = "https://" + host + ":" + address.port;
+        origins.push(local);
+      } catch {
+        server.close();
+        if (!automatic && !relay) throw new MobileError("MOBILE_START_FAILED");
+      }
+    }
+    if (!origins.length) throw new MobileError("MOBILE_HOST_UNAVAILABLE");
+    origin = origins[0]!;
+    if (relay) {
+      const { connectRelay } = await import("./relay-client.ts");
+      // This HTTPS parser has no listening port. It only consumes streams
+      // delivered to this session and validates the original mobile Host.
+      const tunnel = endpoint("relay", () => origin);
+      link = connectRelay(relay, stream => tunnel.emit("connection", stream));
+    }
     refresh();
   } catch (error) {
     close();
@@ -163,7 +226,7 @@ async function listen(host: string, resolve: ResolveTarget) {
   }
 
   return {
-    close, deadline, sessionId, host,
+    close, deadline, sessionId, hosts,
     snapshot(target: ChatTarget | undefined, notes: boolean) {
       if (invite && Date.now() >= invite.expiresAt) {
         pending?.finish();
@@ -171,10 +234,14 @@ async function listen(host: string, resolve: ResolveTarget) {
         invite = undefined;
       }
       return {
-        sessionId, origin, ...(!pending && invite),
+        sessionId, origin, relayState: relay?.until && relay.until <= Date.now() ? "expired" : link?.state() ?? "off",
+        ...(!pending && invite),
         ...(pending && { pending: { id: pending.id, name: pending.name } }),
         devices: library.devices().map(row => ({
           id: row.id, name: row.name, access: row.access, expiresAt: Math.min(Number(row.expires), deadline),
+          confirmed: !!devices.get(String(row.id))?.lastSeenAt,
+          lastSeenAt: devices.get(String(row.id))?.lastSeenAt,
+          transport: devices.get(String(row.id))?.transport,
           chat: chats.allowed(String(row.id), target?.id),
         })),
         ...(notes && { notes: library.list().map(row => ({ ...row, text: library.read(String(row.id)) })) }),
@@ -184,7 +251,7 @@ async function listen(host: string, resolve: ResolveTarget) {
       const { action, id } = body;
       if (action === "refresh") return refresh();
       if (typeof id !== "string") throw new MobileError("MOBILE_STALE");
-      if (action === "revoke" && library.revokeDevice(id)) return chats.revoke(id);
+      if (action === "revoke") return revoke(id);
       if (!pending || pending.id !== id) throw new MobileError("MOBILE_STALE");
       if (action === "deny") {
         pending.finish();
@@ -209,7 +276,8 @@ async function listen(host: string, resolve: ResolveTarget) {
 
 export class MobileError extends Error {}
 
-export function createMobilePairing(resolve: ResolveTarget) {
+export function createMobilePairing(resolve: ResolveTarget, relay?: RelayConfig) {
+  const available = () => !!relay && (!relay.until || relay.until > Date.now());
   let session: Awaited<ReturnType<typeof listen>> | undefined;
   let timer: NodeJS.Timeout | undefined;
   let starting = false;
@@ -224,7 +292,8 @@ export function createMobilePairing(resolve: ResolveTarget) {
     const target = resolve();
     // The running listener cannot change adapters. Enumerate only when the
     // user is picking one, never on the two-second approval poll.
-    return { running: !!session, hosts: session ? [session.host] : mobileHosts(), chatTarget: target?.label ?? null, devices: [],
+    return { running: !!session, hosts: session?.hosts ?? mobileHosts(),
+      relayAvailable: available(), relayHost: relay?.host, relayState: "off", chatTarget: target?.label ?? null, devices: [],
       ...session?.snapshot(target, notes) };
   }
   async function apply(body: Record<string, unknown>, valid: () => boolean = () => true) {
@@ -234,11 +303,18 @@ export function createMobilePairing(resolve: ResolveTarget) {
     else if (body.action === "start") {
       if (starting || session) throw new MobileError("MOBILE_STALE");
       if (typeof body.host !== "string") throw new MobileError("MOBILE_HOST_UNAVAILABLE");
-      try { checkHost(body.host); } catch { throw new MobileError("MOBILE_HOST_UNAVAILABLE"); }
+      if (body.relay === true && !available()) throw new MobileError("MOBILE_RELAY_UNAVAILABLE");
+      const automatic = body.host === "auto";
+      const hosts = automatic ? mobileHosts(true).slice(0, 4) : [body.host];
+      if (!automatic) {
+        try { checkHost(body.host); } catch { throw new MobileError("MOBILE_HOST_UNAVAILABLE"); }
+      }
+      if (!hosts.length && body.relay === true) hosts.push("127.0.0.1");
+      if (!hosts.length) throw new MobileError("MOBILE_HOST_UNAVAILABLE");
       const token = ++epoch;
       starting = true;
       try {
-        const peer = await listen(body.host, resolve);
+        const peer = await listen(hosts, resolve, automatic, body.relay === true ? relay : undefined);
         if (epoch !== token || !valid()) {
           peer.close();
           throw new MobileError("MOBILE_STALE");

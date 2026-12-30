@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { applyPage, canSend, chatBody, forget, invitation, matches, noteFrom, paired, prepare, saveReply } from "../public/library.js";
+import { applyPage, canSend, chatBody, confirmPeer, DEFAULT_RELAY, forget, invitation, matches, noteFrom,
+  paired, prepare, saveReply } from "../public/library.js";
 
 function session() {
   const peer = paired({ deviceId: "alpha", libraryId: "demo", scope: "mobile-demo", token: "x".repeat(43) }, "Test");
@@ -28,6 +29,48 @@ test("read-only grants cannot bind even a new local note to an upload", () => {
   assert.throws(() => prepare(state, peer, [local.id]), /changed/);
   assert.equal(state.notes.get(local.id).libraryId, undefined);
   assert.throws(() => paired({ ...peer, scope: "mobile-demo", access: "admin" }, "A"), /protocol/);
+});
+
+test("sv3 validates every direct endpoint and binds a custom DNS name only to an enabled relay", () => {
+  const pin = "ef".repeat(32), code = "x".repeat(24), relayId = "q_".repeat(12);
+  const origins = ["https://10.0.1.2:443", "https://100.64.0.32:1144", "https://172.21.0.2:65535", "https://192.168.1.2:1"];
+  const encode = (hosts, suffix = relayId) => ["sv3", hosts.join(","), pin, code, suffix].join("|");
+  const expected = { origin: origins[0], origins, pin, code, relayId };
+  assert.deepEqual(invitation(encode(origins)), { ...expected, relayHost: DEFAULT_RELAY });
+  assert.deepEqual(invitation(encode(origins, "")), { ...expected, relayId: "" });
+  assert.deepEqual(invitation(encode(origins, relayId + "|relay.Example.org")), { ...expected, relayHost: "relay.example.org" });
+  for (const extra of ["", origins[0], "https://10.0.0.1", "https://10.0.0.2:0", "https://10.0.0.1:65536",
+    "https://10.0.0.1:01", "http://10.0.0.1:123", "https://8.8.8.8:123", "https://10.0.0.1:123/"]) {
+    assert.throws(() => invitation(encode([origins[0], extra])), /invalidInvitation/);
+  }
+  assert.throws(() => invitation(encode([...origins, "https://10.0.0.5:123"])), /invalidInvitation/);
+  for (const suffix of ["|relay.example.org", "abc", relayId + "|", relayId + "|relay.example.org|more"])
+    assert.throws(() => invitation(encode(origins, suffix)), /invalidInvitation/);
+  for (const value of ["https://relay.test", "a.b?test", "a.b#foo", "a.b:443", "a.b/path", "localhost", "foo.localhost",
+    "a.b@host.test", "127.0.0.1", "10.2", "a..b", "-a.b", "a-.b", "a".repeat(64) + ".b", "中继.测试"]) {
+    assert.throws(() => invitation(encode(origins, relayId + "|" + value)), /invalidInvitation/);
+  }
+});
+
+test("until the saved device confirms, no sync or chat is permitted; replies from stale grants cannot confirm", () => {
+  const { peer, local, state } = session();
+  const result = { ...peer, scope: "mobile-demo", chat: true, chatTarget: "Model", transport: "relay", confirmRequired: true };
+  state.peer = paired(result, "Phone");
+  assert.throws(() => paired({ ...result, confirmRequired: "yes" }, "Phone"), /protocol/);
+  assert.equal(canSend(local, state.peer), false);
+  assert.throws(() => chatBody(state, state.peer, "a", 0, "hello"), /chat_disabled/);
+  assert.throws(() => prepare(state, state.peer, [local.id]), /changed/);
+  assert.throws(() => confirmPeer(state, state.peer, {}), /protocol/);
+  assert.throws(() => confirmPeer(state, { ...state.peer, token: "y".repeat(43) }, { ok: true }), /changed/);
+  assert.equal(state.peer.confirmRequired, true);
+  confirmPeer(state, state.peer, { ok: true, transport: "direct" });
+  assert.equal(state.peer.confirmRequired, false);
+  assert.equal(state.peer.transport, "direct");
+  assert.equal(canSend(local, state.peer), true);
+  applyPage(state, state.peer, [], { cursor: 0, changes: [], hasMore: false, transport: "relay" });
+  assert.equal(state.peer.transport, "relay");
+  forget(state);
+  assert.equal(state.notes.get(local.id), local);
 });
 
 test("chat needs a separate grant and a visible model destination", () => {

@@ -27,7 +27,8 @@ def check_loopback(browser):
             if not req.url.startswith(origin + "/"):
                 errors.append("Unexpected external request")
                 return route.abort()
-            if req.url == path and req.method == "POST" and req.post_data_json.get("host", "127.0.0.1") != "127.0.0.1":
+            if req.url == path and req.method == "POST" and req.post_data_json.get("action") == "start" and \
+                    req.post_data_json != dict(action="start", host="127.0.0.1", relay=False):
                 errors.append("Only loopback allowed")
                 return route.abort()
             route.continue_()
@@ -56,14 +57,16 @@ def check_loopback(browser):
         page.locator(".v2-interop-mode-card").filter(has_text="Pair a phone").click()
         panel = page.locator(".sv-phone")
         button = lambda text: panel.get_by_role("button", name=text, exact=True)
-        expect(panel.get_by_role("combobox")).to_have_value("127.0.0.1")
+        panel.locator(".sv-phone-network summary").click()
+        expect(panel.get_by_role("combobox")).to_have_value("auto")
+        panel.get_by_role("combobox").select_option("127.0.0.1")
         button("Start sharing").click()
         expect(panel.get_by_role("img")).to_be_visible()
         button("Copy key").click()
         expect(button("Key copied")).to_be_visible()
         address, pin, code = page.evaluate("window.copied").split("|")
         assert address.startswith("https://127.0.0.1:")
-        expect(panel.locator(".sv-phone-active")).to_contain_text(address + " · " + pin[:8] + "…" + pin[-8:])
+        expect(panel.locator(".sv-phone-pin")).to_contain_text(address + " · Fingerprint " + pin[:8] + "…" + pin[-8:])
         assert code not in page.locator("body").text_content()
         port = int(address.split(":")[-1])
         pem = ssl.get_server_certificate(("127.0.0.1", port), timeout=5)
@@ -90,8 +93,11 @@ def check_loopback(browser):
             status, grant = request.result()
             assert status == 200 and grant["access"] == "append" and not grant["chat"]
         token = grant["token"]
+        expect(panel).to_contain_text("Approved, waiting for the phone")
         note = dict(id="a", createdAt="2026-01-01T01:00:00.000Z", text="Synthetic loopback note")
         assert peer("sync", dict(cursor=0, changes=[note]), token)[0] == 200
+        expect(panel).to_contain_text("Confirmed by phone")
+        expect(panel).to_contain_text("Last contact")
         panel.locator("summary").click()
         expect(panel.locator("article")).to_contain_text(note["text"])
         for action in ["Revoke", "Stop sharing"]:
@@ -109,7 +115,7 @@ def check(browser, lang, theme, width):
     t = lambda zh, en: zh if lang == "zh" else en
     errors, reads, writes, held, note_reads = [], [], [], [], []
     local = True
-    state = dict(hosts=[], running=False, devices=[], chatTarget=None)
+    state = dict(hosts=[], running=False, devices=[], chatTarget=None, relayAvailable=False)
     target = "Example model · host.invalid"
     expires = int(time.time() * 1000) + 300000
     notes = [dict(id="a", createdAt="2026-01-01T01:00:00Z", text="<img src=x> " + "a" * 200)]
@@ -204,28 +210,42 @@ def check(browser, lang, theme, width):
             search.press("Enter")
         else:
             phone_tab.press("Enter")
-        expect(panel).to_contain_text(t("未找到可用地址", "No usable address"))
+        expect(panel).to_contain_text(t("未找到可用地址", "No local address"))
+        relay = panel.get_by_role("checkbox")
+        expect(relay).to_be_disabled()
+        expect(relay).not_to_be_checked()
+        expect(panel.get_by_role("link")).to_have_attribute("href", "https://github.com/InfiniteScope/Savalet/blob/main/docs/mobile-relay.md")
+        start = button("开启共享", "Start sharing")
+        expect(start).to_be_disabled()
         verify()
         state["hosts"] = ["192.0.2.11", "192.0.2.12"]
+        advanced = panel.locator(".sv-phone-network summary")
+        advanced.click()
         button("刷新地址", "Refresh addresses").click()
         addresses = panel.get_by_role("combobox")
-        expect(addresses).to_have_value(state["hosts"][0])
+        expect(addresses).to_have_value("auto")
+        expect(start).to_be_enabled()
         addresses.select_option(state["hosts"][1])
-        start = button("开启共享", "Start sharing")
-        payload = dict(action="start", host=state["hosts"][1])
-        send(start, payload)
+        send(start, dict(action="start", host=state["hosts"][1], relay=False))
         expect(start).to_be_disabled()
         start.evaluate("b=>b.click()")
         ack("MOBILE_START_FAILED")
         expect(panel.get_by_role("alert")).to_be_visible()
         button("重新获取状态", "Reload status").click()
-        expect(addresses).to_have_value(state["hosts"][1])
-        send(start, payload)
-        state.update(running=True, sessionId="one", origin="https://192.0.2.12:1234",
-                     invitation="fake-invitation", expiresAt=expires, qr=dict(size=17, path="M4 4h9v9h-9z"))
+        expect(addresses).to_have_count(0)
+        send(start, dict(action="start", host="auto", relay=False))
+        origin1 = "https://192.0.2.11:1234"
+        pin = "aa" * 32
+        invite = f"sv3|{origin1},https://192.0.2.12:5678|{pin}|fake-invitation|"
+        state.update(running=True, sessionId="one", origin=origin1,
+                     invitation=invite, expiresAt=expires, qr=dict(size=17, path="M4 4h9v9h-9z"))
         ack()
         expect(qr).to_be_visible()
+        expect(panel).to_contain_text(t("等待手机扫码", "Waiting for a scan"))
+        expect(panel.locator(".sv-phone-pin")).to_contain_text(t("仅直连", "Direct only"))
+        expect(panel.locator(".sv-phone-pin")).to_contain_text("aaaaaaaa…aaaaaaaa")
         assert qr.evaluate("e=>getComputedStyle(e).backgroundColor") == "rgb(255, 255, 255)"
+        assert qr.evaluate("e=>e.clientWidth % e.viewBox.baseVal.width === 0")
         assert not note_reads
         verify()
         page.evaluate("window.failCopy=true")
@@ -284,6 +304,11 @@ def check(browser, lang, theme, width):
         state.pop("qr")
         ack()
         expect(panel).to_contain_text(t("允许对话", "Chat enabled"))
+        expect(panel).to_contain_text(t("等待手机确认", "waiting for the phone"))
+        expect(panel).not_to_contain_text(t("手机已确认", "Confirmed by phone"))
+        state["devices"][0].update(confirmed=True, lastSeenAt=expires - 300000, transport="direct")
+        expect(panel).to_contain_text(t("手机已确认", "Confirmed by phone"))
+        expect(panel).to_contain_text(t("上次通信", "Last contact"))
         assert not note_reads
         panel.locator("summary").click()
         expect(panel.locator("article")).to_contain_text(notes[0]["text"])
@@ -317,7 +342,48 @@ def check(browser, lang, theme, width):
         state.update(running=False, sessionId=None)
         ack()
         expect(start).to_be_visible()
-        expect(panel.locator("details")).to_have_count(0)
+        expect(panel.locator(".sv-phone-notes")).to_have_count(0)
+        state.update(hosts=[], relayAvailable=True, relayHost="relay.invalid")
+        advanced.click()
+        button("刷新地址", "Refresh addresses").click()
+        expect(relay).to_be_enabled()
+        expect(relay).not_to_be_checked()
+        expect(start).to_be_disabled()
+        expect(panel).to_contain_text("relay.invalid")
+        expect(panel).to_contain_text(t("随机会话标识", "random session ID"))
+        relay.check()
+        send(start, dict(action="start", host="auto", relay=True))
+        ack("MOBILE_RELAY_UNAVAILABLE")
+        expect(panel.get_by_role("alert")).to_contain_text(t("中继暂不可用", "relay is unavailable"))
+        button("重新获取状态", "Reload status").click()
+        expect(relay).not_to_be_checked()
+        relay.check()
+        send(start, dict(action="start", host="auto", relay=True))
+        state.update(running=True, sessionId="three", origin="https://127.0.0.1:1234", relayState="connecting",
+                     invitation=f"sv3|https://127.0.0.1:1234|{pin}|fake-invitation|{'r'*24}|relay.invalid",
+                     qr=dict(size=17, path="M4 4h9v9h-9z"))
+        ack()
+        expect(panel).to_contain_text(t("正在连接中继", "Connecting this computer to the relay"))
+        expect(panel.locator(".sv-phone-pin")).to_contain_text(t("经 relay.invalid 加密中继", "Encrypted relay via relay.invalid"))
+        expect(panel).not_to_contain_text("127.0.0.1")
+        expect(panel.locator(".sv-phone-pin")).to_contain_text("aaaaaaaa…aaaaaaaa")
+        state["relayState"] = "online"
+        expect(panel).to_contain_text(t("电脑已连接中继", "computer is connected to the relay"))
+        expect(panel).not_to_contain_text(t("手机已确认", "Confirmed by phone"))
+        state["relayState"] = "retrying"
+        expect(panel).to_contain_text(t("中继不可达", "Relay unreachable"))
+        expect(panel).to_contain_text(t("优先尝试直连", "Direct connections take priority"))
+        verify()
+        state["relayState"] = "expired"
+        expect(panel).to_contain_text(t("中继授权已到期", "Relay access expired"))
+        expect(panel.get_by_role("img")).to_have_count(0)
+        verify()
+        stop.click()
+        send(dialog.get_by_role("button").last, dict(action="stop"))
+        state.update(running=False, sessionId=None, relayState="off")
+        ack()
+        expect(relay).not_to_be_checked()
+        expect(start).to_be_disabled()
         verify()
         before = len(reads)
         if width < 600:

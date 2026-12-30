@@ -286,6 +286,27 @@ test("HTTP isolates the origin, assets and authority; a racing invitation succee
   assert.equal((await post("sync", empty, headers)).status, 401);
 });
 
+test("a slightly oversized upload gets a complete 413 response without consuming the invitation", async t => {
+  const { db, origin, post } = await fixture(t);
+  const body = { deviceName: "A", code: db.issueCode() };
+  const excess = JSON.stringify(body).padEnd(1024 * 1024 + 1, " ");
+  for (const chunked of [false, true]) {
+    const upload = request(origin + "/api/mobile/pair", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(!chunked && { "Content-Length": excess.length }) },
+    });
+    const reading = once(upload, "response");
+    upload.write(excess.slice(0, 512));
+    upload.end(excess.slice(512));
+    const [res] = await reading;
+    assert.equal(res.statusCode, 413);
+    let raw = "";
+    for await (const chunk of res) raw += chunk;
+    assert.deepEqual(JSON.parse(raw), { error: "too_large" });
+  }
+  assert.equal((await post("pair", body)).status, 200);
+});
+
 test("revocation takes effect even while the request body is in flight", async t => {
   const { db, origin, server } = await fixture(t);
   const { deviceId, token } = db.pair({ deviceName: "A", code: db.issueCode() });

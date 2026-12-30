@@ -513,6 +513,131 @@ def native_chat(browser, origin, screenshots):
         context.close()
 
 
+def native_routes(browser, origin, screenshots):
+    """Exercise route disclosure, permission and a lost second acknowledgement."""
+    context = browser.new_context(locale="zh-CN", viewport={"width": 360, "height": 740},
+                                  is_mobile=True, has_touch=True)
+    errors = []
+    try:
+        context.add_init_script("""window.calls = [];
+        window.__TAURI_INTERNALS__ = {invoke: async (_, args) => {
+          calls.push(args);
+          if (args.action === "scan") return {status: 200, data: {invitation: window.scanValue}};
+          if (args.action === "pair") {
+            if (window.pairError) return {status: 503, data: {error: window.pairError}};
+            return {status: 200, data: {token: "a".repeat(43), libraryId: "test", deviceId: "alpha",
+              scope: "mobile-demo", access: "append", chat: true, chatTarget: "Model",
+              transport: "relay", confirmRequired: true}};
+          }
+          if (args.action === "confirm") {
+            window.saved = await new Promise(resolve => {
+              const db = indexedDB.open("savalet-mobile-alpha", 1);
+              db.onsuccess = () => {
+                const read = db.result.transaction("settings").objectStore("settings").get("peer");
+                read.onsuccess = () => { db.result.close(); resolve(read.result); };
+              };
+            });
+            if (window.expire) return {status: 401, data: {error: "unauthorized"}};
+            if (!window.retry) return {status: 503, data: {error: "delivery_unknown"}};
+            return {status: 200, data: {ok: true, transport: "direct"}};
+          }
+          if (args.action === "sync") return {status: 200, data: {cursor: 0, hasMore: false, changes: [], transport: "relay"}};
+          if (args.action === "revoke") return {status: 200, data: {ok: true}};
+          throw Error("Unexpected action");
+        }}""")
+        page = context.new_page()
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.set_default_timeout(5000)
+        page.goto(origin)
+        page.tap("#empty-action")
+        page.fill("#text", "Keep me")
+        page.tap("#confirm")
+        page.tap('[data-tab="chat"]')
+        page.tap("#chat-connect")
+        hosts = ["https://172.18.0.2:8789", "https://192.168.0.4:8789"]
+        pin, code, relay = "c"*64, "d"*24, "e"*24
+        direct = "|".join(["sv3", ",".join(hosts), pin, code, ""])
+        official = direct + relay
+        custom = official + "|tunnel.example.org"
+        for value, error, detail in [
+                ("|".join([hosts[0], pin, code]), "unavailable", "旧版"),
+                (direct, "unavailable", "5G"),
+                (official, "relay_unavailable", "中继连接失败"),
+                (official, "delivery_unknown", "未保存凭据"),
+                (official, "certificate_mismatch", "电脑证书")]:
+            page.fill("#code", value)
+            page.evaluate("code => window.pairError = code", error)
+            page.tap("#confirm")
+            expect(page.locator("#sheet-notice")).to_contain_text(detail)
+            expect(page.locator("#sheet")).to_be_visible()
+        expect(page.locator("#target")).to_contain_text("savalet.infinitescope.site")
+        expect(page.locator("#relay-consent")).to_be_hidden()
+        page.evaluate("code => { window.scanValue = code; window.pairError = ''; }", custom)
+        page.tap("#scan")
+        expect(page.locator("#target")).to_contain_text("直连优先")
+        expect(page.locator("#target")).not_to_contain_text(hosts[0])
+        expect(page.locator("#relay-details")).to_contain_text("双方 IP")
+        expect(page.locator("#relay-host")).to_contain_text("tunnel.example.org")
+        expect(page.locator("#confirm")).to_be_disabled()
+        assert page.evaluate("calls.at(-1).action") == "scan"
+        check_layout(page)
+        if screenshots:
+            page.screenshot(path=TESTS / "mobile-alpha-relay.png")
+        page.check("#trust-relay")
+        page.fill("#code", custom + ".test")
+        expect(page.locator("#trust-relay")).not_to_be_checked()
+        expect(page.locator("#confirm")).to_be_disabled()
+        page.check("#trust-relay")
+        page.tap("#confirm")
+        expect(page.locator("#notice")).to_contain_text("未收到确认回执")
+        expect(page.locator("#paired")).to_be_hidden()
+        expect(page.locator("#pair-status")).to_have_text("等待确认配对")
+        assert page.evaluate("calls.at(-2).body") == {
+            "origin": hosts[0], "origins": hosts, "deviceName": "我的手机", "pin": pin, "code": code,
+            "relayId": relay, "relayHost": "tunnel.example.org.test"}
+        assert page.evaluate("calls.at(-1)") == {"action": "confirm", "handle": "a"*43, "body": {}}
+        stored = page.evaluate("window.saved")
+        assert stored["confirmRequired"] and not any(key in stored for key in ("pin", "code", "relayId", "origins"))
+        page.tap('[data-tab="chat"]')
+        expect(page.locator("#chat-help")).to_contain_text("重试确认")
+        expect(page.locator("#message")).to_be_hidden()
+        page.reload()
+        expect(page.locator("#reconfirm")).to_be_visible()
+        expect(page.locator("#receive")).to_be_hidden()
+        assert not page.evaluate("calls.length")
+        page.evaluate("window.retry=true")
+        page.tap("#reconfirm")
+        expect(page.locator("#notice")).to_contain_text("配对成功")
+        expect(page.locator("#peer-address")).to_contain_text("直连")
+        assert page.evaluate("calls.map(c => c.action)") == ["confirm"]
+        page.tap("#receive")
+        expect(page.locator("#peer-address")).to_contain_text("加密中继 tunnel.example.org.test")
+        page.tap("#disconnect")
+        page.tap("#confirm")
+        expect(page.locator("#connect")).to_be_visible()
+        page.evaluate("window.expire=true")
+        page.tap("#connect")
+        page.fill("#code", official)
+        page.tap("#confirm")
+        expect(page.locator("#notice")).to_contain_text("授权已失效")
+        expect(page.locator("#reconfirm")).to_be_hidden()
+        page.tap('[data-tab="library"]')
+        expect(page.locator("#notes li")).to_contain_text("Keep me")
+        page.evaluate("window.expire=false")
+        page.tap('[data-tab="chat"]')
+        page.tap("#chat-connect")
+        page.fill("#code", official)
+        page.tap("#confirm")
+        expect(page.locator("#notice")).to_contain_text("配对成功")
+        expect(page.locator("#message")).to_be_visible()
+        assert page.evaluate("calls.slice(-2).map(c => c.action)") == ["pair", "confirm"]
+        assert not errors, errors
+        print("Passed: auto-route UI, custom relay consent, confirmed storage before handshake, "
+              "manual recovery after restart, transport change, expiry and local note retention.")
+    finally:
+        context.close()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--channel", default="msedge")
@@ -532,5 +657,6 @@ if __name__ == "__main__":
                     notification_failures(engine, *isolated)
                     native_failures(engine, isolated[0])
                     native_chat(engine, isolated[0], flags.screenshots)
+                    native_routes(engine, isolated[0], flags.screenshots)
             finally:
                 engine.close()

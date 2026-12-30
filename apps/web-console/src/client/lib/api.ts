@@ -134,6 +134,9 @@ export class ApiError extends Error {
 export interface MobilePairingState {
   running: boolean;
   hosts: string[];
+  relayAvailable: boolean;
+  relayHost?: string;
+  relayState?: "off" | "connecting" | "online" | "retrying" | "expired";
   chatTarget: string | null;
   sessionId?: string;
   origin?: string;
@@ -141,7 +144,10 @@ export interface MobilePairingState {
   expiresAt?: number;
   qr?: { size: number; path: string };
   pending?: { id: string; name: string };
-  devices: { id: string; name: string; access: "read" | "append"; chat: boolean; expiresAt: number }[];
+  devices: {
+    id: string; name: string; access: "read" | "append"; chat: boolean; expiresAt: number;
+    confirmed?: boolean; lastSeenAt?: number; transport?: "direct" | "relay";
+  }[];
 }
 
 export type MobileSessionAction =
@@ -151,7 +157,7 @@ export type MobileSessionAction =
     ({ chat: true; chatTarget: string } | { chat: false }));
 
 export type MobilePairingAction =
-  | { action: "start"; host: string }
+  | { action: "start"; host: string; relay: boolean }
   | ({ sessionId: string } & MobileSessionAction);
 
 export async function mobilePairing(signal: AbortSignal, action?: MobilePairingAction) {

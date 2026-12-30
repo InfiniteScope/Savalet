@@ -88,11 +88,17 @@
         <p id="device"></p><p id="sync-time"></p>
         <p data-t="demo" data-app="nativeDemo"></p>
         <button class="primary full" id="connect" data-t="connect"></button>
-        <div id="paired" hidden>
-          <p id="chat-access"></p>
-          <button class="primary full" id="receive"></button>
-          <button class="secondary full" id="choose"></button>
-          <p data-t="scope"></p>
+        <div id="pair-actions" hidden>
+          <div id="pending-confirmation" hidden>
+            <p data-t="confirmHelp"></p>
+            <button class="primary full" id="reconfirm" data-t="retryConfirm"></button>
+          </div>
+          <div id="paired" hidden>
+            <p id="chat-access"></p>
+            <button class="primary full" id="receive"></button>
+            <button class="secondary full" id="choose"></button>
+            <p data-t="scope"></p>
+          </div>
           <button class="danger" id="disconnect" data-t="disconnect"></button>
           <button class="link" id="forget" data-t="forget"></button>
         </div>
@@ -130,7 +136,15 @@
         <label><span data-t="code" data-app="invitation"></span><input id="code" autocomplete="off" type="password" autocapitalize="none" spellcheck="false"></label>
         <label><span data-t="deviceName"></span><input id="name" autocomplete="off" maxlength="64"></label>
       </div>
-      <p id="target" dir="ltr"></p><p id="warning"></p>
+      <p id="target" dir="ltr"></p>
+      <div id="relay-details" hidden>
+        <p data-t="relayInfo"></p>
+        <label id="relay-consent" hidden>
+          <input type="checkbox" id="trust-relay" autocomplete="off">
+          <span id="relay-host"></span>
+        </label>
+      </div>
+      <p id="warning"></p>
       <div id="send" hidden>
         <p data-t="chooseHelp"></p>
         <fieldset id="options"></fieldset>

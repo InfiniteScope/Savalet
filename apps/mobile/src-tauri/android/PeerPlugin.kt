@@ -10,10 +10,8 @@ import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
-import java.net.Proxy
-import java.net.URL
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -23,9 +21,7 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
-import javax.net.ssl.HttpsURLConnection
 
-private const val MAX_BYTES = 1048576
 private const val KEY_ALIAS = "savalet.peer.v1"
 private const val ENCODING = Base64.NO_WRAP or Base64.URL_SAFE or Base64.NO_PADDING
 private val tokenFormat = Regex("[A-Za-z0-9_-]{43}")
@@ -126,6 +122,10 @@ class PeerPlugin(activity: Activity) : Plugin(activity) {
                 dispatch(invoke.getArgs())
             } catch (_: IllegalArgumentException) {
                 error(400, "invalid_request")
+            } catch (_: DeliveryUnknown) {
+                error(504, "delivery_unknown")
+            } catch (_: RelayUnavailable) {
+                error(503, "relay_unavailable")
             } catch (cause: Exception) {
                 if (certificateFailure(cause)) error(495, "certificate_mismatch")
                 else error(503, "unavailable")
@@ -139,7 +139,7 @@ class PeerPlugin(activity: Activity) : Plugin(activity) {
     private fun dispatch(input: JSONObject): JSObject {
         val action = input.getString("action")
         val body = input.getJSONObject("body")
-        require(action in setOf("pair", "sync", "chat", "forget", "revoke"))
+        require(action in setOf("pair", "confirm", "sync", "chat", "forget", "revoke"))
         val pairing = action == "pair"
         val handle = if (pairing) null else input.getString("handle").also { require(tokenFormat.matches(it)) }
         val target = if (handle == null) body else try {
@@ -157,6 +157,14 @@ class PeerPlugin(activity: Activity) : Plugin(activity) {
         }
         val origin = target.getString("origin")
         val pin = target.getString("pin")
+        // Subsequent calls may never override routing through the request body.
+        val addresses = target.optJSONArray("origins")
+        if (target.has("origins")) require(addresses != null && addresses.length() in 1..4)
+        val origins = if (addresses == null) listOf(origin)
+            else List(addresses.length()) { addresses.getString(it) }
+        require(origins.first() == origin)
+        val route = PeerRoute(origins, pin, target.optString("relayId"), target.optString("relayHost"),
+            legacy = addresses == null || (origins.size == 1 && java.net.URI(origin).port == -1))
         val payload = when (action) {
             "pair" -> {
                 val code = body.getString("code")
@@ -173,7 +181,10 @@ class PeerPlugin(activity: Activity) : Plugin(activity) {
             else -> JSONObject()
         }
         val token = if (pairing) null else target.getString("token")
-        val (status, data) = post(origin, pin, action, token, payload)
+        val response = post(route, action, token, payload.toString().toByteArray())
+        val status = response.status
+        val data = try { JSONObject(response.text) } catch (_: Exception) { throw DeliveryUnknown() }
+        fun success(value: JSONObject) = result(200, value.put("transport", response.transport))
         if (status != 200) {
             if (handle != null && status == 401) vault.forget(handle)
             return error(status, data.optString("error").takeIf { it.matches(Regex("[a-z_]{1,48}")) } ?: "unavailable")
@@ -187,63 +198,26 @@ class PeerPlugin(activity: Activity) : Plugin(activity) {
             val public = JSONObject().put("deviceId", data.getString("deviceId"))
                 .put("libraryId", data.getString("libraryId")).put("scope", "mobile-demo")
                 .put("access", access).put("token", newHandle)
+            if (data.optBoolean("confirmRequired")) public.put("confirmRequired", true)
             if (data.has("chat")) public.put("chat", data.optBoolean("chat"))
             if (data.optBoolean("chat")) public.put("chatTarget", data.optString("chatTarget"))
             try {
                 vault.save(JSONObject().put("handle", newHandle).put("token", bearer)
-                    .put("origin", origin).put("pin", pin).put("access", access))
+                    .put("origin", origin).put("pin", pin).put("access", access)
+                    .put("origins", JSONArray(origins))
+                    .put("relayId", route.relayId).put("relayHost", route.relayHost))
             } catch (_: Exception) {
                 return error(507, "vault_save_failed")
             }
-            return result(200, public)
+            return success(public)
         }
-        if (action == "chat") return result(200, data)
-        if (action == "revoke") {
+        if (action == "chat") return success(data)
+        if (action == "confirm" || action == "revoke") {
             check(data.getBoolean("ok"))
-            vault.forget(handle)
-            return result(200, JSONObject().put("ok", true))
+            if (action == "revoke") vault.forget(handle)
+            return success(JSONObject().put("ok", true))
         }
-        return result(200, JSONObject().put("cursor", data.getLong("cursor"))
+        return success(JSONObject().put("cursor", data.getLong("cursor"))
             .put("hasMore", data.getBoolean("hasMore")).put("changes", data.getJSONArray("changes")))
-    }
-}
-
-private fun post(origin: String, pin: String, action: String, token: String?, body: JSONObject): Pair<Int, JSONObject> {
-    val host = localHost(origin)
-    val bytes = body.toString().toByteArray()
-    require(bytes.size <= MAX_BYTES)
-    val conn = URL("$origin/api/mobile/$action").openConnection(Proxy.NO_PROXY) as HttpsURLConnection
-    try {
-        conn.sslSocketFactory = peerFactory(pin, host)
-        conn.instanceFollowRedirects = false
-        conn.connectTimeout = 8000
-        conn.readTimeout = when (action) {
-            "pair" -> 60000
-            "chat" -> 105000
-            else -> 15000
-        }
-        conn.useCaches = false
-        conn.requestMethod = "POST"
-        conn.setRequestProperty("Content-Type", "application/json")
-        if (token != null) conn.setRequestProperty("Authorization", "Bearer $token")
-        conn.doOutput = true
-        conn.setFixedLengthStreamingMode(bytes.size)
-        conn.outputStream.use { it.write(bytes) }
-        val status = conn.responseCode
-        val stream = if (status == 200) conn.inputStream else conn.errorStream
-        val data = stream?.use { source ->
-            val output = ByteArrayOutputStream()
-            val buffer = ByteArray(8192)
-            while (true) {
-                val count = source.read(buffer)
-                if (count < 0) break
-                check(output.size() + count <= MAX_BYTES)
-                output.write(buffer, 0, count)
-            }
-            JSONObject(output.toString("UTF-8"))
-        } ?: JSONObject()
-        return Pair(status, data)
-    } finally {
-        conn.disconnect()
     }
 }

@@ -1,0 +1,6 @@
+Savalet Android uses OkHttp and Okio by Square and contributors for
+HTTPS and WebSocket transport. Both are distributed under the Apache
+License, Version 2.0. See LICENSE in this directory.
+
+https://github.com/square/okhttp
+https://github.com/square/okio

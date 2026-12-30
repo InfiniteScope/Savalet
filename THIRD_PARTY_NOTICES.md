@@ -9,9 +9,14 @@ official distribution or endorsement is not granted by the software license.
 
 The optional QR scanner uses [ZXing Android Embedded](https://github.com/journeyapps/zxing-android-embedded)
 and [ZXing Core](https://github.com/zxing/zxing) under Apache-2.0.
+The transport uses [OkHttp](https://github.com/square/okhttp) and
+[Okio](https://github.com/square/okio) under Apache-2.0.
 The APK includes notices and the license in its assets.
 
 ## Desktop distributions
+
+Optional mobile relay connections use [ws](https://github.com/websockets/ws)
+under the MIT license. The standalone relay uses the same library.
 
 See `runtime/licenses/` in the installed application. The build copies license
 texts for Node.js, bundled JavaScript libraries, the bundled translator loader,

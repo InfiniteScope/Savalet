@@ -19,7 +19,7 @@
 | 同名模型换权重、恢复未完成的向量 | [向量索引恢复](embedding-recovery.md) | [模型设置](../apps/server/src/model-registry.ts) · [向量桥约定](init/interface-contracts.md#本机向量桥) |
 | 轻量常驻、终端查询、工作台唤醒 | [独立核心](core.md) · [接口](init/interface-contracts.md#core-v1) | [Rust Core](../crates/savaletd/src/core.rs) · [Windows 实测](../eval/runners/reports/core-2026-12-18.md) |
 | 0.3.1 / 0.3.2 开发验收 | [偏好、检索与发现对照](../eval/runners/reports/knowledge-2026-12-30.md) | [独立问题](../packages/contracts/src/evidence-goals.ts) · [跨会话累积](../packages/profile-user/src/behavior-ledger.ts) |
-| Android 与浏览器 Alpha | [APK 安装、扫码配对、对话与打包](mobile-android.md) · [浏览器试用](mobile-alpha.md) · [电脑摘录和连接试验](mobile-transport.md) | [手机界面](../apps/mobile/) · [桌面配对](../apps/server/src/mobile/) · [独立工具](../apps/mobile-peer/) |
+| Android 与浏览器 Alpha | [APK 安装、扫码配对、对话与打包](mobile-android.md) · [跨网配对与自建中继](mobile-relay.md) · [浏览器试用](mobile-alpha.md) · [电脑摘录和连接试验](mobile-transport.md) | [手机界面](../apps/mobile/) · [桌面配对](../apps/server/src/mobile/) · [独立工具](../apps/mobile-peer/) |
 | 跨会话偏好、检索和手机联调 | [证据筛选](evidence-density.md) · [新旧版本对照与局限](../eval/runners/reports/knowledge-mobile-2026-12-30.md) | [行为证据](../packages/profile-user/src/behavior-ledger.ts) · [检索覆盖](../packages/contracts/src/evidence-coverage.ts) |
 | 桌面体验与公测 | [发布与验收记录](desktop-beta.md) · [后台任务](background-progress.md) · [桌面平台指南](desktop-platforms.md) · [官网与下载](../apps/site/README.md) | 托盘、浮窗、引导、主题页、macOS 与 Linux |
 | 桌面壳、终端、验证器 | [桌面端](../apps/desktop/README.md) · D027、D030 | [宿主桥](../apps/desktop/src-tauri/src/bridge.rs) · [服务端](../apps/server/src/server.ts) |

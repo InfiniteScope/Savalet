@@ -11,13 +11,57 @@ import javax.net.ssl.X509TrustManager
 
 internal val invitationCode = Regex("[A-Za-z0-9_-]{24}")
 private val certificatePin = Regex("[A-Fa-f0-9]{64}")
+internal const val DEFAULT_RELAY = "savalet.infinitescope.site"
+private val dnsLabel = Regex("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+internal fun relayDomain(input: String): String {
+    require(input.length in 3..253 && input.all { it.code < 128 })
+    val value = input.lowercase()
+    val labels = value.split('.')
+    require(labels.size > 1 && labels.all { dnsLabel.matches(it) })
+    require(labels.last().first() in 'a'..'z' && labels.last() != "localhost")
+    return value
+}
+
+internal data class PeerRoute(
+    val origins: List<String>,
+    val pin: String,
+    val relayId: String = "",
+    val relayHost: String = "",
+    val legacy: Boolean = false,
+) {
+    init {
+        require(certificatePin.matches(pin))
+        require(origins.size in 1..4 && origins.distinct().size == origins.size)
+        if (legacy) require(origins.size == 1 && relayId.isEmpty())
+        for (origin in origins) {
+            localHost(origin)
+            if (!legacy) require(URI(origin).port in 1..65535)
+        }
+        if (relayId.isEmpty()) require(relayHost.isEmpty()) else {
+            require(invitationCode.matches(relayId))
+            if (relayHost.isNotEmpty()) relayDomain(relayHost)
+        }
+    }
+
+    val relayUrl: String? get() = if (relayId.isEmpty()) null else
+        "wss://" + relayDomain(relayHost.ifEmpty { DEFAULT_RELAY }) + "/mobile-link/v1/phone/" + relayId
+}
 
 // The scanner must not launch a link or return arbitrary QR contents to the WebView.
 internal fun validInvitation(text: String): Boolean {
-    if (text.length > 128) return false
-    val parts = text.split('|', limit = 4)
-    if (parts.size != 3 || !certificatePin.matches(parts[1]) || !invitationCode.matches(parts[2])) return false
-    return try { localHost(parts[0]); true } catch (_: Exception) { false }
+    if (text.length > 512) return false
+    val parts = text.split('|', limit = 7)
+    return try {
+        if (parts.size == 3) {
+            PeerRoute(listOf(parts[0]), parts[1], legacy = true)
+            invitationCode.matches(parts[2])
+        } else {
+            if (parts.size !in 5..6 || parts[0] != "sv3" || (parts.size == 6 && parts[5].isEmpty())) return false
+            PeerRoute(parts[1].split(',', limit = 5), parts[2], parts[4], parts.getOrElse(5) { "" })
+            invitationCode.matches(parts[3])
+        }
+    } catch (_: Exception) { false }
 }
 
 internal fun certificateFailure(error: Throwable): Boolean =
@@ -43,10 +87,10 @@ internal fun localHost(origin: String): String {
 
 // The desktop invitation carries a SHA-256 pin for a single self-signed
 // certificate. Bind trust to this connection only. Preserve HTTPS host checks.
-internal fun peerFactory(pin: String, host: String): SSLSocketFactory {
+internal fun peerTrust(pin: String, host: String): X509TrustManager {
     require(certificatePin.matches(pin))
     val expected = pin.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
-    val trust = object : X509TrustManager {
+    return object : X509TrustManager {
         override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
         override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {
             throw CertificateException("Client authentication unsupported")
@@ -63,5 +107,7 @@ internal fun peerFactory(pin: String, host: String): SSLSocketFactory {
             leaf.verify(leaf.publicKey)
         }
     }
-    return SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), null) }.socketFactory
 }
+
+internal fun peerFactory(trust: X509TrustManager): SSLSocketFactory =
+    SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), null) }.socketFactory

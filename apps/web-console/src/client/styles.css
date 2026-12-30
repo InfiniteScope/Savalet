@@ -12339,6 +12339,8 @@ select:disabled { opacity: .6; cursor: not-allowed; }
 .sv-phone-row > .select-input { width: auto; max-width: 100%; }
 .sv-phone-row > .v2-btn-pill { min-height: 32px; height: auto; padding-block: 6px; }
 .sv-phone-active { color: var(--accent-teal); margin-inline-end: auto; }
+.sv-phone-network .sv-phone-row { margin-block-start: 10px; }
+.sv-phone-pin { font-size: 13px; font-family: var(--font-mono); overflow-wrap: anywhere; }
 .sv-phone-device { border-top: 1px solid var(--line-subtle); padding-block-start: 12px; }
 .sv-phone summary { cursor: pointer; font-weight: 600; }
 .sv-phone-notes, .sv-phone-notes article { margin-block-start: 12px; }
@@ -12354,11 +12356,12 @@ select:disabled { opacity: .6; cursor: not-allowed; }
   padding: 16px;
   background: var(--bg-surface-soft);
 }
-.sv-phone-request label { display: flex; align-items: center; gap: 8px; cursor: pointer; }
-.sv-phone-request input { accent-color: var(--accent-teal); margin: 0; }
+.sv-phone label { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.sv-phone input { accent-color: var(--accent-teal); margin: 0; }
 .sv-phone-qr {
   display: block;
-  width: min(240px, 100%);
+  max-width: 100%;
+  height: auto;
   margin-inline: auto;
   aspect-ratio: 1;
   background: white;
