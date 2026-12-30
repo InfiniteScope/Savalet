@@ -10,7 +10,8 @@ const assets = new Map([
   ["/index.html", "text/html; charset=utf-8"],
   ["/app.css", "text/css; charset=utf-8"],
   ["/markdown.css", "text/css; charset=utf-8"],
-  ...["app", "library", "i18n", "sw", "knowledge", "markdown", "markdown-parser"].map(name => [`/${name}.js`, "text/javascript; charset=utf-8"] as const),
+  ...["pdf", "profile", "transfer", "agent"].map(name => [`/${name}.css`, "text/css; charset=utf-8"] as const),
+  ...["app", "pdf", "profile", "transfer", "agent", "capture", "library", "i18n", "sw", "knowledge", "markdown", "markdown-parser"].map(name => [`/${name}.js`, "text/javascript; charset=utf-8"] as const),
   ["/icon.svg", "image/svg+xml"], ["/icon-192.png", "image/png"], ["/icon-512.png", "image/png"],
   ["/manifest.webmanifest", "application/manifest+json"],
 ]);
@@ -40,7 +41,7 @@ async function jsonBody(req: IncomingMessage) {
   }
 }
 
-export type Grant = { access: Access; targetId?: string; chatTarget?: string; knowledgeIds?: string[] };
+export type Grant = { access: Access; targetId?: string; chatTarget?: string; knowledgeIds?: string[]; agent?: boolean; upload?: boolean; profile?: boolean };
 export type Approval = (device: string, response: ServerResponse) => Promise<Access | Grant>;
 type DeviceHooks = {
   paired: (id: string, grant: Grant) => void;
@@ -48,6 +49,8 @@ type DeviceHooks = {
   revoked: (id: string) => void;
   chat: (id: string, body: unknown, response: ServerResponse, send?: SendChunk) => Promise<{ text: string }>;
   knowledge: (id: string, body: unknown, response: ServerResponse) => Promise<unknown>;
+  profile?: DeviceHooks["knowledge"];
+  transfer?: DeviceHooks["knowledge"];
   capabilities: (id: string) => { stream: boolean; knowledge: boolean };
 };
 
@@ -75,8 +78,9 @@ export function mobileHandler(library: MobileLibrary, origin: () => string, appr
       }
       const chat = approve && hooks && (url === "/api/mobile/chat" || url === "/api/mobile/chat-stream");
       const knowledge = approve && hooks && url === "/api/mobile/knowledge";
+      const extra = approve && (url === "/api/mobile/transfer" ? hooks?.transfer : url === "/api/mobile/profile" ? hooks?.profile : undefined);
       const confirm = approve && hooks && url === "/api/mobile/confirm";
-      if (req.method !== "POST" || !(routes.has(url) || chat || confirm || knowledge)) throw new PeerError(404, "not_found");
+      if (req.method !== "POST" || !(routes.has(url) || chat || confirm || knowledge || extra)) throw new PeerError(404, "not_found");
       if (site !== undefined && site !== "same-origin") throw new PeerError(403, "forbidden");
       const auth = req.headers.authorization;
       if (url !== "/api/mobile/pair") library.authenticate(auth);
@@ -98,6 +102,9 @@ export function mobileHandler(library: MobileLibrary, origin: () => string, appr
         const id = library.authenticate(auth);
         hooks.confirmed(id);
         result = { ok: true, capabilities: hooks.capabilities(id) };
+      } else if (extra && hooks) {
+        result = await extra(library.authenticate(auth), body, res);
+        hooks.confirmed(library.authenticate(auth));
       } else if (knowledge) {
         result = await hooks.knowledge(library.authenticate(auth), body, res);
         hooks.confirmed(library.authenticate(auth));

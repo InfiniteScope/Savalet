@@ -131,6 +131,23 @@ export class ApiError extends Error {
   }
 }
 
+export interface PhonePermissions {
+  profile?: boolean;
+  agent?: boolean;
+  upload?: boolean;
+}
+
+export interface MobileTransfer {
+  id: string;
+  deviceId: string;
+  deviceName: string;
+  folder: string;
+  title: string;
+  text: string;
+  mode: "create" | "update";
+  createdAt: number;
+}
+
 export interface MobilePairingState {
   running: boolean;
   hosts: string[];
@@ -144,19 +161,21 @@ export interface MobilePairingState {
   expiresAt?: number;
   qr?: { size: number; path: string };
   pending?: { id: string; name: string };
-  knowledgeWorkspaces?: { id: string; name: string }[];
-  devices: {
+  knowledgeWorkspaces?: { id: string; name: string; writable?: boolean }[];
+  transferCount?: number;
+  devices: (PhonePermissions & {
     id: string; name: string; access: "read" | "append"; chat: boolean; expiresAt: number;
     confirmed?: boolean; lastSeenAt?: number; transport?: "direct" | "relay";
     knowledgeIds?: string[];
-  }[];
+  })[];
 }
 
 export type MobileSessionAction =
   | { action: "stop" | "refresh" }
   | { action: "deny" | "revoke"; id: string }
-  | { action: "knowledge"; id: string; knowledgeIds: string[] }
-  | ({ action: "approve"; id: string; access: "read" | "append"; knowledgeIds?: string[] } &
+  | { action: "resolve_upload"; id: string; allow: boolean }
+  | (PhonePermissions & { action: "knowledge"; id: string; knowledgeIds: string[] })
+  | (PhonePermissions & { action: "approve"; id: string; access: "read" | "append"; knowledgeIds?: string[] } &
     ({ chat: true; chatTarget: string } | { chat: false }));
 
 export type MobilePairingAction =
@@ -189,7 +208,7 @@ export interface SharedMobileNote {
 }
 
 export function mobileNotes(signal: AbortSignal) {
-  return requestJson<MobilePairingState & { notes?: SharedMobileNote[] }>("/api/admin/mobile-pairing?notes=1", {
+  return requestJson<MobilePairingState & { notes?: SharedMobileNote[]; transfers?: MobileTransfer[] }>("/api/admin/mobile-pairing?notes=1", {
     signal, cache: "no-store",
   });
 }

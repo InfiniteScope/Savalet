@@ -1,0 +1,20 @@
+#chat-mode { display: flex; align-items: center; gap: 10px; min-width: 0; }
+#agent-toggle {
+  flex: none; min-height: 40px; padding: 7px 12px;
+  border: 1px solid var(--line); border-radius: 20px;
+  font-size: .82rem; color: var(--muted); background: var(--surface);
+}
+#agent-toggle[aria-pressed=true] { background: var(--wash); border-color: var(--accent); color: var(--accent); }
+#agent-toggle:disabled[aria-pressed=true] { opacity: 1; }
+.tool-trace { font-size: .86rem; margin: 0 0 8px; color: var(--muted); }
+.tool-trace summary {
+  padding: 10px 0; cursor: pointer; font-weight: 580; color: var(--accent);
+  -webkit-tap-highlight-color: transparent;
+}
+.tool-trace ol {
+  padding: 6px 12px; margin: 0;
+  max-height: 28dvh; overflow-y: auto; border-left: 2px solid var(--line);
+}
+.tool-trace li { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 3px 0; }
+.tool-trace li small { color: var(--accent); font-size: .78rem; }
+.tool-trace li:is([data-state=denied], [data-state=failed]) small { color: var(--danger); }

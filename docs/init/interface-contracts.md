@@ -764,6 +764,19 @@ SSE 中的提案带 `approval_id`、`call_id`、`tool_name`、`arguments: { agen
 
 自动或中继邀请采用 `sv3|地址列表|SHA256指纹|一次性码|中继会话号`，最多四个逗号分隔的 HTTPS 地址。仅直连时最后一项为空。自建中继另加一项 `|域名`。保留手选直连的三段邀请。桌面配对响应可带 `confirmRequired: true`，手机持久化后用设备 Bearer 凭据 POST `/api/mobile/confirm` 和空对象，允许幂等重试。成功的同步或对话也能证明旧客户端已收到授权。5 分钟未确认自动撤销。
 
-桌面状态含 `knowledgeWorkspaces`（临时标识与名称），设备含 `knowledgeIds`。批准时可传 `knowledgeIds`，默认空。设备确认后主人可提交 `{action:"knowledge",sessionId,id,knowledgeIds}` 替换该设备本次共享的目录，最多 64 个，空数组关闭；拒绝失效的目录标识。授权替换会中断该设备旧范围的读取和资料问答。
+桌面状态含 `knowledgeWorkspaces`（临时标识与名称），设备含 `knowledgeIds`。批准时可传 `knowledgeIds`，默认空。设备确认后主人可提交 `{action:"knowledge",sessionId,id,knowledgeIds}` 替换该设备本次共享的目录，最多 64 个，空数组关闭。拒绝失效的目录标识。授权替换会中断该设备旧范围的读取和资料问答。
 
-[手机 HTTPS 协议](../mobile-transport.md)使用独立处理器，不能调用桌面管理、通用检索、工具或画像接口。资料请求只经设备授权适配器访问已选目录，复用现有 Rust 数据面 IPC。手机凭据仅用于本设备，不继承桌面主人权限。
+批准和变更目录时还可分别指定布尔值 `upload`、`agent`、`profile`，初次批准默认全关。`upload` 需要共享目录，写入时还要求目标可写。`agent` 需要已批准的对话和同一模型接收方。配对和 `confirm` 的 `capabilities` 返回当前能力，缺少字段视为未开放。手机可重复确认来刷新权限。每次请求均由服务端按当前设备重新授权。
+
+[手机 HTTPS 协议](../mobile-transport.md)使用独立处理器。手机凭据只适用于当前配对，不能调用桌面管理、通用检索、完整工具集或桌面画像接口。下列端点均为带设备凭据的 POST，资料只经授权适配器访问已选目录，复用 Rust 数据面 IPC。
+
+| 端点 | 请求和返回 | 权限及失败处理 |
+|---|---|---|
+| `/api/mobile/knowledge` | `op: "pdf"` 传 `workspaceId, docId, version`，另传从 1 开始的 `page` 或图号 `figure`，二选一。返回 `pdf`，含原页图、页码、总页数、图注与引用段落。 | 文件项 `pdf` 可为 `ready / disabled / too_large`。电脑按需渲染单页，返回前复核原文版本。位置无效、渲染失败和版本冲突分别为 `pdf_location`、`pdf_unavailable`、`document_changed`。不下发整份 PDF。 |
+| `/api/mobile/transfer` | `op: "submit"` 传 `workspaceId, nonce, text`，正文最多 8192 个 UTF-16 码元。更新还须传 `docId, version`。`op: "status"` 返回本设备最近的提交回执。 | 同一设备、相同内容与 `nonce` 可重试，复用编号改内容返回 `id_conflict`。手机不能指定路径。只可新建 `Mobile-<UUID>.md` 或更新当前授权内由该设备新建并获批的笔记，重读时返回 `editable:true`，提交时校验版本。每条都需电脑主人确认。 |
+| `/api/mobile/chat-stream` | 仅当请求带 `agent: true` 时启用本轮工具。可选 `knowledge` 为全部已授权目录 `{}`、单目录 `{workspaceId}` 或单篇 `{workspaceId,docId,version}`。NDJSON 的 `tool` 帧在 `text` 内携带 JSON `{index,name,state}`。最终 `done` 可含 `tools` 和 `sources`。 | 默认只提供数值和日期计算。指定资料后才开放限域搜索和分段阅读，单目录还可列文件。工具不接受路径、凭据或授权字段。模型可收到检索内容。拒绝未授权的请求 `agent_disabled`，不能完成工具任务返回 `agent_incomplete`。 |
+| `/api/mobile/profile` | `op: "list"` 可传 `status: "active" / "draft"`、`q`、`offset`，每页 20 条。`propose` 传 `category, value` 和可选 `label`。修改或 `withdraw` 必须带 `id, version`。 | 只读全局生效偏好及本次配对提交的待审建议。只能修改或撤回自己的待审建议，不能采纳、改写生效项或读取证据。未授权返回 `profile_disabled`，旧版本返回 `profile_changed`。 |
+
+**知识库写入**与临时笔记 `sync` 分开。桌面状态的 `transferCount` 仅包含待审数量，`?notes=1` 才返回待审正文 `transfers`。主人向 `/api/admin/mobile-pairing` 提交 `{action:"resolve_upload", sessionId, id, allow}`，其中 `id` 为提案编号。提交回执为 `pending / saved / rejected / conflict`。写入前复核权限、路径及原文，版本冲突保留手机副本。关闭共享清空临时队列，已写入的文件和已提交的画像建议按各自存储规则保留。
+
+**Android 系统分享**只接受用户主动发送的 `ACTION_SEND`、`text/plain`。原生桥通过 `share` 获取队首草稿、`share_ack` 确认同一编号，均为设备内操作。手机本地识别首个 HTTP(S) 链接的来源和手写话题，用户确认保存前不持久化。不会读取平台账号、抓取链接目标或自动提交到电脑。

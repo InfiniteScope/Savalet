@@ -110,6 +110,13 @@ class PeerPlugin(activity: Activity) : Plugin(activity) {
     fun request(invoke: Invoke) {
         val input = invoke.getArgs()
         val action = input.optString("action")
+        if (action == "share" || action == "share_ack") {
+            host.runOnUiThread {
+                val ack = if (action == "share_ack") input.optJSONObject("body")?.optString("id") else null
+                invoke.resolve(result(200, host.nextShare(ack)))
+            }
+            return
+        }
         if (action == "scan") {
             host.runOnUiThread {
                 host.scanner.start { invitation, reason ->
@@ -134,7 +141,7 @@ class PeerPlugin(activity: Activity) : Plugin(activity) {
         // The relay allows four independent requests. Keep one slot free for
         // chat even while a knowledge page and a permission check are loading.
         val lane = when (action) {
-            "knowledge" -> reads
+            "knowledge", "profile" -> reads
             "chat-stream" -> null
             else -> mutations
         }
@@ -169,7 +176,7 @@ class PeerPlugin(activity: Activity) : Plugin(activity) {
     private fun dispatch(input: JSONObject, stream: PeerStream?): JSObject {
         val action = input.getString("action")
         val body = input.getJSONObject("body")
-        require(action in setOf("pair", "confirm", "sync", "chat", "chat-stream", "knowledge", "forget", "revoke"))
+        require(action in setOf("pair", "confirm", "sync", "chat", "chat-stream", "knowledge", "profile", "transfer", "forget", "revoke"))
         val pairing = action == "pair"
         val handle = if (pairing) null else input.getString("handle").also { require(tokenFormat.matches(it)) }
         val target = if (handle == null) body else try {
@@ -203,7 +210,7 @@ class PeerPlugin(activity: Activity) : Plugin(activity) {
                 require(invitationCode.matches(code) && name.length in 1..64)
                 JSONObject().put("code", code).put("deviceName", name)
             }
-            "chat", "chat-stream", "knowledge" -> body
+            "chat", "chat-stream", "knowledge", "profile", "transfer" -> body
             "sync" -> {
                 if (target.getString("access") == "read" && body.getJSONArray("changes").length() != 0)
                     return error(403, "read_only")
@@ -220,7 +227,10 @@ class PeerPlugin(activity: Activity) : Plugin(activity) {
             if (pairing || action == "confirm") {
                 data.optJSONObject("capabilities")?.let { caps ->
                     value.put("capabilities", JSONObject().put("stream", caps.opt("stream") == true)
-                        .put("knowledge", caps.opt("knowledge") == true))
+                        .put("knowledge", caps.opt("knowledge") == true)
+                        .put("profile", caps.opt("profile") == true)
+                        .put("upload", caps.opt("upload") == true)
+                        .put("agent", caps.opt("agent") == true))
                 }
             }
             return result(200, value.put("transport", response.transport))
@@ -253,7 +263,7 @@ class PeerPlugin(activity: Activity) : Plugin(activity) {
             }
             return success(public)
         }
-        if (action in setOf("chat", "chat-stream", "knowledge")) return success(data)
+        if (action in setOf("chat", "chat-stream", "knowledge", "profile", "transfer")) return success(data)
         if (action == "confirm" || action == "revoke") {
             check(data.getBoolean("ok"))
             if (action == "revoke" && synchronized(vaultLock) { vault.forget(handle) }) {

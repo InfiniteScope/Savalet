@@ -11,7 +11,11 @@
   <link rel="apple-touch-icon" href="/icon-192.png">
   <link rel="icon" href="/icon-192.png">
   <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/pdf.css">
+  <link rel="stylesheet" href="/profile.css">
+  <link rel="stylesheet" href="/transfer.css">
   <link rel="stylesheet" href="/markdown.css">
+  <link rel="stylesheet" href="/agent.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
@@ -38,6 +42,7 @@
     <img alt="" src="/icon-192.png" width="32" height="32">
     <strong>Savalet</strong>
     <span id="connection"></span>
+    <button class="icon" id="open-profile" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="7" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg></button>
   </header>
   <main>
     <div class="page-title">
@@ -53,6 +58,7 @@
         <input id="query" type="search" autocomplete="off" spellcheck="false" data-label="search">
       </label>
       <div id="list-head"><span id="count" aria-live="polite"></span><span data-t="recent"></span></div>
+      <div id="interests" hidden></div>
       <ul id="notes"></ul>
       <button id="load-more" class="secondary" data-t="more" hidden></button>
       <div class="empty" id="empty" hidden>
@@ -113,7 +119,10 @@
         </div>
         <div id="messages" role="log" aria-live="polite" tabindex="0" data-label="chat"></div>
         <div id="chat-status" role="status" hidden></div>
-        <div id="chat-target"></div>
+        <div id="chat-mode">
+          <button id="agent-toggle" type="button" aria-pressed="false" aria-describedby="chat-target" hidden>Agent</button>
+          <div id="chat-target"></div>
+        </div>
         <button id="chat-source" hidden><svg aria-hidden="true"><use href="#i-books"/></svg><span></span><svg aria-hidden="true"><use href="#i-close"/></svg></button>
         <form id="chat-form">
           <button id="chat-attach" type="button" class="icon" data-label="pickSource"><svg aria-hidden="true"><use href="#i-books"/></svg></button>
@@ -137,6 +146,10 @@
           </div>
           <div id="paired" hidden>
             <p id="chat-access"></p>
+            <div id="remote-tools" hidden>
+              <button class="secondary full" id="refresh-access"></button>
+              <div id="receipts" role="status"></div>
+            </div>
             <button class="primary full" id="receive"></button>
             <button class="secondary full" id="choose"></button>
             <p data-t="scope"></p>
@@ -166,6 +179,7 @@
     </div>
     <div id="doc-body">
       <p id="doc-path"></p>
+      <button id="doc-edit" class="secondary full" hidden></button>
       <article id="doc-content" dir="auto"></article>
       <button class="secondary full" id="doc-more" data-t="continueReading" hidden></button>
     </div>
@@ -177,6 +191,17 @@
       <button id="doc-ask" class="primary" data-t="askDocument"></button>
     </div>
   </dialog>
+  <dialog id="transfer" aria-labelledby="transfer-title">
+    <h2 id="transfer-title"></h2>
+    <select id="transfer-folder"></select>
+    <textarea id="transfer-text" rows="8" maxlength="8192" dir="auto"></textarea>
+    <p id="transfer-info" role="status"></p>
+    <div class="transfer-actions">
+      <button class="secondary" id="transfer-close"></button>
+      <button class="secondary" id="transfer-local"></button>
+      <button class="primary" id="transfer-send"></button>
+    </div>
+  </dialog>
   <dialog id="sheet" aria-labelledby="sheet-title">
     <div class="sheet-head">
       <h2 id="sheet-title"></h2>
@@ -184,11 +209,13 @@
     </div>
     <div id="sheet-body">
       <div id="compose" hidden>
+        <p id="share-source" hidden></p>
         <textarea id="text" rows="9" data-label="prompt"></textarea>
         <p id="length"></p><p data-t="draft" data-app="nativeDraft"></p>
       </div>
       <div id="reader" hidden>
         <p id="meta"></p><article dir="auto" id="content"></article>
+        <button id="note-upload" class="primary full" hidden></button>
       </div>
       <div id="pair" hidden>
         <p data-t="pairHelp" data-app="nativeHelp"></p>

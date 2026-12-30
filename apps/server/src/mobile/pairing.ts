@@ -3,6 +3,7 @@ import { once } from "node:events";
 import { createServer } from "node:https";
 import type { ServerResponse } from "node:http";
 import type { LlmGateway, PromptHistoryMessage } from "@savalet/llm-gateway";
+import type { AuditTrail } from "@savalet/policy-core";
 import { DEFAULT_HOST, type RelayConfig } from "./relay-config.ts";
 import type { connectRelay } from "./relay-client.ts";
 import { mobileHosts, checkHost } from "./hosts.ts";
@@ -13,29 +14,31 @@ import { deviceAccess, type AccessManager } from "./device-access.ts";
 import { evidence, selection } from "./chat-context.ts";
 import type { SendChunk } from "./stream.ts";
 
-export type ChatTarget = { id: string; label: string; gateway: LlmGateway };
+export type ChatTarget = { id: string; label: string; gateway: LlmGateway; audit?: AuditTrail };
 type ResolveTarget = () => ChatTarget | undefined;
 
 function chatBody(value: unknown, allowKnowledge: boolean) {
   const valid = (s: unknown): s is string => typeof s === "string" && s.length <= 4000 &&
     !!s.trim() && s.isWellFormed() && !s.includes("\0");
-  const body = value as { message?: unknown; history?: unknown; knowledge?: unknown };
+  const body = value as { message?: unknown; history?: unknown; knowledge?: unknown; agent?: unknown };
   const choice = allowKnowledge && body?.knowledge !== undefined ? selection(body.knowledge) : undefined;
+  const agent = allowKnowledge && body?.agent === true;
   if (!body || !valid(body.message) || !Array.isArray(body.history) || body.history.length > 8 ||
-      body.history.length % 2 || Object.keys(body).length !== (choice ? 3 : 2)) throw new PeerError(400, "invalid_request");
+      body.history.length % 2 || Object.keys(body).length !== 2 + Number(!!choice) + Number(agent))
+    throw new PeerError(400, "invalid_request");
   const history: PromptHistoryMessage[] = body.history.map((turn, index) => {
     const role = index % 2 ? "assistant" : "user";
     if (turn?.role !== role || !valid(turn.content) || Object.keys(turn).length !== 2)
       throw new PeerError(400, "invalid_request");
     return { role, content: turn.content };
   });
-  return { message: body.message, history, choice };
+  return { message: body.message, history, choice, agent };
 }
 
-// No owner sessions, tools, profile, or credentials. Each optional evidence
-// request needs both a separate read grant and the approved model target.
-function deviceChats(resolve: ResolveTarget, access: AccessManager) {
-  const grants = new Map<string, { target: string; running?: AbortController; calls: number[] }>();
+// No owner sessions, desktop tools, profile or credentials. Agent and
+// document access are separate grants and require an explicit per-turn opt-in.
+export function deviceChats(resolve: ResolveTarget, access: AccessManager) {
+  const grants = new Map<string, { target: string; running?: AbortController; calls: number[]; agent?: AbortController }>();
   function revoke(id: string) {
     grants.get(id)?.running?.abort();
     grants.delete(id);
@@ -45,17 +48,20 @@ function deviceChats(resolve: ResolveTarget, access: AccessManager) {
     if (!grant) throw new PeerError(403, "chat_disabled");
     const target = resolve();
     if (!target || grant.target !== target.id) throw new PeerError(403, "chat_target_changed");
-    const { message, history, choice } = chatBody(body, !!send);
+    const { message, history, choice, agent } = chatBody(body, !!send);
+    const permission = agent ? grant.agent : undefined;
+    if (agent && !permission) throw new PeerError(403, "agent_disabled");
     const scope = choice && access.scope(id);
     grant.calls = grant.calls.filter(t => Date.now() - t < 60_000);
     if (grant.running || grant.calls.length >= 12) throw new PeerError(429, "busy");
     const controller = grant.running = new AbortController();
     const abort = () => controller.abort();
     res.once("close", abort);
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(90_000), ...(scope ? [scope.signal] : [])]);
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(90_000),
+      ...(scope ? [scope.signal] : []), ...(permission ? [permission.signal] : [])]);
     // Check once per delivered frame, including a timer flush during a stalled generation.
     const allowed = () => {
-      if (signal.aborted || res.destroyed) return false;
+      if (signal.aborted || res.destroyed || res.writableEnded) return false;
       try {
         scope?.current();
         if (grant.target === resolve()?.id) return true;
@@ -63,8 +69,18 @@ function deviceChats(resolve: ResolveTarget, access: AccessManager) {
       controller.abort();
       return false;
     };
-    grant.calls.push(Date.now());
+    const charge = () => {
+      grant.calls = grant.calls.filter(t => Date.now() - t < 60_000);
+      if (grant.calls.length >= 12) throw new PeerError(429, "busy");
+      grant.calls.push(Date.now());
+    };
     try {
+      if (permission && send) {
+        const { runMobileAgent } = await import("./agent.ts");
+        return await runMobileAgent({ gateway: target.gateway, audit: target.audit, deviceId: id,
+          message, history, choice, scope, send, signal, allowed, charge });
+      }
+      charge();
       if (scope) send?.({ type: "status", text: "retrieving" });
       const context = scope && choice ? await evidence(scope, choice, message, signal) : undefined;
       scope?.current();
@@ -88,6 +104,7 @@ function deviceChats(resolve: ResolveTarget, access: AccessManager) {
       if (signal.aborted || reply.tool_calls?.length || !reply.text?.trim()) throw new Error();
       return { text: reply.text.trim(), ...(context && { sources: context.sources }) };
     } catch (error) {
+      if (permission?.signal.aborted) throw new PeerError(403, "agent_disabled");
       scope?.current();
       if (grants.has(id) && grant.target !== resolve()?.id) throw new PeerError(403, "chat_target_changed");
       if (controller.signal.aborted) throw new PeerError(401, "unauthorized");
@@ -100,13 +117,35 @@ function deviceChats(resolve: ResolveTarget, access: AccessManager) {
   }
   return {
     chat, revoke,
-    grant(id: string, target: string) { grants.set(id, { target, calls: [] }); },
+    grant(id: string, target: string, agent = false) {
+      revoke(id);
+      grants.set(id, { target, calls: [], ...(agent && { agent: new AbortController() }) });
+    },
+    setAgent(id: string, enabled: boolean) {
+      const grant = grants.get(id);
+      if (!grant) {
+        if (enabled) throw new PeerError(403, "chat_disabled");
+        return;
+      }
+      if (enabled) grant.agent ??= new AbortController();
+      else {
+        grant.agent?.abort();
+        delete grant.agent;
+      }
+    },
+    agentAllowed: (id: string, target?: string) => !!target && !!grants.get(id)?.agent &&
+      grants.get(id)?.target === target,
     allowed: (id: string, target?: string) => !!target && grants.get(id)?.target === target,
     close() { for (const id of grants.keys()) revoke(id); },
   };
 }
 
-async function listen(hosts: string[], resolve: ResolveTarget, automatic: boolean, relay?: RelayConfig, knowledge?: MobileKnowledge) {
+type MobileFeatures = {
+  write?: import("./transfers.ts").MobileWrite;
+  profile?: ReturnType<typeof import("./profile.ts").createMobileProfile>;
+};
+
+async function listen(hosts: string[], resolve: ResolveTarget, automatic: boolean, relay?: RelayConfig, knowledge?: MobileKnowledge, extras: MobileFeatures = {}) {
   // Neither the QR encoder nor the X.509 generator loads at app startup.
   // selfsigned is CommonJS. Node exposes a synthetic named export in dev,
   // while the split desktop bundle only exposes module.exports as default.
@@ -128,6 +167,19 @@ async function listen(hosts: string[], resolve: ResolveTarget, automatic: boolea
   const sessionId = library.libraryId;
   const access = deviceAccess(knowledge);
   const chats = deviceChats(resolve, access);
+  const { mobileTransfers } = await import("./transfers.ts");
+  const transfers = mobileTransfers(access, knowledge, extras.write);
+  const profiles = new Map<string, AbortController>();
+  const profileUsage = new WeakMap<AbortController, { active: number; calls: number[] }>();
+  function setProfile(id: string, enable: boolean) {
+    if (!enable) { profiles.get(id)?.abort(); profiles.delete(id); }
+    else if (extras.profile && !profiles.has(id)) profiles.set(id, new AbortController());
+  }
+  function validateFeatures(body: Record<string, unknown>, chat: boolean, ids: string[]) {
+    if (["upload", "profile", "agent"].some(k => body[k] !== undefined && typeof body[k] !== "boolean") ||
+        (body.profile && !extras.profile) || (body.agent && !chat) ||
+        (body.upload && (!extras.write || !access.spaces().some(space => space.writable && ids.includes(space.id))))) throw new MobileError("MOBILE_STALE");
+  }
   let origin = "";
   let pending: { id: string; name: string; targetId?: string; finish: (grant?: Grant) => void } | undefined;
   let invite: { invitation: string; expiresAt: number; qr: { size: number; path: string } } | undefined;
@@ -158,6 +210,8 @@ async function listen(hosts: string[], resolve: ResolveTarget, automatic: boolea
     devices.delete(id);
     access.revoke(id);
     chats.revoke(id);
+    setProfile(id, false);
+    transfers.revoke(id);
   }
   function revoke(id: string) {
     if (!library.revokeDevice(id)) throw new MobileError("MOBILE_STALE");
@@ -168,7 +222,9 @@ async function listen(hosts: string[], resolve: ResolveTarget, automatic: boolea
       paired(id, grant) {
         invite = undefined;
         if (grant.knowledgeIds) access.set(id, grant.knowledgeIds);
-        if (grant.targetId) chats.grant(id, grant.targetId);
+        if (grant.targetId) chats.grant(id, grant.targetId, grant.agent === true);
+        setProfile(id, grant.profile === true);
+        transfers.enable(id, grant.upload === true);
         // Approval alone does not prove delivery. A dropped response or a
         // failed phone vault write must not leave a live, orphaned grant.
         const timer = setTimeout(() => {
@@ -180,8 +236,38 @@ async function listen(hosts: string[], resolve: ResolveTarget, automatic: boolea
         clearTimeout(devices.get(id)?.timer);
         devices.set(id, { transport, lastSeenAt: Date.now() });
       },
-      revoked: forget, chat: chats.chat, knowledge: access.query,
-      capabilities: id => ({ stream: true, knowledge: access.ids(id).length > 0 }),
+      revoked: forget, chat: chats.chat,
+      knowledge: async (id, body, response) => {
+        const data = await access.query(id, body, response);
+        if ("item" in data && transfers.canRevise(id, data.item.workspaceId, data.item.path))
+          return { ...data, item: { ...data.item, editable: true } };
+        return data;
+      },
+      profile: async (id, body, res) => {
+        const permit = profiles.get(id);
+        if (!permit || !extras.profile) throw new PeerError(403, "profile_disabled");
+        const usage = profileUsage.get(permit) ?? { active: 0, calls: [] as number[] };
+        const now = Date.now();
+        usage.calls = usage.calls.filter(start => now - start < 60_000);
+        if (usage.active >= 2 || usage.calls.length >= 90) throw new PeerError(429, "busy");
+        usage.calls.push(now);
+        usage.active++;
+        profileUsage.set(permit, usage);
+        const cancel = new AbortController();
+        const abort = () => cancel.abort();
+        res.once("close", abort);
+        try {
+          const value = await extras.profile.query(id, body,
+            AbortSignal.any([cancel.signal, permit.signal, AbortSignal.timeout(12_000)]),
+            () => profiles.get(id) === permit && !permit.signal.aborted);
+          if (permit.signal.aborted) throw new PeerError(403, "profile_disabled");
+          return value;
+        } finally { usage.active--; res.off("close", abort); }
+      },
+      transfer: (id, body) => transfers.query(id, String(library.devices().find(d => d.id === id)?.name ?? ""), body),
+      capabilities: id => ({ stream: true, knowledge: access.ids(id).length > 0,
+        ...(profiles.has(id) && { profile: true }), ...(transfers.enabled(id) && { upload: true }),
+        ...(chats.agentAllowed(id, resolve()?.id) && { agent: true }) }),
     });
     const server = createServer({
       cert: identity.cert, key: identity.private, minVersion: "TLSv1.2", handshakeTimeout: 8000,
@@ -198,6 +284,8 @@ async function listen(hosts: string[], resolve: ResolveTarget, automatic: boolea
     pending?.finish();
     link?.close();
     for (const device of devices.values()) clearTimeout(device.timer);
+    for (const key of profiles.keys()) setProfile(key, false);
+    transfers.close();
     chats.close();
     access.close();
     for (const server of servers) {
@@ -281,19 +369,36 @@ async function listen(hosts: string[], resolve: ResolveTarget, automatic: boolea
           transport: devices.get(String(row.id))?.transport,
           chat: chats.allowed(String(row.id), target?.id),
           knowledgeIds: access.ids(String(row.id)),
+          agent: !!target && chats.agentAllowed(String(row.id), target.id),
+          profile: profiles.has(String(row.id)), upload: transfers.enabled(String(row.id)),
         })),
-        ...(notes && { notes: library.list().map(row => ({ ...row, text: library.read(String(row.id)) })) }),
+        transferCount: transfers.pending().length,
+        ...(notes && { transfers: transfers.pending(), notes: library.list().map(row => ({ ...row, text: library.read(String(row.id)) })) }),
       };
     },
-    apply(body: Record<string, unknown>) {
+    async apply(body: Record<string, unknown>, valid: () => boolean) {
       const { action, id } = body;
       if (action === "refresh") return refresh();
       if (typeof id !== "string") throw new MobileError("MOBILE_STALE");
       if (action === "revoke") return revoke(id);
+      if (action === "resolve_upload") {
+        if (body.sessionId !== sessionId || typeof body.allow !== "boolean") throw new MobileError("MOBILE_STALE");
+        const outcome = await transfers.decide(id, body.allow, () => !closed && valid());
+        if (outcome !== "ok") throw new MobileError(outcome === "conflict" ? "MOBILE_UPLOAD_CONFLICT" :
+          outcome === "stale" ? "MOBILE_STALE" : "MOBILE_UPLOAD_FAILED");
+        return;
+      }
       if (action === "knowledge") {
         if (!devices.get(id)?.lastSeenAt) throw new MobileError("MOBILE_STALE");
         if (!access.check(body.knowledgeIds)) throw new MobileError("MOBILE_KNOWLEDGE_CHANGED");
-        access.set(id, body.knowledgeIds);
+        validateFeatures(body, chats.allowed(id, resolve()?.id), body.knowledgeIds);
+        if (body.agent !== undefined) chats.setAgent(id, body.agent === true);
+        if (body.profile !== undefined) setProfile(id, body.profile === true);
+        if (body.upload !== undefined || !body.knowledgeIds.length) transfers.enable(id, body.upload === true);
+        transfers.prune(id, body.knowledgeIds);
+        const previous = access.ids(id);
+        if (previous.length !== body.knowledgeIds.length || !body.knowledgeIds.every(k => previous.includes(k)))
+          access.set(id, body.knowledgeIds);
         return;
       }
       if (!pending || pending.id !== id) throw new MobileError("MOBILE_STALE");
@@ -315,14 +420,16 @@ async function listen(hosts: string[], resolve: ResolveTarget, automatic: boolea
       }
       const knowledgeIds = body.knowledgeIds === undefined ? [] : body.knowledgeIds;
       if (!access.check(knowledgeIds)) throw new MobileError("MOBILE_KNOWLEDGE_CHANGED");
-      pending.finish({ access: body.access, knowledgeIds, ...(target && { targetId: target.id, chatTarget: target.label }) });
+      validateFeatures(body, !!target, knowledgeIds);
+      pending.finish({ access: body.access, knowledgeIds, profile: body.profile === true,
+        agent: body.agent === true, upload: body.upload === true, ...(target && { targetId: target.id, chatTarget: target.label }) });
     },
   };
 }
 
 export class MobileError extends Error {}
 
-export function createMobilePairing(resolve: ResolveTarget, relay?: RelayConfig, knowledge?: MobileKnowledge) {
+export function createMobilePairing(resolve: ResolveTarget, relay?: RelayConfig, knowledge?: MobileKnowledge, extras: MobileFeatures = {}) {
   const available = () => !!relay && (!relay.until || relay.until > Date.now());
   let session: Awaited<ReturnType<typeof listen>> | undefined;
   let timer: NodeJS.Timeout | undefined;
@@ -361,7 +468,7 @@ export function createMobilePairing(resolve: ResolveTarget, relay?: RelayConfig,
       const token = ++epoch;
       starting = true;
       try {
-        const peer = await listen(hosts, resolve, automatic, body.relay === true ? relay : undefined, knowledge);
+        const peer = await listen(hosts, resolve, automatic, body.relay === true ? relay : undefined, knowledge, extras);
         if (epoch !== token || !valid()) {
           peer.close();
           throw new MobileError("MOBILE_STALE");
@@ -372,7 +479,7 @@ export function createMobilePairing(resolve: ResolveTarget, relay?: RelayConfig,
         if (error instanceof MobileError) throw error;
         throw new MobileError("MOBILE_START_FAILED");
       } finally { starting = false; }
-    } else if (session) session.apply(body);
+    } else if (session) await session.apply(body, valid);
     else throw new MobileError("MOBILE_STALE");
     // Let a pending native connection finish committing the grant.
     await Promise.resolve();

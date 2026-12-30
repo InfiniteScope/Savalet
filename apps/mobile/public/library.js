@@ -37,8 +37,10 @@ export function paired(result, deviceName) {
     access: result.access ?? "append", cursor: 0, chat, chatTarget: chat ? target.trim() : "" };
 }
 
-function capabilities(value) {
-  return { stream: value?.stream === true, knowledge: value?.knowledge === true };
+export function capabilities(value) {
+  return { stream: value?.stream === true, knowledge: value?.knowledge === true,
+    ...(value?.profile === true && { profile: true }), ...(value?.upload === true && { upload: true }),
+    ...(value?.agent === true && { agent: true }) };
 }
 
 export function confirmPeer(state, expected, result) {
@@ -78,10 +80,21 @@ export function chatBody(state, expected, id, length, text) {
   return { message, history };
 }
 
-export function saveReply(state, expected, id, length, message, reply, sources) {
+// Keep only labels from the mobile tool allowlist. No arguments, results,
+// provider identifiers or other model-supplied strings enter local history.
+export function toolStep(event) {
+  if (!Number.isInteger(event?.index) || event.index < 1 || event.index > 32 ||
+      !["search_notes", "list_files", "read_source", "calculate", "days_between", "unavailable"].includes(event.name) ||
+      !["running", "success", "denied", "failed"].includes(event.state)) return;
+  return { index: event.index, name: event.name, state: event.state };
+}
+
+export function saveReply(state, expected, id, length, message, reply, sources, tools) {
   const thread = chatThread(state, expected, id, length);
   if (typeof reply !== "string" || !reply.trim()) throw Error("protocol");
   const assistant = { role: "assistant", content: reply.trim() };
+  if (Array.isArray(tools) && tools.length) assistant.tools = tools.slice(0, 32).map(toolStep)
+    .filter((step, i) => step?.index === i + 1 && step.state !== "running");
   // Only keep a source locator, never evidence excerpts, generated reasoning or raw provider frames.
   if (Array.isArray(sources) && sources.length) assistant.sources = sources.filter(validDocument)
     .filter(item => !state.peer.workspaces || state.peer.workspaces.includes(item.workspaceId))
@@ -158,8 +171,8 @@ export function validDocument(item) {
     typeof value === "string" && !!value && value.length <= 4096) &&
     typeof item.path === "string" && typeof item.readable === "boolean";
 }
-function documentMeta({ workspaceId, docId, title, path, version, readable }) {
-  return { workspaceId, docId, title, path, version, readable };
+function documentMeta({ workspaceId, docId, title, path, version, readable, editable }) {
+  return { workspaceId, docId, title, path, version, readable, ...(editable === true && { editable: true }) };
 }
 
 export function checkGrant(peer, expected, workspaceId) {

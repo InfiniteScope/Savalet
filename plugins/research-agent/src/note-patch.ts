@@ -109,7 +109,7 @@ function publicScope(scope: string): boolean {
   return scope === "blog-public" || scope.startsWith("blog-public:");
 }
 
-function validatePatch(ctx: RequestContext, args: NotePatchArgs, deps: PatchDeps): string {
+function validatePatch(ctx: RequestContext, args: NotePatchArgs, deps: PatchDeps, byteLimit = MAX_DIFF_BYTES): string {
   if (ctx.viewer.role !== "owner" || !ctx.viewer.user_id || deps.deployment_mode !== "local") {
     throw new PatchError("ACTION_FORBIDDEN", "denied");
   }
@@ -121,7 +121,7 @@ function validatePatch(ctx: RequestContext, args: NotePatchArgs, deps: PatchDeps
       (args.reason !== undefined && (typeof args.reason !== "string" || args.reason.length > 512))) {
     throw new PatchError("INVALID_ARGUMENTS", "denied");
   }
-  if (Buffer.byteLength(args.target_text) + Buffer.byteLength(args.replacement_text) > MAX_DIFF_BYTES) {
+  if (Buffer.byteLength(args.target_text) + Buffer.byteLength(args.replacement_text) > byteLimit) {
     throw new PatchError("CONTENT_TOO_LARGE", "denied");
   }
   if (args.workspace_id === "ws_blog_public" || args.scope === "global" || publicScope(args.scope) ||
@@ -304,9 +304,22 @@ function discardScratchFile(path: string) {
 }
 
 /** The HTTP owner confirmation supplies confirmed_by and a trusted workspace resolver. */
-export async function executeApprovedNotePatch(
-  ctx: RequestContext, ipc: SavaletdClient, args: NotePatchParams,
-  deps: ApprovedPatchDeps,
+export function executeApprovedNotePatch(
+  ctx: RequestContext, ipc: SavaletdClient, args: NotePatchParams, deps: ApprovedPatchDeps,
+): Promise<NotePatchResult> {
+  return applyApproved(ctx, ipc, args, deps, false);
+}
+
+// Independent of the model patch tool. The owner reviewed the complete replacement
+// in the mobile inbox. Never use this path for a fragment or for a caller-supplied flag.
+export function executeApprovedMobileRevision(
+  ctx: RequestContext, ipc: SavaletdClient, args: NotePatchParams & { expected_sha256: string }, deps: ApprovedPatchDeps,
+): Promise<NotePatchResult> {
+  return applyApproved(ctx, ipc, args, deps, true);
+}
+
+async function applyApproved(
+  ctx: RequestContext, ipc: SavaletdClient, args: NotePatchParams, deps: ApprovedPatchDeps, fullNote: boolean,
 ): Promise<NotePatchResult> {
   let relPath = args.rel_path;
   let pathCheck: PathCheck = "not_called";
@@ -317,7 +330,10 @@ export async function executeApprovedNotePatch(
   let stage: PatchStage | undefined;
   const setStage = (next: PatchStage) => { stage = next; };
   try {
-    relPath = validatePatch(ctx, args, deps);
+    relPath = validatePatch(ctx, args, deps, fullNote ? 64 * 1024 : MAX_DIFF_BYTES);
+    if (fullNote && (!/^Mobile-[0-9a-f-]{36}\.md$/.test(relPath) || !args.expected_sha256 ||
+        args.replacement_text.length > 8192 || !args.replacement_text.trim() || !deps.still_enabled))
+      throw new PatchError("INVALID_ARGUMENTS", "denied");
     if (args.confirmed_by !== ctx.viewer.user_id) throw new PatchError("CONFIRMATION_REQUIRED", "denied");
     if (args.expected_sha256 !== undefined &&
         (typeof args.expected_sha256 !== "string" || !/^[a-fA-F0-9]{64}$/.test(args.expected_sha256))) {
@@ -330,8 +346,9 @@ export async function executeApprovedNotePatch(
     if (deps.still_enabled?.() === false) throw new PatchError("ACTION_FORBIDDEN", "denied");
     const workspace = configuredWorkspace(args, deps);
     const note = readNote(workspace.root, relPath, setStage, args.expected_sha256?.toLowerCase());
+    if (fullNote && note.text !== args.target_text) throw new PatchError("TARGET_CHANGED");
     const updated = applyPatch(note.text, args);
-    diffPreview(relPath, note.text, updated);
+    if (!fullNote) diffPreview(relPath, note.text, updated);
 
     const id = randomUUID();
     const suffix = ".savalet-bak." + now.getTime() + "." + id;

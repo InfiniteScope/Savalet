@@ -1,7 +1,7 @@
 import type { AccessManager } from "./device-access.ts";
 import { PeerError } from "./library.ts";
 
-type Source = {
+export type Source = {
   workspaceId: string; docId: string; title: string; path: string; version: string;
   readable: boolean; excerpt?: string; partial?: boolean;
 };

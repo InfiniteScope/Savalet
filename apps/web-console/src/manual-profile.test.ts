@@ -52,6 +52,8 @@ test("external profile sources show known client names, never arbitrary session 
   assert.equal(label("agent:dsh"), "DSH");
   assert.equal(label("agent:dsh-desktop"), "DSH Desktop");
   assert.equal(label("agent:workbuddy"), "WorkBuddy");
+  assert.equal(label("agent:mobile:" + "f".repeat(24)), "Paired phone");
+  assert.equal(label("agent:mobile:other"), "External agent");
   assert.equal(label("agent:/home/private"), "External agent");
   assert.equal(label("manual_webui"), "");
 });

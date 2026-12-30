@@ -1,6 +1,7 @@
 import { createCoreClient } from "@savalet/contracts";
 import { createCoreSessions, type WorkbenchSessions } from "./core-sessions.ts";
 import { createSessionQueue } from "./session-queue.ts";
+import { createMobileProfile } from "./mobile/profile.ts";
 import { createMobilePairing, MobileError } from "./mobile/pairing.ts";
 import { relayConfig } from "./mobile/relay-config.ts";
 import { createMobileKnowledge } from "./mobile/knowledge.ts";
@@ -114,7 +115,7 @@ import {
   DESKTOP_VERIFIER_PLUGIN_ID, VERIFIER_RUN_TOOL, executeApprovedVerification, type VerifierRunParams,
 } from "@savalet/plugin-desktop-verifier";
 import {
-  executeApprovedNotePatch,
+  executeApprovedNotePatch, executeApprovedMobileRevision,
   RESEARCH_AGENT_PLUGIN_ID,
   RESEARCH_PATCH_TOOL,
   type NotePatchArgs,
@@ -1504,7 +1505,7 @@ export async function createSavaletServer(
         label.length > 512 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(label)) return;
       return {
         id: createHash("sha256").update(JSON.stringify(target)).digest("hex"),
-        label, get gateway() { return createSingleTargetGateway(target); },
+        label, audit: activeAudit, get gateway() { return createSingleTargetGateway(target); },
       };
     } catch { return; }
   }, deployment.mode === "local" ? relayConfig(
@@ -1513,7 +1514,50 @@ export async function createSavaletServer(
     env.SAVALET_PACKAGED_ROOT && env.SAVALET_HOME
       ? join(env.SAVALET_HOME, "config", "mobile-relay.json")
       : env.SAVALET_MOBILE_RELAY_CONFIG,
-  ) : undefined, createMobileKnowledge(options.ipc, () => config.workspaces.filter(ws => !!originalScope(ws.id)), () => folderEpoch));
+  ) : undefined, createMobileKnowledge(options.ipc, () => config.workspaces.filter(ws => !!originalScope(ws.id)), () => folderEpoch,
+    () => config.document_parser), {
+    profile: createMobileProfile(() => services.profile_user),
+    async write({ workspace, path, text, update, valid }) {
+      // This callback is reachable only from the local owner approval endpoint.
+      const id = workspace.id;
+      const scope = noteScopeForWorkspace(config, id);
+      const original = originalScope(id);
+      const epoch = folderEpoch;
+      const enabled = () => valid() && folderEpoch === epoch && !!originalScope(id) &&
+        !!workspace.allow_owner_write && runtime.plugin_host.isEnabled(LOCAL_NOTES_PLUGIN_ID);
+      if (!enabled() || !scope || !original) return "failed";
+      const ctx = ownerContext({ workspace_id: id }, "");
+      const args = { workspace_id: id, scope, rel_path: path, confirmed_by: ctx.viewer.user_id };
+      if (update) {
+        const source = await options.ipc.readOriginal?.({ ...original, doc_id: update.docId });
+        if (!source?.bytes_base64 || source.file.workspace_id !== id || source.file.doc_id !== update.docId ||
+            source.file.rel_path !== path || source.file.content_hash !== update.version || !enabled()) return "conflict";
+        const bytes = Buffer.from(source.bytes_base64, "base64");
+        if (bytes.length > 32768) return "failed";
+        const patch = await executeApprovedMobileRevision(ctx, options.ipc, {
+          ...args, target_text: new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+          replacement_text: text, expected_sha256: createHash("sha256").update(bytes).digest("hex"),
+        }, {
+          deployment_mode: deployment.mode, resolve_workspace: researchServices.resolve_workspace,
+          still_enabled: enabled, now: clock,
+        });
+        activeAudit.record(ctx, "note.write", { scope, rel_path: path },
+          decisionOf(patch.audit.allowed, policyReason(patch.reason_code)));
+        if (patch.status === "success") return "saved";
+        return ["TARGET_NOT_FOUND", "TARGET_AMBIGUOUS", "TARGET_CHANGED"].includes(patch.reason_code) ? "conflict" : "failed";
+      }
+      const result = await executeApprovedNoteWrite(ctx, options.ipc, {
+        ...args, content: text, mode: "create", confirmed_at: clock().toISOString(),
+      }, {
+        workspace_root: workspaceRoot(workspace, options.cwd), workspace_visibility: workspace.visibility,
+        forbidden_workspace_ids: config.workspaces.filter(w => w.visibility.startsWith("blog-public")).map(w => w.id),
+        still_enabled: enabled, now: clock,
+        audit: entry => activeAudit.record(ctx, "note.write", { scope, rel_path: entry.rel_path },
+          decisionOf(entry.allowed, policyReason(entry.reason_code))),
+      });
+      return result.status === "success" ? "saved" : "failed";
+    },
+  });
   const profileJobs = new Set<Promise<unknown>>();
 
   function trackProfileJob(job: Promise<unknown>): void {

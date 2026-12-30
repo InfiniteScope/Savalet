@@ -12364,6 +12364,24 @@ select:disabled { opacity: .6; cursor: not-allowed; }
 .sv-phone-library summary { color: var(--accent-teal); }
 .sv-phone-folders { max-height: 170px; width: 100%; overflow-y: auto; padding: 4px; }
 .sv-phone-folders input { flex-shrink: 0; }
+.sv-phone-permissions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
+  gap: 10px;
+  padding-block: 8px;
+}
+.sv-phone-permissions label { align-items: flex-start; }
+.sv-phone-permissions input { margin-block-start: 3px; flex-shrink: 0; }
+.sv-phone-permissions .v2-setting-desc { display: block; margin-block-start: 4px; }
+.sv-phone-review summary { color: var(--accent-teal); }
+.sv-phone-review article { min-width: 0; padding-block-start: 12px; border-top: 1px solid var(--line-subtle); }
+.sv-phone-review p {
+  padding: 10px;
+  border: 1px solid var(--line-subtle);
+  border-radius: 8px;
+  font-family: var(--font-mono);
+  line-height: 1.6;
+}
 .sv-phone bdi { overflow-wrap: anywhere; }
 .sv-phone-qr {
   display: block;

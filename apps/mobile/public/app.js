@@ -1,5 +1,9 @@
 import { t, locale } from "./i18n.js";
 import { renderMarkdown, copyButton } from "./markdown.js";
+import { toolEvent, toolTrace, updateMode } from "./agent.js";
+import { profilePanel } from "./profile.js";
+import { transferPanel } from "./transfer.js";
+import { capturePanel } from "./capture.js";
 import { knowledgePanel } from "./knowledge.js";
 import { applyPage, canSend, chatBody, chatThread, confirmPeer, DEFAULT_RELAY, forget, invitation, matches, readOffline,
   MAX_MESSAGE, MAX_TEXT, noteFrom, openLibrary, PAGE_SIZE, paired, prepare, recordTransport, saveReply, transact } from "./library.js";
@@ -19,7 +23,21 @@ let mode, activeId, targetPeer, selected, shellStatus = "checking";
 let ordered;
 let chatPeer, threadId, sending, lastShown, unsaved, chatError = "";
 let attachment, lastThinking;
+let useAgent = false;
+const profile = profilePanel({ state: () => state, request, native, notify,
+  connect: () => !native || state.peer ? navigate("sync") : openSheet("pair") });
+let profilePeer;
+$("open-profile").hidden = !native;
+$("open-profile").setAttribute("aria-label", locale === "en" ? "Profile" : "用户画像");
+$("open-profile").onclick = () => { if (state && !busy) profile.open(); };
+const transfer = transferPanel({ state: () => state, request, native, commit, render, notify });
+const capture = capturePanel({
+  request, native, canOpen: () => !!state && !busy && !document.querySelector("dialog[open]"),
+  compose: text => { openSheet("compose"); $("text").value = text; updateLength(); },
+  filter: value => { $("query").value = value; renderList(); },
+});
 const knowledge = knowledgePanel({
+  onReader: transfer.onReader,
   native, state: () => state, request, commit, render, icon, element,
   getText: (peer, item) => readOffline(db, peer, item),
   canAttach: () => !sending && !unsaved && !!state.peer?.chat && !!state.peer.capabilities?.stream,
@@ -123,6 +141,7 @@ function row(note) {
 function renderList() {
   const query = $("query").value.trim();
   const found = list().filter(note => (tab === "library" || note.starred) && (!query || matches(note, query)));
+  capture.interests(list(), query, tab === "library");
   $("notes").replaceChildren(...found.slice(0, limit).map(row));
   $("count").textContent = found.length === 1 ? t("singleNote") : t("count", found.length);
   $("load-more").hidden = found.length <= limit;
@@ -167,6 +186,7 @@ function alignChat() {
   if (!changed && (!threadId || state.chats.some(item => item.id === threadId))) return;
   chatPeer = peer;
   sending = lastShown = unsaved = attachment = lastThinking = undefined;
+  useAgent = false;
   threadId = changed ? state.chats[0]?.id : undefined;
   $("message").value = chatError = "";
   $("history").replaceChildren();
@@ -196,7 +216,7 @@ function updateComposer() {
   $("chat-source").hidden = !attachment;
   $("chat-source").disabled = !!sending || !!unsaved;
   $("chat-source").querySelector("span").textContent = attachment?.label ?? "";
-  $("chat-target").textContent = t(attachment ? "chatWithSource" : "chatTo", state.peer?.chatTarget);
+  updateMode(state.peer, useAgent, !!sending || !!unsaved, !!attachment);
   const status = $("chat-status");
   const long = message.length > MAX_MESSAGE;
   status.hidden = (!sending || !!sending.text && !sending.stopping) && !chatError && !long;
@@ -223,6 +243,7 @@ function bubble(message) {
     return line;
   }
   if (message === lastThinking?.message) line.append(thought(lastThinking.text));
+  toolTrace(line, message.tools);
   const answer = element("div");
   answer.dir = "auto";
   renderMarkdown(answer, content);
@@ -263,8 +284,18 @@ function streamEvent(detail) {
   if (typeof event?.text !== "string") return;
   if (event.type === "text") turn.text += event.text;
   else if (event.type === "thinking") turn.thinking += event.text;
-  else if (event.type === "status" && ["retrieving", "generating"].includes(event.text)) turn.status = event.text;
+  else if (event.type === "status" && ["retrieving", "generating", "retrying_tools"].includes(event.text)) {
+    turn.status = event.text;
+    if (event.text === "retrying_tools") turn.reset = true;
+  }
+  else if (event.type === "tool" && turn.agent) toolEvent(turn, event.text);
   else return;
+  if (turn.reset) {
+    turn.text = "";
+    turn.drawn = 0;
+    turn.delta?.replaceChildren();
+    turn.reset = false;
+  }
   if (turn.frame) return;
   // Coalesce bursts before parsing Markdown; the completed reply is authoritative.
   turn.frame = setTimeout(() => {
@@ -303,6 +334,7 @@ function showProgress(turn) {
     section.append(bubble({ role: "user", content: turn.message }), reasoning, delta);
     log.append(section);
   }
+  toolTrace(turn.live, turn.tools, turn.delta);
   if (turn.thinking) {
     const box = turn.reasoning.lastChild;
     const follow = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
@@ -361,6 +393,7 @@ function switchChat(next) {
   }
   notify();
   threadId = next;
+  useAgent = false;
   unsaved = attachment = lastThinking = undefined;
   $("message").value = chatError = "";
   renderChat();
@@ -370,6 +403,13 @@ function switchChat(next) {
 $("history").onchange = () => switchChat($("history").value || undefined);
 $("new-chat").onclick = () => switchChat();
 $("chat-attach").onclick = () => navigate("knowledge");
+$("agent-toggle").onclick = () => {
+  if (sending || unsaved) return;
+  if (!useAgent && !state.peer?.capabilities?.agent) { notify(t("agent_disabled"), true); return; }
+  useAgent = !useAgent;
+  chatError = "";
+  updateComposer();
+};
 $("chat-source").onclick = () => { attachment = undefined; updateComposer(); };
 $("chat-stop").onclick = async () => {
   const turn = sending;
@@ -412,6 +452,10 @@ $("chat-form").onsubmit = async event => {
     if (turn !== sending) return;
     const body = chatBody(current, peer, id, length, turn.message);
     turn.streaming = !!peer.capabilities?.stream && native && !unsaved;
+    if (useAgent && !unsaved) {
+      if (!turn.streaming || !current.peer.capabilities?.agent) throw Error("agent_disabled");
+      body.agent = turn.agent = true;
+    }
     if (attachment && !unsaved) {
       if (!turn.streaming || (attachment.scope.workspaceId && current.peer.workspaces &&
         !current.peer.workspaces.includes(attachment.scope.workspaceId))) throw Error("knowledge_changed");
@@ -427,11 +471,12 @@ $("chat-form").onsubmit = async event => {
     unsaved = { id, length, reply };
     updateComposer();
     await commit(latest => {
-      saveReply(latest, peer, id, length, body.message, reply?.text, reply?.sources);
+      saveReply(latest, peer, id, length, body.message, reply?.text, reply?.sources, reply?.tools);
       recordTransport(latest, reply);
     });
     if (turn !== sending) return;
     unsaved = attachment = undefined;
+    useAgent = false;
     lastThinking = turn.thinking ? { message: state.chats[0].messages.at(-1), text: turn.thinking } : undefined;
     threadId = id;
     $("message").value = "";
@@ -441,6 +486,10 @@ $("chat-form").onsubmit = async event => {
     if (error.message !== "storage") unsaved = undefined;
     if (error.message === "cancelled") {
       notify(t("stopped"));
+    } else if (error.message === "agent_disabled") {
+      // Keep the requested mode for a retry. Only the user can choose to
+      // switch a failed tool task to an ordinary chat message.
+      chatError = t(error.message);
     } else if (error.message === "knowledge_disabled" || error.message === "knowledge_changed") {
       chatError = t(error.message);
       try { await knowledge.invalidate(error.message, attachment?.scope.workspaceId); }
@@ -464,6 +513,12 @@ $("chat-form").onsubmit = async event => {
 };
 
 function render(readingPosition) {
+  if (profilePeer !== state.peer?.token) {
+    profile.reset();
+    profilePeer = state.peer?.token;
+    $("receipts").replaceChildren();
+  }
+  transfer.sync();
   connection();
   ordered = undefined;
   alignChat();
@@ -533,6 +588,7 @@ async function refresh() {
     }
     $("reload").hidden = true;
     render();
+    if (firstOpen) setTimeout(capture.check, 0);
     if (firstOpen && state.offline.length) void knowledge.verify();
   } catch {
     $("reload").hidden = false;
@@ -606,6 +662,7 @@ window.addEventListener("beforeunload", event => {
   if (dirty() || $("message").value || sending) { event.preventDefault(); event.returnValue = true; }
 });
 function closeSheet() {
+  if (mode === "compose") capture.close();
   sheet.close();
   $("text").value = $("code").value = $("content").textContent = "";
   $("trust-relay").checked = false;
@@ -625,7 +682,7 @@ function updateLength() {
   $("length").textContent = $("text").value.length + " / " + MAX_TEXT;
   $("confirm").disabled = !$("text").value.trim() || $("text").value.length > MAX_TEXT;
 }
-$("text").oninput = updateLength;
+$("text").oninput = () => { updateLength(); capture.inspect($("text").value); };
 function setReaderAction() {
   $("confirm").textContent = t(state.notes.get(activeId)?.starred ? "unmark" : "favorite");
 }
@@ -681,6 +738,8 @@ function openSheet(next, id) {
   if (mode === "reader") {
     const note = state.notes.get(id);
     $("meta").textContent = source(note) + " · " + stamp(note.createdAt);
+    $("note-upload").hidden = !native || !note.local;
+    $("note-upload").onclick = () => { closeSheet(); transfer.fromNote(note); };
     $("content").textContent = note.text;
     setReaderAction();
   }

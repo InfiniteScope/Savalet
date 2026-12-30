@@ -1,5 +1,6 @@
 import { t, locale } from "./i18n.js";
 import { renderMarkdown } from "./markdown.js";
+import { pdfReader, pdfLabel } from "./pdf.js";
 import { authorizeWorkspaces, checkGrant, docKey, keepOffline, matches, MAX_OFFLINE_DOCUMENT,
   recordTransport, validDocument } from "./library.js";
 
@@ -9,11 +10,22 @@ const kb = bytes => Math.ceil(bytes / 1024);
 const locationOf = ({ workspaceId, docId }) => ({ workspaceId, docId });
 const validCursor = next => next == null || typeof next === "string";
 const accessIssue = code => code === "knowledge_disabled" || code === "knowledge_changed";
+const tr = (zh, en) => locale === "en" ? en : zh;
 
-export function knowledgePanel({ state, native, request, commit, getText, render, element, icon, attach, canAttach, connect }) {
+export function knowledgePanel({ state, native, request, commit, getText, render, element, icon, attach, canAttach, connect, onReader }) {
   let token, workspaces, scope, current, rows = [], cursor, q = "", active = false, offline = false;
   let pageSequence = 0, listSequence = 0, loading = false, status = "", failure = false;
   const dialog = $("doc");
+  let batch, lastBatch = "";
+  const refreshFailed = new Set();
+  const updateCopies = element("button", "", "link");
+  updateCopies.id = "kb-update-copies";
+  updateCopies.hidden = true;
+  $("kb-label").after(updateCopies);
+  const progress = element("p");
+  progress.id = "kb-update-progress";
+  progress.setAttribute("role", "status");
+  $("kb-status").before(progress);
   // An older desktop may allow chat without implementing the library endpoint.
   // In this protocol, "knowledge" is the initial grant and can change later.
   const ready = () => native && !state().peer?.confirmRequired &&
@@ -22,7 +34,9 @@ export function knowledgePanel({ state, native, request, commit, getText, render
   const authorized = item => !state().peer?.workspaces || state().peer.workspaces.includes(item.workspaceId);
 
   function closeDocument() {
+    current?.pdf?.destroy();
     current = null;
+    onReader?.(null);
     dialog.close();
     $("doc-content").classList.remove("sv-md");
     for (const id of ["doc-content", "doc-title", "doc-path", "doc-info", "doc-status"]) $(id).replaceChildren();
@@ -36,6 +50,9 @@ export function knowledgePanel({ state, native, request, commit, getText, render
   }
 
   function reset() {
+    batch = undefined;
+    lastBatch = "";
+    refreshFailed.clear();
     token = state().peer?.token;
     closeDocument();
     workspaces = scope = cursor = undefined;
@@ -106,8 +123,11 @@ export function knowledgePanel({ state, native, request, commit, getText, render
     text.append(element("strong", folder ? item.name : item.title));
     if (!folder) {
       const location = item.path !== item.title ? item.path : "";
-      const hint = !item.readable ? t("notIndexed") : offline ? t("savedDate", when.format(new Date(item.savedAt)))
+      const hint = !offline && item.pdf ? pdfLabel(item) : !item.readable ? t("notIndexed") : offline ? t("savedDate", when.format(new Date(item.savedAt)))
         : saved(item) ? t("kept") : "";
+      if (offline && refreshFailed.has(docKey(item))) {
+        text.append(element("small", tr("更新失败，已保留原副本", "Update failed. Previous copy kept."), "error"));
+      }
       if (hint || location) text.append(element("small", [hint, location].filter(Boolean).join(" · ")));
       if (item.excerpt) text.append(element("span", item.excerpt, "excerpt"));
     }
@@ -139,6 +159,7 @@ export function knowledgePanel({ state, native, request, commit, getText, render
     $("kb-query").setAttribute("aria-label", $("kb-query").placeholder);
     $("kb-local").setAttribute("aria-pressed", String(offline));
     $("kb-local").textContent = t("localCopies", state().offline.length);
+    drawUpdate();
     const folders = !scope && !q && !offline;
     const files = offline ? state().offline.filter(item => !q || matches({ text: item.title + "\n" + item.path }, q))
       : folders ? workspaces ?? [] : rows;
@@ -250,6 +271,8 @@ export function knowledgePanel({ state, native, request, commit, getText, render
     $("doc-status").classList.toggle("error", error);
     $("doc-status").textContent = message;
     $("doc-info").textContent = copy ? t("copySize", kb(copy.bytes), when.format(new Date(copy.savedAt))) : t("offlineLimit");
+    current.pdf?.update(item, busy);
+    onReader?.(current.pdf ? null : { item, busy, loaded, next, text: current.text, local: current.local, close: closeDocument });
   }
 
   function pageResult(item, page, version) {
@@ -288,12 +311,25 @@ export function knowledgePanel({ state, native, request, commit, getText, render
         const page = await call({ op: "read", ...locationOf(item), version: item.version, ...(next && { cursor: next }) });
         if (view !== current) return;
         pageResult(item, page, item.version);
+        if (!view.pdf && !next) view.item = page.item;
         if (next && next === page.next) throw Error("protocol");
+        // Chat citations contain stable IDs, not live reader capabilities.
+        // Recover the PDF switch from the revalidated metadata on first read.
+        if (!view.pdf && page.item.pdf) {
+          view.item = page.item;
+          installPdf(view);
+        }
         paint(view, (view.text ?? "") + page.text);
         view.next = page.next;
       }
       view.loaded = true;
     }, "fetching");
+  }
+
+  function installPdf(view) {
+    view.pdf = pdfReader(dialog, view.item, call, () => {
+      if (current === view && !view.loaded && view.item.readable) void moreText();
+    });
   }
 
   async function openDocument(item, local = false) {
@@ -302,17 +338,28 @@ export function knowledgePanel({ state, native, request, commit, getText, render
     $("doc-content").replaceChildren();
     dialog.showModal();
     $("doc-body").scrollTop = 0;
+    if (!local && item.pdf) {
+      installPdf(current);
+      reader();
+      if (item.pdf === "ready") return current.pdf.open();
+    }
     if (!item.readable) return reader(t("notIndexed"), true);
     await moreText();
   }
 
-  $("doc-save").onclick = () => work(async view => {
-    const original = saved(view.item);
-    const base = { op: "read", ...locationOf(view.item), download: true };
-    const first = await call({ ...base, ...(original ? { ifVersion: original.version } : { version: view.item.version }) });
-    if (view !== current) return;
-    if (first.unchanged === true && original) return t("upToDate");
-    pageResult(view.item, first, !original && view.item.version);
+  // Single and bulk updates share the version handshake. Commit only a whole
+  // document, checking the current device grant and previous copy atomically.
+  async function download(item, original, peer, guard) {
+    guard();
+    checkGrant(state().peer, peer, item.workspaceId);
+    const base = { op: "read", ...locationOf(item), download: true };
+    const first = await call({ ...base, ...(original ? { ifVersion: original.version } : { version: item.version }) });
+    guard();
+    pageResult(item, first, original ? undefined : item.version);
+    if (first.unchanged === true) {
+      if (!original || first.item.version !== original.version || first.next || first.text) throw Error("protocol");
+      return;
+    }
     const parts = [];
     const encoder = new TextEncoder();
     const seen = new Set();
@@ -325,20 +372,109 @@ export function knowledgePanel({ state, native, request, commit, getText, render
       if (seen.has(page.next) || !page.text) throw Error("protocol");
       seen.add(page.next);
       page = await call({ ...base, version: first.item.version, cursor: page.next });
-      if (view !== current) return;
+      guard();
       pageResult(first.item, page, first.item.version);
     }
     const text = parts.join("");
-    await commit(latest => keepOffline(latest, view.peer, first.item, text, original?.version));
+    await commit(latest => {
+      guard();
+      keepOffline(latest, peer, first.item, text, original?.version);
+    });
     rows = rows.map(item => docKey(item) === docKey(first.item) && item.version !== first.item.version
       ? first.item : item);
+    return { item: first.item, text };
+  }
+
+  $("doc-save").onclick = () => work(async view => {
+    const original = saved(view.item);
+    const result = await download(view.item, original, view.peer, () => {
+      if (view !== current) throw Error("changed");
+    });
+    if (refreshFailed.delete(docKey(view.item))) lastBatch = "";
     draw();
+    if (!result) return t("upToDate");
     if (view !== current) return;
-    view.item = first.item;
+    view.item = result.item;
     view.next = undefined;
-    paint(view, text);
+    paint(view, result.text);
     return t(original ? "offlineUpdated" : "kept");
   }, "savingCopy");
+
+  function drawUpdate() {
+    updateCopies.hidden = !offline || (!batch && !state().offline.length);
+    updateCopies.textContent = batch ? t("cancel") : tr("更新已存正文", "Refresh all copies");
+    updateCopies.disabled = !!batch?.stop;
+    progress.hidden = !offline || (!batch && !lastBatch);
+    progress.classList.toggle("error", !batch && refreshFailed.size > 0);
+    progress.textContent = batch
+      ? (batch.stop ? tr("正在取消", "Stopping") : tr("正在检查", "Checking")) + " · " + batch.done + " / " + batch.total
+      : lastBatch;
+  }
+
+  updateCopies.onclick = async () => {
+    if (batch) {
+      batch.stop = true;
+      return drawUpdate();
+    }
+    if (!ready() || !offline || !state().offline.length) return;
+    const copies = [...state().offline];
+    const peer = state().peer;
+    const job = batch = { done: 0, total: copies.length, stop: false };
+    const ensureActive = () => {
+      if (job !== batch || job.stop) throw Error("changed");
+      checkGrant(state().peer, peer);
+    };
+    let updated = 0, unchanged = 0, failed = 0, reason = "";
+    refreshFailed.clear();
+    drawUpdate();
+    // One document at a time, one outstanding page per document. No local
+    // text is read into memory when its remote version has not changed.
+    for (const copy of copies) {
+      if (job !== batch || job.stop || peer.token !== state().peer?.token) break;
+      try {
+        if (saved(copy)?.version !== copy.version) throw Error("changed");
+        const result = await download(copy, copy, peer, ensureActive);
+        if (job !== batch) return;
+        if (!result) unchanged++;
+        else {
+          updated++;
+          if (current?.local && !current.busy && docKey(current.item) === docKey(copy) &&
+              current.item.version === copy.version) {
+            current.item = result.item;
+            paint(current, result.text);
+            reader(t("offlineUpdated"));
+          }
+        }
+      } catch (error) {
+        if (job !== batch) return;
+        if (job.stop) break;
+        failed++;
+        if (saved(copy)) refreshFailed.add(docKey(copy));
+        reason ||= t(error.message);
+        // A network outage, expired grant or daemon limit affects the rest
+        // of the queue. Keep remaining copies intact for an explicit retry.
+        if (["offlineFail", "expired", "unavailable", "busy", "knowledge_disabled", "storage",
+          "relay_unavailable", "directUnavailable", "legacyUnavailable"].includes(error.message)) {
+          job.done++;
+          break;
+        }
+      }
+      job.done++;
+      drawUpdate();
+    }
+    if (job !== batch) return;
+    batch = undefined;
+    const skipped = job.total - job.done;
+    lastBatch = [
+      job.stop && tr("已取消", "Cancelled"),
+      tr("已更新 " + updated, updated + " updated"),
+      tr("无变化 " + unchanged, unchanged + " unchanged"),
+      failed && tr("失败 " + failed, failed + " failed"),
+      skipped && tr("未检查 " + skipped, skipped + " not checked"),
+      reason,
+    ].filter(Boolean).join(" · ");
+    draw();
+  };
 
   $("doc-remove").onclick = () => {
     if (!current || current.busy || !window.confirm(t("confirmRemove"))) return;
@@ -347,6 +483,8 @@ export function knowledgePanel({ state, native, request, commit, getText, render
         checkGrant(latest.peer, view.peer);
         latest.offline = latest.offline.filter(item => docKey(item) !== docKey(view.item));
       });
+      refreshFailed.delete(docKey(view.item));
+      lastBatch = "";
       if (view === current) closeDocument();
       draw();
     }, "saving");

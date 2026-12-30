@@ -7,6 +7,10 @@ $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 $build = Join-Path $root 'artifacts/build/android'
 $env:TEMP = $env:TMP = $env:TMPDIR = Join-Path $root 'artifacts/tmp'
 $env:GRADLE_USER_HOME = "$build/g"
+# Tauri also builds the Kotlin code bundled inside the Cargo registry.
+# Keep generated files on the same volume as the Android project.
+$env:CARGO_HOME = "$build/c"
+if (Test-Path -LiteralPath "$build/r/settings.toml") { $env:RUSTUP_HOME = "$build/r" }
 $env:ANDROID_USER_HOME = "$build/u"
 $env:CARGO_TARGET_DIR = "$build/t"
 $env:JAVA_TOOL_OPTIONS = "-Djava.io.tmpdir=""$env:TEMP"" -Duser.home=""$build/u"" -Dkotlin.project.persistent.dir=""$build/kt"""
@@ -46,6 +50,17 @@ if (!$xml.Contains('android:allowBackup=')) {
   $xml = $xml.Replace('<application', '<application android:allowBackup="false" android:fullBackupContent="false"')
 }
 if (!$xml.Contains('android:allowBackup="false"')) { throw 'Android backups must be disabled' }
+if (!$xml.Contains('android.intent.action.SEND')) {
+  $filter = @'
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+'@
+  $xml = $xml.Replace('        </activity>', "$filter`n        </activity>")
+}
+if (!$xml.Contains('android.intent.action.SEND')) { throw 'Cannot register text sharing' }
 $xml.TrimEnd() | Set-Content -Encoding utf8NoBOM -LiteralPath $manifest
 $gradle = "$app/build.gradle.kts"
 $settings = (Get-Content -Raw -LiteralPath $gradle).Replace('Sdk = 37','Sdk = 36')

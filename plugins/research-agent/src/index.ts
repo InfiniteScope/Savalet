@@ -6,7 +6,7 @@ import type {
 import { effectiveVisibleScopes, redactText, type PluginToolDefinition, type SavaletPlugin } from "@savalet/plugin-host";
 import { prepareNotePatch, type NotePatchArgs, type NotePatchWorkspace } from "./note-patch.ts";
 
-export { executeApprovedNotePatch } from "./note-patch.ts";
+export { executeApprovedNotePatch, executeApprovedMobileRevision } from "./note-patch.ts";
 export type { NotePatchArgs, NotePatchParams, NotePatchResult, NotePatchWorkspace } from "./note-patch.ts";
 
 export const RESEARCH_AGENT_PLUGIN_ID = "research-agent";

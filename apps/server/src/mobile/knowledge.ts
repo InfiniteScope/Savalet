@@ -1,22 +1,30 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { IpcClientError, type Evidence, type FileRecord, type SavaletdClient } from "@savalet/contracts";
-import type { WorkspaceConfig } from "../config.ts";
+import type { DocumentParserConfig, WorkspaceConfig } from "../config.ts";
+import type { PdfPage } from "../pdf-reader.ts";
 import { isPreviewSensitiveFile } from "../local-directory.ts";
 import { workspaceActivity } from "../workspace-activity.ts";
 import { PeerError } from "./library.ts";
 
-type Workspace = { id: string; name: string };
+type Workspace = { id: string; name: string; writable?: boolean };
 type Target = Workspace & { workspace: WorkspaceConfig };
 type Item = {
   workspaceId: string; docId: string; title: string; path: string;
   version: string; readable: boolean; excerpt?: string;
+  pdf?: "ready" | "disabled" | "too_large";
+};
+type OriginalPage = Pick<Item, "workspaceId" | "docId" | "version"> & {
+  page: number; pageCount: number; image: NonNullable<PdfPage["image"]>;
+  captions: { figure: string; text: string }[]; mentions: { page: number; text: string }[];
 };
 export type KnowledgeResult =
   | { workspaces: Workspace[] }
   | { items: Item[]; next?: string }
+  | { pdf: OriginalPage }
   | { item: Item; text: string; next?: string; unchanged?: boolean };
 export type MobileKnowledge = {
   workspaces(): Workspace[];
+  resolveWorkspace?(id: string): WorkspaceConfig | undefined;
   query(ids: string[], body: unknown, signal?: AbortSignal): Promise<KnowledgeResult>;
 };
 
@@ -40,6 +48,17 @@ function validate(body: unknown) {
   check(body && typeof body === "object" && !Array.isArray(body));
   const row = body as Record<string, unknown>;
   const { op, workspaceId, docId, version, ifVersion, q, cursor, download } = row;
+  if (op === "pdf") {
+    check(safeKey(workspaceId) && safeKey(docId) && safeKey(version));
+    const { page, figure } = row;
+    check(Object.keys(row).every(key => ["op", "workspaceId", "docId", "version", "page", "figure"].includes(key)));
+    if (typeof figure === "string") {
+      check(page === undefined && figure.length <= 32 && /^[a-z]?\d+(?:[.-]\d+)*[a-z]?$/i.test(figure));
+      return { op, workspaceId, docId, version, selector: { figure } } as const;
+    }
+    check(figure === undefined && typeof page === "number" && Number.isSafeInteger(page) && page > 0);
+    return { op, workspaceId, docId, version, selector: { page } } as const;
+  }
   check(op === "list" || op === "files" || op === "search" || op === "read");
   const keys = op === "list" ? ["op"] : ["op", "workspaceId", "cursor"];
   if (op === "read") keys.push("docId", "version", "ifVersion", "download");
@@ -73,12 +92,17 @@ function safePath(path: unknown): path is string {
       !!part && !part.startsWith(".") && !isPreviewSensitiveFile(part) &&
       !/^(?:id_(?:rsa|ed25519|ecdsa)|credentials|node_modules)$/i.test(part));
 }
-function metadata(target: Target, file: FileRecord): Item | undefined {
+function metadata(target: Target, file: FileRecord, config?: DocumentParserConfig): Item | undefined {
   if (file.workspace_id !== target.workspace.id || file.visibility !== target.workspace.visibility ||
       !safePath(file.rel_path) || !safeKey(file.doc_id) || file.index_state === "deleted") return;
   const readable = file.index_state === "indexed" && safeKey(file.content_hash);
+  const pdf = file.mime === "application/pdf" && /\.pdf$/i.test(file.rel_path) && safeKey(file.content_hash)
+    ? !config || config.provider === "disabled" ? "disabled"
+      : file.size_bytes > Math.min(16, Math.max(4, config.max_file_mb)) * 1024 * 1024 ? "too_large" : "ready"
+    : undefined;
   return { workspaceId: target.id, docId: file.doc_id, path: file.rel_path,
-    title: file.rel_path.split("/").at(-1)!, readable, version: readable ? file.content_hash : "catalog-only" };
+    title: file.rel_path.split("/").at(-1)!, readable, version: readable || pdf ? file.content_hash : "catalog-only",
+    ...(pdf ? { pdf } : {}) };
 }
 function validEvidence(target: Target, e: Evidence) {
   return !!e && ["article", "code", "note"].includes(e.source_type) &&
@@ -101,9 +125,12 @@ async function batches<T, R>(rows: T[], task: (row: T) => Promise<R>) {
 // All authority comes from current owner registrations and the pairing grant.
 export function createMobileKnowledge(
   ipc: SavaletdClient, registered: () => readonly WorkspaceConfig[], epoch: () => number,
+  parser?: () => DocumentParserConfig,
 ): MobileKnowledge {
   const handles = new WeakMap<WorkspaceConfig, { fingerprint: string; id: string }>();
   const secret = randomBytes(32);
+  const pdfConfig = () => ipc.readOriginal ? parser?.() : undefined;
+  let rendering = false;
 
   function targets(): Target[] {
     const rows: Target[] = [];
@@ -121,6 +148,9 @@ export function createMobileKnowledge(
     }
     return rows;
   }
+
+  const display = ({ id, name, workspace }: Target): Workspace =>
+    ({ id, name, ...(workspace.allow_owner_write === true ? { writable: true } : {}) });
 
   // Signed offsets avoid retaining page bodies, paths or queries in a cursor cache.
   function pagination(binding: unknown, cursor?: string) {
@@ -167,7 +197,7 @@ export function createMobileKnowledge(
     }
     const allowed = await authorized();
     if (!allowed.length) throw changed();
-    if (request.op === "list") return { workspaces: allowed.map(({ id, name }) => ({ id, name })) };
+    if (request.op === "list") return { workspaces: allowed.map(display) };
 
     // index.slice validates file bytes and path against the current daemon registry.
     // Recheck membership after the slice: exclusion can race a successful read.
@@ -184,7 +214,7 @@ export function createMobileKnowledge(
       }, signal);
       guard();
       const file = files.find(f => f.doc_id === docId && f.rel_path === e.locator.path);
-      const item = file && metadata(target, file);
+      const item = file && metadata(target, file, pdfConfig());
       if (!item?.readable) throw unavailable();
       if (item.version !== e.content_version) throw conflict();
       return { result, item };
@@ -193,14 +223,54 @@ export function createMobileKnowledge(
     const first = allowed[0]!;
     let response: KnowledgeResult;
     try {
-      if (request.op === "files") {
+      if (request.op === "pdf") {
+        const config = pdfConfig();
+        if (!ipc.readOriginal || !config || config.provider === "disabled") throw new PeerError(403, "pdf_disabled");
+        if (rendering) throw new PeerError(429, "busy");
+        rendering = true;
+        try {
+          // Only the desktop daemon ever sees paths or opens the PDF. Verify
+          // the same bytes and registration again after the worker returns.
+          const params = { ...scope(first), doc_id: request.docId };
+          const original = await ipc.readOriginal(params, signal);
+          guard();
+          const item = metadata(first, original.file, config);
+          if (!item?.pdf || item.docId !== request.docId || !original.bytes_base64) throw unavailable();
+          if (item.version !== request.version) throw conflict();
+          if (item.pdf !== "ready") throw new PeerError(413, "pdf_too_large");
+          const bytes = Buffer.from(original.bytes_base64, "base64");
+          if (bytes.length !== original.file.size_bytes) throw unavailable();
+          const { inspectPdfPage } = await import("../pdf-reader.ts");
+          guard();
+          const view = await inspectPdfPage(bytes, { ...config, timeout_ms: Math.min(config.timeout_ms, 10500) },
+            request.selector, { mobile: true, signal }).catch(error => {
+            guard();
+            throw new PeerError(422, error instanceof RangeError ? "pdf_location" : "pdf_unavailable");
+          });
+          guard();
+          if (!view.image || view.image.data.length > 850000) throw new PeerError(422, "pdf_unavailable");
+          const verifiedOriginal = await ipc.readOriginal({ ...params, verify_hash: item.version }, signal);
+          const fresh = metadata(first, verifiedOriginal.file, pdfConfig());
+          if (fresh?.pdf !== "ready" || fresh.docId !== item.docId || fresh.path !== item.path ||
+              fresh.version !== item.version || verifiedOriginal.bytes_base64 !== null) throw conflict();
+          const clip = (s: string) => s.slice(0, 500).replace(/[\ud800-\udbff]$/, "");
+          response = { pdf: {
+            workspaceId: item.workspaceId, docId: item.docId, version: item.version,
+            page: view.page, pageCount: view.page_count, image: view.image,
+            captions: view.paragraphs.flatMap(p => p.figure ? [{ figure: p.figure, text: clip(p.text) }] : []).slice(0, 8),
+            mentions: view.mentions.slice(0, 6).map(p => ({ page: p.page, text: clip(p.text) })),
+          } };
+        } finally {
+          rendering = false;
+        }
+      } else if (request.op === "files") {
         const page = pagination(["files", first.id], request.cursor);
         const { files, total } = await ipc.listCatalog({
           ...scope(first), limit: FILES, offset: page.offset,
         }, signal);
         const visible = await batches(files.slice(0, FILES), async file => {
           guard();
-          const item = metadata(first, file);
+          const item = metadata(first, file, pdfConfig());
           if (!item) return;
           const path = await ipc.checkPath({ ...scope(first), op: "read", rel_path: item.path });
           return path.allowed && path.resolved_rel_path === item.path ? item : undefined;
@@ -292,7 +362,7 @@ export function createMobileKnowledge(
       if (error instanceof PeerError) throw error;
       guard();
       if (offline(error)) throw retry();
-      if (request.op === "read" || request.op === "search" && request.document) throw unavailable();
+      if (request.op === "pdf" || request.op === "read" || request.op === "search" && request.document) throw unavailable();
       throw retry();
     }
     const after = await authorized();
@@ -300,5 +370,9 @@ export function createMobileKnowledge(
     return response;
   }
 
-  return { workspaces: () => targets().map(({ id, name }) => ({ id, name })), query };
+  return {
+    workspaces: () => targets().map(display),
+    resolveWorkspace: id => targets().find(t => t.id === id)?.workspace,
+    query,
+  };
 }

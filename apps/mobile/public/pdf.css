@@ -1,0 +1,41 @@
+#doc.pdf-open > :is(#doc-body, #doc-info, #doc-status, .actions) { display: none; }
+.pdf-tabs, .pdf-controls, .pdf-notice {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 4px 8px;
+  color: var(--muted);
+  font-size: .88rem;
+  font-variant-numeric: tabular-nums;
+}
+.pdf-tabs { justify-content: flex-start; padding-top: 0; }
+.pdf-tabs button, .pdf-controls button, .pdf-notice button {
+  min-width: 40px;
+  min-height: 44px;
+  padding: 6px;
+  border-radius: 12px;
+}
+.pdf-tabs button[aria-pressed=true], .pdf-controls button[type=submit] {
+  color: var(--accent);
+  background: var(--wash);
+}
+.pdf-tabs button:nth-child(3) { margin-left: auto; }
+.pdf-tabs button:nth-child(3), .pdf-tabs button:last-child,
+.pdf-controls button:first-child, .pdf-controls button:nth-child(5) { font: 1.4rem/1 system-ui; }
+.pdf-panel { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.pdf-viewport { overflow: auto; flex: 1; background: var(--bg); overscroll-behavior: contain; }
+.pdf-viewport canvas { width: 100%; display: block; }
+.pdf-viewport canvas[data-zoom="2"] { width: 200%; }
+.pdf-viewport canvas[data-zoom="3"] { width: 300%; }
+.pdf-viewport canvas[data-zoom="4"] { width: 400%; }
+.pdf-context { max-height: 30%; overflow: auto; padding-inline: var(--gutter); font-size: .9rem; }
+.pdf-context summary { padding-block: 10px; color: var(--accent); cursor: pointer; }
+.pdf-context button { display: block; width: 100%; text-align: left; overflow-wrap: anywhere; padding-inline: 0; font-weight: 400; }
+.pdf-notice button { flex: none; color: var(--accent); }
+.pdf-controls { border-top: 1px solid var(--line); padding-bottom: calc(6px + var(--bottom)); }
+.pdf-controls span { white-space: nowrap; }
+.pdf-controls input { min-width: 40px; flex: 0 1 86px; text-align: center; font-size: 1rem; background: var(--bg); padding: 8px 2px; border-radius: 10px; }
+@media (max-width: 355px) {
+  .pdf-tabs, .pdf-controls { gap: 0; padding-inline: 3px; font-size: .82rem; flex-wrap: wrap; }
+}

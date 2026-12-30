@@ -1,5 +1,8 @@
 package site.infinitescope.savalet.alpha
 
+import android.content.Intent
+import java.util.UUID
+import org.json.JSONObject
 import android.os.Bundle
 import android.net.Uri
 import android.view.View
@@ -13,6 +16,35 @@ import androidx.core.view.WindowInsetsCompat
 class MainActivity : TauriActivity() {
     internal val scanner = PairScanner(this)
     private var appView: WebView? = null
+
+    // Only explicit text shares. No file URIs, clipboard reads, link previews
+    // or persistence until the user has seen and saved the editable draft.
+    private val shares = ArrayDeque<JSONObject>()
+    internal fun nextShare(ack: String?): JSONObject {
+        if (ack != null && shares.firstOrNull()?.optString("id") == ack) shares.removeFirst()
+        return shares.firstOrNull() ?: JSONObject()
+    }
+    private fun receiveShare(incoming: Intent?) {
+        if (incoming?.action != Intent.ACTION_SEND || incoming.type != "text/plain") return
+        val share = runCatching {
+            val text = incoming.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+            if (text.isEmpty()) return
+            JSONObject().put("id", UUID.randomUUID().toString())
+                .put("text", text.take(16000)).put("truncated", text.length > 16000)
+                .put("subject", incoming.getStringExtra(Intent.EXTRA_SUBJECT)?.take(256).orEmpty())
+        }.getOrNull() ?: return
+        if (shares.size < 8) shares.addLast(share)
+        val view = appView ?: return
+        val uri = Uri.parse(view.url ?: return)
+        if (uri.authority == "tauri.localhost" && (uri.scheme == "http" || uri.scheme == "https")) {
+            view.postWebMessage(WebMessage("savalet-share"), Uri.parse(uri.scheme + "://tauri.localhost"))
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        receiveShare(intent)
+    }
 
     override fun onWebViewCreate(webView: WebView) {
         super.onWebViewCreate(webView)
@@ -47,6 +79,7 @@ class MainActivity : TauriActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) receiveShare(intent)
         // WebView 133 reports zero CSS safe-area on 3-button navigation.
         // Inset the native parent once, then consume the insets so a newer
         // WebView doesn't reserve the same space again.

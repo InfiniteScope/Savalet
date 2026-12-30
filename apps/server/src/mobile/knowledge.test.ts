@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createMockSavaletdClient, IpcClientError, type Evidence, type FileRecord } from "@savalet/contracts";
-import type { WorkspaceConfig } from "../config.ts";
+import { normalizeAppConfig, type WorkspaceConfig } from "../config.ts";
+import { paper } from "../pdf-fixture.test-helper.ts";
 import { createMobileKnowledge } from "./knowledge.ts";
 
 function fixture(count = 1) {
@@ -24,16 +25,20 @@ function fixture(count = 1) {
   }));
   const ipc = createMockSavaletdClient({ files, evidences });
   let revision = 0;
-  const store = createMobileKnowledge(ipc, () => folders, () => revision);
+  const config = normalizeAppConfig({}).document_parser;
+  const store = createMobileKnowledge(ipc, () => folders, () => revision, () => config);
   const [a, b] = store.workspaces();
   const id = a!.id;
   const query = (body: object, signal?: AbortSignal) => store.query([id], body, signal);
-  return { store, files, folders, ipc, evidences, query, id, other: b!.id, bump() { revision++; } };
+  return { store, files, folders, ipc, evidences, query, id, config, other: b!.id, bump() { revision++; } };
 }
 
 test("phone grants bind a single registration even with shared visibility, never private metadata", async () => {
   const { store, folders, id, other, query } = fixture();
   assert.equal(store.workspaces().length, 2);
+  assert.deepEqual(await query({ op: "list" }), { workspaces: [{ id, name: "Research", writable: true }] });
+  assert.equal(store.resolveWorkspace!(id), folders[0]);
+  folders[0]!.allow_owner_write = false;
   assert.deepEqual(await query({ op: "list" }), { workspaces: [{ id, name: "Research" }] });
   assert.doesNotMatch(JSON.stringify(store.workspaces()), /owner|private|Users|one|two|public/);
   const coverage = await query({ op: "search", q: "Example" });
@@ -45,8 +50,97 @@ test("phone grants bind a single registration even with shared visibility, never
   await assert.rejects(query({ op: "files", workspaceId: other }), { status: 403 });
   await assert.rejects(query({ op: "read", workspaceId: id, docId: "d_500" }), { status: 404 });
   folders[0]!.path = "/different";
+  assert.equal(store.resolveWorkspace!(id), undefined);
   await assert.rejects(query({ op: "list" }), { message: "knowledge_changed" });
   assert.notEqual(store.workspaces()[0]!.id, id);
+});
+
+function pdfFixture() {
+  const result = fixture();
+  const { files, ipc, id, config } = result;
+  const bytes = paper();
+  const file = files[0]!;
+  Object.assign(file, { rel_path: "Research/Chart.pdf", index_state: "skipped", mime: "application/pdf", size_bytes: bytes.length });
+  // The hosted parser is never contacted by an original page request.
+  config.provider = "mineru-cloud";
+  const request = { op: "pdf", workspaceId: id, docId: file.doc_id, version: file.content_hash };
+  const reads: (string | undefined)[] = [];
+  ipc.readOriginal = async ({ doc_id, workspace_id, visible_scopes, path, verify_hash }) => {
+    assert.equal(path, undefined);
+    assert.equal(doc_id, file.doc_id);
+    assert.equal(workspace_id, "one");
+    assert.deepEqual(visible_scopes, ["owner-private"]);
+    reads.push(verify_hash);
+    return { file: { ...file }, bytes_base64: verify_hash ? null : bytes.toString("base64") };
+  };
+  return { ...result, file, request, reads };
+}
+
+test("unindexed PDFs support physical pages, vector figures and references with a bounded response", async () => {
+  const { id, query, request, reads, file } = pdfFixture();
+  const list = await query({ op: "files", workspaceId: id });
+  assert.ok("items" in list && list.items[0]?.pdf === "ready" && !list.items[0].readable);
+  assert.equal(list.items[0].version, request.version);
+  const result = await query({ ...request, figure: "4" });
+  assert.ok("pdf" in result);
+  assert.equal(result.pdf.page, 2);
+  assert.equal(result.pdf.pageCount, 4);
+  assert.deepEqual(result.pdf.captions, [{ figure: "4", text: "Figure 4: Green panel" }]);
+  assert.deepEqual(result.pdf.mentions.map(p => p.page), [1, 3]);
+  assert.deepEqual(reads, [undefined, file.content_hash]);
+  assert.ok(Buffer.byteLength(JSON.stringify(result)) < 1024 * 1024);
+  assert.equal(result.pdf.image.mime, "image/png");
+  assert.equal(Buffer.from(result.pdf.image.data, "base64").readUInt32BE(20), 1800);
+  const scan = await query({ ...request, page: 4 });
+  assert.ok("pdf" in scan && scan.pdf.image.data && scan.pdf.captions.length === 0);
+  await assert.rejects(query({ ...request, page: 5 }), { message: "pdf_location" });
+});
+
+test("PDF capability and selectors fail closed before rendering", async () => {
+  const { request, query, other, config, reads, file, id } = pdfFixture();
+  for (const extra of [{}, { page: 0 }, { page: 1.2 }, { page: 1, figure: "4" }, { figure: "../4" },
+    { page: 1, path: "other.pdf" }, { page: 1, version: undefined }]) {
+    await assert.rejects(query({ ...request, ...extra }), { status: 400 });
+  }
+  await assert.rejects(query({ ...request, page: 1, workspaceId: other }), { status: 403 });
+  config.provider = "disabled";
+  await assert.rejects(query({ ...request, page: 1 }), { message: "pdf_disabled" });
+  const list = await query({ op: "files", workspaceId: id });
+  assert.ok("items" in list && list.items[0]?.pdf === "disabled");
+  assert.equal(reads.length, 0);
+  config.provider = "mineru-cloud";
+  file.size_bytes = 17 * 1024 * 1024;
+  const large = await query({ op: "files", workspaceId: id });
+  assert.ok("items" in large && large.items[0]?.pdf === "too_large");
+  await assert.rejects(query({ ...request, page: 1 }), { status: 413 });
+  file.rel_path = ".hidden.pdf";
+  await assert.rejects(query({ ...request, page: 1 }), { status: 404 });
+});
+
+test("freshness, concurrent reads and revocation also apply to PDF requests", async () => {
+  const { query, ipc, request, file } = pdfFixture();
+  const body = { ...request, page: 1 };
+  await assert.rejects(query({ ...body, version: "old" }), { status: 409 });
+  const original = ipc.readOriginal!;
+  const started = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>();
+  const owner = new AbortController();
+  ipc.readOriginal = async params => {
+    started.resolve();
+    await held.promise;
+    return original(params);
+  };
+  const waiting = query(body, owner.signal);
+  await started.promise;
+  await assert.rejects(query(body), { status: 429 });
+  owner.abort();
+  held.resolve();
+  await assert.rejects(waiting, { message: "knowledge_changed" });
+  ipc.readOriginal = async params => {
+    if (params.verify_hash) file.content_hash = "new";
+    return original(params);
+  };
+  await assert.rejects(query(body), { message: "document_changed" });
 });
 
 test("files and search page by grant, omit hidden paths and never send the query for embedding", async () => {

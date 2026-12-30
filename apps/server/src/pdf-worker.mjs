@@ -273,16 +273,33 @@ function paragraphBox(spans, viewport) {
     height: bounded(bounded(bottom) - bounded(y)) };
 }
 
-async function renderWholePage(pdf, page) {
+async function renderWholePage(pdf, page, mobile = false) {
   const base = page.getViewport({ scale: 1 });
-  const viewport = page.getViewport({ scale: Math.min(3, 2200 / Math.max(base.width, base.height)) });
-  const surface = pdf.canvasFactory.create(Math.ceil(viewport.width), Math.ceil(viewport.height));
+  const maxSide = mobile ? 1800 : 2200;
+  const viewport = page.getViewport({ scale: Math.min(3, maxSide / Math.max(base.width, base.height)) });
+  const pixels = n => Math.min(maxSide, Math.ceil(n));
+  const surface = pdf.canvasFactory.create(pixels(viewport.width), pixels(viewport.height));
   try {
     await page.render({ canvas: surface.canvas, canvasContext: surface.context, viewport }).promise;
     const png = surface.canvas.toBuffer("image/png");
-    const jpeg = png.length > 5 * 1024 * 1024;
-    const buffer = jpeg ? surface.canvas.toBuffer("image/jpeg", 90) : png;
-    if (buffer.length > 5 * 1024 * 1024) throw new Error("PDF page too large");
+    // Keep vector text lossless where possible. The mobile peer frame is 1 MiB
+    // including base64 expansion, captions and the transport envelope.
+    const limit = mobile ? 620 * 1024 : 5 * 1024 * 1024;
+    const jpeg = png.length > limit;
+    let buffer = jpeg ? surface.canvas.toBuffer("image/jpeg", mobile ? 82 : 90) : png;
+    if (mobile && buffer.length > limit) {
+      const scale = Math.min(0.9, Math.sqrt(limit / buffer.length));
+      const w = Math.ceil(viewport.width * scale), h = Math.ceil(viewport.height * scale);
+      const smaller = pdf.canvasFactory.create(w, h);
+      try {
+        smaller.context.drawImage(surface.canvas, 0, 0, w, h);
+        buffer = smaller.canvas.toBuffer("image/jpeg", 68);
+        if (buffer.length > limit) buffer = smaller.canvas.toBuffer("image/jpeg", 42);
+      } finally {
+        pdf.canvasFactory.destroy(smaller);
+      }
+    }
+    if (buffer.length > limit) throw new Error("PDF page too large");
     return { mime: jpeg ? "image/jpeg" : "image/png", data: buffer.toString("base64") };
   } finally {
     pdf.canvasFactory.destroy(surface);
@@ -369,7 +386,7 @@ async function main() {
           if (!view && (inspect.page || caption || inspect.line < line)) {
             view = { page: pageNo, page_count: pdf.numPages, width: viewport.width, height: viewport.height,
               paragraphs, mentions, ...(caption ? { caption, figure: inspect.figure } : {}) };
-            if (inspect.render) view.image = await renderWholePage(pdf, page);
+            if (inspect.render) view.image = await renderWholePage(pdf, page, inspect.mobile);
             if (!inspect.figure) break;
           }
           continue;

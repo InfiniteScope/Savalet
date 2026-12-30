@@ -53,7 +53,7 @@ internal class PeerStream(
             when (type) {
                 "done" -> if (frame.opt("text") is String) return raw else throw IOException("Missing final text")
                 "error" -> if (frame.opt("error") is String) return raw else throw IOException("Missing error")
-                "text", "thinking", "status" -> {
+                "text", "thinking", "status", "tool" -> {
                     val text = frame.opt("text") as? String ?: throw IOException("Missing stream text")
                     val event = JSONObject().put("type", type).put("text", text)
                     val detail = JSONObject().put("requestId", id).put("event", event)

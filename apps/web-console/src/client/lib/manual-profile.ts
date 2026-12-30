@@ -48,6 +48,7 @@ export function profileSourceLabel(entry: ProfileEntry, en = false): string {
   const source = entry.evidence?.source_session_id;
   if (!source?.startsWith("agent:")) return "";
   const id = source.slice(6);
+  if (/^mobile:[a-f0-9]{24}$/.test(id)) return en ? "Paired phone" : "已配对手机";
   if (id === "dsh-desktop" || id === "deepseek-harness") return en ? "DSH Desktop" : "DSH 桌面";
   return CLIENT_NAMES.get(id) ?? (en ? "External agent" : "外部 Agent");
 }

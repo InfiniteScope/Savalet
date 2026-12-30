@@ -368,6 +368,15 @@ def native_chat(browser, origin, screenshots):
         context.add_init_script("""window.calls = [];
         window.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
           if (command !== "mobile_request") throw Error("unexpected command");
+          if (args.action === "share") {
+            if (args.handle || Object.keys(args.body).length) throw Error("unexpected share credentials");
+            return { status: 200, data: window.share || {} };
+          }
+          if (args.action === "share_ack") {
+            if (!window.share || args.body.id !== window.share.id) throw Error("wrong share");
+            window.share = null;
+            return { status: 200, data: {} };
+          }
           calls.push(args);
           if (args.action === "scan") {
             if (window.scanError) return {status: 400, data: {error: window.scanError}};
@@ -389,6 +398,13 @@ def native_chat(browser, origin, screenshots):
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.set_default_timeout(5000)
         page.goto(origin)
+        page.evaluate("""() => { window.share = {id:"capture-1", text:"https://b23.tv/abc #photo"};
+            window.dispatchEvent(new MessageEvent("message", {data:"savalet-share"})); }""")
+        expect(page.locator("#share-source")).to_contain_text("哔哩哔哩")
+        expect(page.locator("#text")).to_have_value("https://b23.tv/abc #photo")
+        page.on("dialog", lambda d: d.accept())
+        page.tap("#cancel")
+        page.wait_for_function("window.share === null")
         page.tap("#empty-action")
         page.fill("#text", "Private note")
         page.tap("#confirm")
@@ -526,6 +542,15 @@ def native_routes(browser, origin, screenshots):
     try:
         context.add_init_script("""window.calls = [];
         window.__TAURI_INTERNALS__ = {invoke: async (_, args) => {
+          if (args.action === "share") {
+            if (args.handle || Object.keys(args.body).length) throw Error("unexpected share credentials");
+            return { status: 200, data: window.share || {} };
+          }
+          if (args.action === "share_ack") {
+            if (!window.share || args.body.id !== window.share.id) throw Error("wrong share");
+            window.share = null;
+            return { status: 200, data: {} };
+          }
           calls.push(args);
           if (args.action === "scan") return {status: 200, data: {invitation: window.scanValue}};
           if (args.action === "pair") {
@@ -658,6 +683,15 @@ def native_library(browser, origin, screenshots):
           const {action, body, requestId} = args;
           const ok = data => ({status:200, data});
           const error = (status, error) => ({status, data:{error}});
+          if (args.action === "share") {
+            if (args.handle || Object.keys(args.body).length) throw Error("unexpected share credentials");
+            return { status: 200, data: window.share || {} };
+          }
+          if (args.action === "share_ack") {
+            if (!window.share || args.body.id !== window.share.id) throw Error("wrong share");
+            window.share = null;
+            return { status: 200, data: {} };
+          }
           calls.push(args);
           if (action === "pair") return ok({token:"x".repeat(43), libraryId:"demo", deviceId:"phone",
             scope:"mobile-demo", access:"read", chat:true, chatTarget:"Test model", confirmRequired:true});
@@ -667,11 +701,27 @@ def native_library(browser, origin, screenshots):
             if (window.unreachable) return error(503, "unavailable");
             if (body.op === "list") return ok({workspaces:[{id:"space",name:"Acoustics"}]});
             if (body.op === "files") return body.cursor
-              ? ok({items:[{...article,docId:"indexing",title:"Exhibit",readable:false}]})
+              ? ok({items:[{...article,docId:"chart",title:"Chart.pdf",path:"Chart.pdf",pdf:"ready",readable:false},
+                {...article,docId:"indexing",title:"Exhibit",readable:false}]})
               : ok({items:[article], next:"page2"});
+            if (body.op === "pdf") {
+              if (body.docId !== "chart" || body.workspaceId !== "space" || body.version !== "v1" ||
+                  Object.hasOwn(body, "path")) return error(400, "invalid_request");
+              if (body.figure && body.figure !== "4") return error(422, "pdf_location");
+              const image = document.createElement("canvas");
+              image.width = 80;
+              image.height = 140;
+              image.getContext("2d").fillRect(10, 20, 55, 35);
+              const page = body.figure ? 2 : body.page;
+              return ok({pdf:{workspaceId:body.workspaceId,docId:body.docId,version:body.version,page,pageCount:2,
+                captions:page===2?[{figure:"4",text:"Figure 4: Room layout <script>"}]:[],
+                mentions:body.figure?[{page:1,text:"See Figure 4"}]:[],
+                image:{mime:"image/png",data:image.toDataURL().split(",")[1]}}});
+            }
             if (body.op === "search") return ok({items:[{...article,excerpt:"Soft surfaces absorb sound."}]});
             if (body.op === "read") {
-              if (body.ifVersion && !window.bump) return ok({unchanged:true});
+              if (window.holdCopy) await new Promise(resolve => { window.finishCopy = resolve; });
+              if (body.ifVersion && !window.bump) return ok({item:article,text:"",unchanged:true});
               if (window.bump && body.cursor) return error(409, "document_changed");
               return ok({item:window.bump ? {...article,version:"v2"} : article,
                 text:body.cursor ? "\n\n> Give listeners a pause." : "# Acoustics\n\n**First** paragraph.",
@@ -714,7 +764,26 @@ def native_library(browser, origin, screenshots):
         page.tap(".file-row")
         expect(page.locator("#kb-more")).to_be_visible()
         page.tap("#kb-more")
-        expect(page.locator(".file-row")).to_have_count(2)
+        expect(page.locator(".file-row")).to_have_count(3)
+        page.locator(".file-row").filter(has_text="Chart.pdf").tap()
+        expect(page.locator(".pdf-viewport canvas")).to_be_visible()
+        expect(page.locator("#doc-save")).to_be_hidden()
+        page.get_by_role("button", name="Zoom in").tap()
+        assert page.evaluate("document.querySelector('.pdf-viewport').scrollWidth > innerWidth")
+        page.get_by_role("button", name="Fit width").tap()
+        page.get_by_role("button", name="Figure").tap()
+        page.fill(".pdf-controls input", "40")
+        page.keyboard.press("Enter")
+        expect(page.locator(".pdf-notice")).to_contain_text("not found")
+        page.fill(".pdf-controls input", "4")
+        page.keyboard.press("Enter")
+        expect(page.locator(".pdf-controls input")).to_have_value("2")
+        expect(page.locator(".pdf-context")).to_contain_text("Room layout <script>")
+        expect(page.locator(".pdf-context script")).to_have_count(0)
+        page.locator(".pdf-context button").last.tap()
+        expect(page.locator(".pdf-controls input")).to_have_value("1")
+        page.keyboard.press("Escape")
+        expect(page.locator("#doc canvas")).to_have_count(0)
         page.locator(".file-row").last.tap()
         expect(page.locator("#doc-save")).to_be_disabled()
         page.keyboard.press("Escape")
@@ -742,6 +811,23 @@ def native_library(browser, origin, screenshots):
         assert page.evaluate("doc.scrollWidth <= innerWidth")
         if screenshots:
             page.screenshot(path=TESTS / "mobile-alpha-reader.png", animations="disabled")
+        page.tap("#doc-close")
+        page.tap("#kb-local")
+        page.tap("#kb-update-copies")
+        expect(page.locator("#kb-update-progress")).to_contain_text("1 failed")
+        expect(page.locator(".file-row")).to_contain_text("Previous copy kept")
+        page.evaluate("window.holdCopy=true")
+        page.tap("#kb-update-copies")
+        page.wait_for_function("!!window.finishCopy")
+        expect(page.locator("#kb-update-progress")).to_contain_text("0 / 1")
+        page.tap("#kb-update-copies")
+        page.evaluate("window.holdCopy=false;window.finishCopy()")
+        expect(page.locator("#kb-update-progress")).to_contain_text("Cancelled")
+        assert page.evaluate("calls.at(-1).body.ifVersion") == "v1"
+        page.evaluate("window.bump=false")
+        page.tap("#kb-update-copies")
+        expect(page.locator("#kb-update-progress")).to_contain_text("1 unchanged")
+        assert page.evaluate("calls.at(-1).body.ifVersion") == "v1"
         page.reload()
         page.evaluate("window.unreachable=true")
         context.set_offline(True)

@@ -1,0 +1,64 @@
+.sv-profile { width: min(100%, 520px); }
+.sv-profile .sheet-head { flex: none; border-bottom: 1px solid var(--line); }
+.sv-profile-body {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 12px var(--gutter) calc(18px + var(--bottom));
+}
+.sv-profile-notice { margin: 12px var(--gutter) 0; color: var(--accent); }
+.sv-profile-notice.error { color: var(--danger); }
+.sv-profile-search, .sv-profile-tabs, .sv-profile-line, .sv-profile-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.sv-profile-search input { flex: 1; }
+.sv-profile-search button { flex-shrink: 0; }
+.sv-profile-tabs { padding: 4px; background: var(--bg); border-radius: 16px; }
+.sv-profile-tabs button {
+  flex: 1;
+  padding: 6px 8px;
+  font-size: .92rem;
+  border: 1px solid transparent;
+  color: var(--muted);
+}
+.sv-profile-tabs button[aria-pressed=true] {
+  color: var(--accent);
+  border-color: var(--line);
+  background: var(--surface);
+  box-shadow: 0 2px 5px #081e1210;
+}
+.sv-profile-line { flex-wrap: wrap; justify-content: space-between; margin-block: 8px; }
+.sv-profile-card { padding-top: 6px; border-top: 1px solid var(--line); }
+.sv-profile-card .sv-profile-line { justify-content: flex-start; overflow-wrap: anywhere; }
+.sv-profile-card small, .sv-profile-count { margin-left: auto; font-size: .8rem; color: var(--muted); }
+.sv-profile-count { text-align: right; }
+.sv-profile-chip { padding: 3px 9px; border-radius: 10px; font-size: .8rem; color: var(--accent); background: var(--wash); }
+.sv-profile-value { overflow-wrap: anywhere; white-space: pre-wrap; font-size: 1rem; line-height: 1.65; }
+.sv-profile-controls { flex-wrap: wrap; justify-content: flex-end; gap: 12px; }
+.sv-profile-controls .link { color: var(--accent); }
+.sv-profile fieldset .sv-profile-controls { margin-top: 16px; }
+.sv-profile fieldset label {
+  display: block;
+  border: 0;
+  padding: 6px 0;
+  font-size: .9rem;
+  font-weight: 600;
+}
+.sv-profile fieldset :is(select, input, textarea) {
+  margin-top: 6px;
+  font-size: 1rem;
+  font-weight: 400;
+}
+.sv-profile select {
+  display: block;
+  width: 100%;
+  padding: 12px;
+  margin-top: 5px;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 15px;
+  font: inherit;
+}
+.sv-profile textarea { display: block; margin-top: 5px; }

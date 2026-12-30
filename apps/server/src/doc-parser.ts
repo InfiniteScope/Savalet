@@ -595,10 +595,12 @@ export function parsePdfWithWorker(
   bytes: Buffer,
   timeoutMs: number,
   allowLocalOcr: boolean,
-  inspect?: PdfSelector & { render: boolean },
+  inspect?: PdfSelector & { render: boolean; mobile?: boolean },
   nativePreviewChars?: number,
+  signal?: AbortSignal,
 ): Promise<{ text: string; pageCount: number; nonWsChars: number; ocr: number; unread: number; view?: PdfPage }> {
   return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
     const worker = new Worker(PDF_WORKER_URL, {
       workerData: { bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
         timeoutMs, allowLocalOcr, inspect, nativePreviewChars },
@@ -609,8 +611,13 @@ export function parsePdfWithWorker(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
       fn();
     };
+    const abort = () => finish(() => {
+      void worker.terminate();
+      reject(signal?.reason);
+    });
 
     const timer = setTimeout(() => {
       finish(() => {
@@ -618,6 +625,7 @@ export function parsePdfWithWorker(
         reject(new Error(`PDF 解析超时（>${Math.round(timeoutMs / 1000)}s）`));
       });
     }, Math.max(5_000, timeoutMs));
+    signal?.addEventListener("abort", abort, { once: true });
 
     worker.once("message", (msg: unknown) => {
       finish(() => {

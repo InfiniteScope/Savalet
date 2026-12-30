@@ -1,7 +1,7 @@
 import type { ServerResponse } from "node:http";
 import { PeerError } from "./library.ts";
 
-export type StreamChunk = { type: "text" | "thinking" | "status"; text: string };
+export type StreamChunk = { type: "text" | "thinking" | "status" | "tool"; text: string };
 export type SendChunk = (chunk: StreamChunk, allowed?: () => boolean) => void;
 
 // The phone reads one bounded NDJSON frame at a time. Coalesce tiny provider
@@ -45,7 +45,10 @@ export function phoneStream(res: ServerResponse) {
     send(value: StreamChunk, allowed?: () => boolean) {
       if (res.destroyed || failed || !value.text) return;
       if (buffered && buffered.type !== value.type) flush();
-      if (value.type === "status") return write(value);
+      if (value.type === "status" || value.type === "tool") {
+        if (!allowed || allowed()) write(value);
+        return;
+      }
       guard = allowed;
       if (!buffered) buffered = { ...value };
       else buffered.text += value.text;

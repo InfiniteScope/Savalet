@@ -160,6 +160,10 @@ export interface ProfileSynthesisOptions {
   mode?: "programmatic" | "hybrid";
 }
 
+export type MobileProfileChange =
+  | { op: "withdraw"; id: string; version: string }
+  | { op: "propose"; category: UserProfileCategory; label?: string; value: string; id?: string; version?: string };
+
 export interface UserProfileService {
   /** Drop transient catalog counts when the host stops automatic learning. */
   clearScenarioCache?(): void;
@@ -171,6 +175,8 @@ export interface UserProfileService {
    * 若 ctx.viewer.role === "guest" 必须直接拒绝。
    */
   upsertEntry(ctx: RequestContext, input: UpsertProfileInput): Promise<UserProfileEntry>;
+  /** A paired device may replace or withdraw only its own untouched pending suggestions. */
+  proposeFromMobile?(ctx: RequestContext, change: MobileProfileChange, canWrite: () => boolean): Promise<void>;
 
   /** 按 entry_id 原地编辑条目的内容、标题、分类、作用域、钉选状态或提升为手动偏好。 */
   updateEntry?(

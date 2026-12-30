@@ -38,7 +38,7 @@ export async function readNativePdf(bytes: Buffer, config: DocumentParserConfig,
 
 export async function inspectPdfPage(
   bytes: Buffer, config: DocumentParserConfig, query: PdfSelector,
-  options: { render?: boolean; ocr?: boolean } = {},
+  options: { render?: boolean; ocr?: boolean; mobile?: boolean; signal?: AbortSignal } = {},
 ): Promise<PdfPage> {
   checkPdf(bytes, config);
   const { page, line, figure } = query;
@@ -48,8 +48,8 @@ export async function inspectPdfPage(
         !/^[a-z]?\d+(?:[.-]\d+)*[a-z]?$/i.test(figure)))) throw new RangeError("PDF_LOCATION_INVALID");
   const selector = figure ? { figure: figure.toLowerCase() } : page ? { page } : { line: line! };
   const { view } = await parsePdfWithWorker(bytes, config.timeout_ms, false, {
-    ...selector, render: !!options.ocr || options.render !== false,
-  });
+    ...selector, render: !!options.ocr || options.render !== false, mobile: !!options.mobile,
+  }, undefined, options.signal);
   if (!view) throw new RangeError("PDF_LOCATION_NOT_FOUND");
   if (options.ocr && view.image) {
     const text = await extractLocalText(Buffer.from(view.image.data, "base64"), "ocr", config.timeout_ms);

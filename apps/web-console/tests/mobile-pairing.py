@@ -146,6 +146,30 @@ def check_loopback(browser):
         button("Save access").click()
         expect(library).to_contain_text("Access saved")
         assert peer("knowledge", read, token)[0] == 403
+        # Grant the profile independently after the library has been revoked.
+        # Use only the throw-away owner and this loopback pairing.
+        check_profile = lambda body: peer("profile", body, token)
+        query = dict(op="list", status="draft")
+        assert check_profile(query)[0] == 403
+        access = panel.get_by_role("checkbox", name="Personal profile", exact=True)
+        access.check()
+        expect(library).to_contain_text("Unsaved")
+        assert check_profile(query)[0] == 403
+        button("Save access").click()
+        expect(library).to_contain_text("Access saved")
+        assert peer("knowledge", read, token)[0] == 403
+        assert check_profile(query) == (200, dict(active=0, drafts=0, entries=[]))
+        suggestion = dict(op="propose", category="interest", value="I like street photography.")
+        assert check_profile(suggestion) == (200, {"ok": True})
+        draft, = check_profile(query)[1]["entries"]
+        assert draft["value"] == suggestion["value"] and draft["status"] == "draft"
+        assert "evidence" not in draft and not check_profile(dict(op="list"))[1]["entries"]
+        assert check_profile(dict(op="withdraw", id=draft["id"], version=draft["version"]))[0] == 200
+        assert not check_profile(query)[1]["entries"]
+        access.uncheck()
+        button("Save access").click()
+        expect(library).to_contain_text("Access saved")
+        assert check_profile(suggestion)[0] == 403
         assert peer("sync", dict(cursor=0, changes=[]), token)[0] == 200
         panel.locator("details.sv-phone-device > summary").click()
         expect(panel.locator("article")).to_contain_text(note["text"])
@@ -157,7 +181,7 @@ def check_loopback(browser):
                 assert peer("sync", dict(cursor=0, changes=[]), token)[0] == 401
         expect(button("Start sharing")).to_be_visible()
         assert not errors, errors
-        print("PASS loopback pairing, scoped library, read, clear access, note, revoke, stop", flush=True)
+        print("PASS loopback pairing, scoped library, profile access and withdrawal, note, revoke, stop", flush=True)
 
 
 def check(browser, lang, theme, width):
@@ -168,6 +192,7 @@ def check(browser, lang, theme, width):
     target = "Example model · host.invalid"
     expires = int(time.time() * 1000) + 300000
     notes = [dict(id="a", createdAt="2026-01-01T01:00:00Z", text="<img src=x> " + "a" * 200)]
+    transfers = []
     with tempfile.TemporaryDirectory(prefix="savalet-ui-") as home, isolated_server(home) as origin, \
             browser.new_context(color_scheme=theme, viewport={"width": width, "height": 880}, service_workers="block") as ctx:
         path = origin + "/api/admin/mobile-pairing"
@@ -180,7 +205,7 @@ def check(browser, lang, theme, width):
             if req.url == path + "?notes=1":
                 assert local and req.method == "GET"
                 note_reads.append(req)
-                return route.fulfill(json={**state, "notes": notes})
+                return route.fulfill(json={**state, "notes": notes, "transfers": transfers})
             if req.url == path:
                 assert local
                 if req.method == "GET":
@@ -321,6 +346,7 @@ def check(browser, lang, theme, width):
         phone_tab.click()
         expect(qr).to_be_visible()
         folders = [dict(id=str(i), name="Book " + str(i)) for i in range(8)]
+        folders[1]["writable"] = True
         folders.append(dict(id="long", name="A" * 160))
         state.update(pending=dict(id="first", name="Example phone A"), knowledgeWorkspaces=folders)
         deny = button("拒绝", "Deny")
@@ -329,16 +355,28 @@ def check(browser, lang, theme, width):
         append, chat = panel.get_by_role("checkbox").nth(0), panel.get_by_role("checkbox").nth(1)
         expect(append).not_to_be_checked()
         expect(chat).to_be_disabled()
+        tool = panel.get_by_role("checkbox", name=t("Agent 工具", "Agent tools"), exact=True)
+        profile = panel.get_by_role("checkbox", name=t("用户画像", "Personal profile"), exact=True)
+        upload = panel.get_by_role("checkbox", name=t("手机入库", "Library submissions"), exact=True)
+        expect(tool).to_be_disabled()
+        expect(profile).not_to_be_checked()
+        expect(upload).to_be_disabled()
         send(deny, dict(action="deny", id="first"))
         state.update(chatTarget=target, pending=dict(id="second", name="Example phone B"))
         ack()
         expect(chat).to_be_enabled()
         append.check()
         chat.check()
+        tool.check()
+        chat.uncheck()
+        expect(tool).not_to_be_checked()
+        chat.check()
+        profile.check()
         verify()
         state.update(chatTarget="Changed model")
         expect(panel).to_contain_text("Changed model")
         expect(chat).not_to_be_checked()
+        expect(profile).not_to_be_checked()
         expect(append).not_to_be_checked()
         approve = button("批准配对", "Approve pairing")
         send(approve, dict(action="approve", id="second", access="read", chat=False))
@@ -359,8 +397,12 @@ def check(browser, lang, theme, width):
         book = library.get_by_role("checkbox", name="Book 1")
         book.press("Space")
         expect(library).to_contain_text(t("所选模型", "selected chat model"))
-        send(approve, dict(action="approve", id="third", access="append", chat=True, chatTarget=target, knowledgeIds=["1"]))
-        state["devices"] = [dict(**state.pop("pending"), expiresAt=expires, access="append", chat=True, knowledgeIds=["1"])]
+        tool.check()
+        profile.check()
+        upload.check()
+        permissions = dict(agent=True, profile=True, upload=True)
+        send(approve, dict(action="approve", id="third", access="append", chat=True, chatTarget=target, knowledgeIds=["1"], **permissions))
+        state["devices"] = [dict(**state.pop("pending"), expiresAt=expires, access="append", chat=True, knowledgeIds=["1"], **permissions)]
         state.pop("invitation")
         state.pop("qr")
         ack()
@@ -373,7 +415,12 @@ def check(browser, lang, theme, width):
         assert not note_reads
         library.locator("summary").click()
         expect(book).to_be_checked()
+        expect(tool).to_be_checked()
+        expect(profile).to_be_checked()
+        expect(upload).to_be_checked()
         book.uncheck()
+        expect(upload).not_to_be_checked()
+        expect(upload).to_be_disabled()
         page.locator(".v2-interop-mode-card").nth(1).click()
         expect(dialog).to_contain_text(t("未保存", "unsaved changes"))
         page.keyboard.press("Escape")
@@ -381,9 +428,10 @@ def check(browser, lang, theme, width):
         expect(book).not_to_be_checked()
         button("取消", "Cancel").click()
         expect(book).to_be_checked()
+        expect(upload).to_be_checked()
         book.uncheck()
         save = button("保存授权", "Save access")
-        send(save, dict(action="knowledge", id="third", knowledgeIds=[]))
+        send(save, dict(action="knowledge", id="third", knowledgeIds=[], agent=True, profile=True, upload=False))
         expect(save).to_be_disabled()
         ack("MOBILE_KNOWLEDGE_CHANGED")
         expect(panel.get_by_role("alert")).to_contain_text(t("目录范围已变化", "folder selection changed"))
@@ -391,8 +439,10 @@ def check(browser, lang, theme, width):
         library.locator("summary").click()
         expect(book).to_be_checked()
         book.uncheck()
-        send(save, dict(action="knowledge", id="third", knowledgeIds=[]))
-        state["devices"][0].update(knowledgeIds=[])
+        tool.uncheck()
+        profile.uncheck()
+        send(save, dict(action="knowledge", id="third", knowledgeIds=[], agent=False, profile=False, upload=False))
+        state["devices"][0].update(knowledgeIds=[], agent=False, profile=False, upload=False)
         ack()
         expect(library).to_contain_text(t("已保存本次共享授权", "Access saved"))
         expect(library.locator("summary")).to_contain_text(t("关闭", "Off"))
@@ -406,6 +456,42 @@ def check(browser, lang, theme, width):
         button("刷新笔记", "Refresh notes").click()
         expect(panel).to_contain_text(t("暂无笔记", "No notes yet"))
         assert len(note_reads) == 2
+        state["devices"][0].update(knowledgeIds=["1"], upload=True)
+        state["transferCount"] = 1
+        transfer = dict(id="proposal", deviceId="third", deviceName="Phone", folder="Book 1", title="Mobile-sample.md",
+                        text="<img src=x>\n" + "x" * 760, mode="create", createdAt=expires - 2000)
+        transfers.append(transfer)
+        review = panel.locator(".sv-phone-review")
+        expect(review).to_be_visible()
+        assert len(note_reads) == 2
+        review.locator("summary").click()
+        expect(review.locator("p")).to_contain_text(transfer["text"])
+        expect(review.locator("img")).to_have_count(0)
+        verify()
+        submit = button("确认新增文件", "Approve new file")
+        send(submit, dict(action="resolve_upload", id="proposal", allow=True))
+        expect(submit).to_be_disabled()
+        state["transferCount"] = 0
+        transfers.clear()
+        ack()
+        expect(panel).to_contain_text(t("已写入知识库", "Saved to the library"))
+        state["transferCount"] = 1
+        transfers.append(dict(**{**transfer, "id": "revise", "mode": "update"}))
+        review.locator("summary").click()
+        send(button("确认替换全文", "Approve replacement"), dict(action="resolve_upload", id="revise", allow=True))
+        state["transferCount"] = 0
+        transfers.clear()
+        ack("MOBILE_UPLOAD_CONFLICT")
+        expect(panel.get_by_role("alert")).to_contain_text(t("未覆盖", "Nothing was overwritten"))
+        state["transferCount"] = 1
+        transfers.append(transfer)
+        button("重新获取状态", "Reload status").click()
+        review.locator("summary").click()
+        send(button("拒绝入库", "Decline"), dict(action="resolve_upload", id="proposal", allow=False))
+        state["transferCount"] = 0
+        transfers.clear()
+        ack()
+        expect(panel).to_contain_text(t("已拒绝入库", "Submission declined"))
         revoke = button("撤销授权", "Revoke")
         revoke.click()
         dialog.get_by_role("button").first.click()

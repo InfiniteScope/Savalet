@@ -8,7 +8,7 @@ import { isScenarioLearning, moveSuggestedDrafts, refreshProposals, reviewableSc
 import type { ConversationProfileSource, ScopedUserProfileExport } from "./index.ts";
 import { isHistoryDraftBatch, isHistoryRoutine, type HistoryDraftBatch } from "./history-drafts.ts";
 import { currentCorrections, feedbackId, rememberEdit, reviewFeedback, type ReviewCorrection } from "./review-feedback.ts";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { statSync } from "node:fs";
@@ -32,6 +32,7 @@ import type { PromptEnvelope } from "@savalet/llm-gateway";
 import type {
   DeleteProfileEntryOptions,
   KnowledgeProfileSource,
+  MobileProfileChange,
   ProfileExtractionOptions,
   ProfileSynthesisOptions,
   UpdateProfileEntryPatch,
@@ -683,6 +684,52 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
     const entry = applyUpsert(ctx, input);
     if (entries !== previous) await persist();
     return entry;
+  });
+
+  // Check ownership, version and revocation inside the storage lock. Editing
+  // replaces a pending suggestion atomically. Withdrawal is not a rejection
+  // and must never train feedback or remove a preference the owner accepted.
+  const proposeFromMobile = serialized(async (ctx, change: MobileProfileChange, canWrite: () => boolean) => {
+    const previous = await ensureLoaded();
+    assertProfilePolicy(ctx, "profile.user.write", "global");
+    if (!/^mcp:mobile:[a-f0-9]{24}$/.test(ctx.session_id) || !canWrite()) {
+      throw new UserProfileError("ACTION_FORBIDDEN", "手机授权已撤销");
+    }
+    const source = "agent:" + ctx.session_id.slice(4);
+    const own = previous.filter(e => e.user_id === ctx.viewer.user_id && e.scope === "global");
+    const keyOf = (e: { category: UserProfileCategory; label?: string; value: string }) =>
+      "mobile_" + createHash("sha256").update(JSON.stringify([source, e.category, e.label, e.value])).digest("hex").slice(0, 32);
+    const old = change.id && own.find(e => e.entry_id === change.id);
+    if (change.op === "withdraw" || change.id !== undefined || change.version !== undefined) {
+      if (!old || old.updated_at !== change.version || old.pinned || old.status !== "draft" || old.origin !== "inferred" ||
+          old.evidence.source_session_id !== source || old.key !== keyOf(old)) {
+        throw new UserProfileError("INVALID_STATE", "建议已变更，请刷新");
+      }
+    }
+    if (change.op === "propose") {
+      const value = normalizeValue(change.value);
+      const label = normalizeLabel(change.label);
+      if (value !== change.value || label !== change.label || redactText(value) !== value || (label && redactText(label) !== label)) {
+        throw new UserProfileError("VALIDATION_ERROR", "请检查建议内容");
+      }
+      const key = keyOf({ category: change.category, label, value });
+      const existing = own.find(e => e.key === key);
+      if (existing && existing.status === "draft" && !existing.pinned && existing.origin === "inferred" &&
+          existing.evidence.source_session_id === source && keyOf(existing) === key && (!old || old === existing)) return;
+      if (existing || own.some(e => e.category === change.category && e.value === value && e.status === "active") ||
+          (!old && own.filter(e => e.status === "draft" && e.evidence.source_session_id === source).length >= 64)) {
+        throw new UserProfileError("INVALID_STATE", "请核对现有偏好和待审建议");
+      }
+      const draft = applyUpsert(ctx, {
+        user_id: ctx.viewer.user_id, source_session_id: source, scope: "global", key,
+        category: change.category, label, value, excerpt: value, origin: "inferred",
+      });
+      if (draft.status !== "draft" || draft.evidence.source_session_id !== source) {
+        throw new UserProfileError("INVALID_STATE", "请核对现有偏好和待审建议");
+      }
+    }
+    if (old) entries = entries!.filter(e => e !== old);
+    await persist();
   });
 
   // A local routine and its model review can use different keys. Compare
@@ -2043,6 +2090,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
 
   return {
     upsertEntry: upsertInternal,
+    proposeFromMobile,
     updateEntry: serialized(updateEntry),
     reviewDraft: serialized(reviewDraft),
     reviewDraftsBatch: serialized(reviewDraftsBatch),

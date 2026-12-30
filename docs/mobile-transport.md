@@ -8,7 +8,7 @@
 
 ### 手机端资料与回答
 
-桌面内置配对与确认可返回 `capabilities:{stream,knowledge}`。能力字段只用于界面展示与旧版本兼容，实际授权每次在服务端判定。下列接口均需本次设备的 Bearer 凭据，仅接受 POST。独立命令行工具与浏览器演示不开放这些接口。
+桌面内置配对与确认可返回 `capabilities:{stream,knowledge,profile?,upload?,agent?}`。能力字段只用于界面展示与旧版本兼容，实际授权每次在服务端判定。下列接口均需本次设备的 Bearer 凭据，仅接受 POST。独立命令行工具与浏览器演示不开放这些接口。
 
 | 接口 | 请求 | 返回 |
 | --- | --- | --- |
@@ -16,11 +16,14 @@
 | 同上 | `{op:"files",workspaceId,cursor?}` | 目录内每批最多 20 个安全条目，可能只有目录记录 |
 | 同上 | `{op:"search",q,workspaceId?,cursor?}` | 在所选或全部获准目录内进行词法检索，逐条复核，最多 10 条。指定目录时可同时传 `docId,version`，只取该版文档内最多 3 段 |
 | 同上 | `{op:"read",workspaceId,docId,version?,cursor?,download?,ifVersion?}` | `{item,text,next?,unchanged?}`。首批可用 `ifVersion` 检查离线副本，此时不能同时传版本或游标。后续按原版本和服务器返回的游标继续，版本变化返回 409 |
-| `/api/mobile/chat-stream` | `{message,history,knowledge?}` | NDJSON，阶段 `status`、可选的 `thinking` 和 `text`，以含完整正文及可选来源的 `done` 或 `error` 结束。无终帧视作中断 |
+| 同上 | `{op:"pdf",workspaceId,docId,version,page}` 或用 `figure` 代替 `page` | 受版本和目录授权约束的单页原图、定位与图文线索，重查原件后才返回 |
+| `/api/mobile/transfer` | `{op:"submit",workspaceId,nonce,text,docId?,version?}` 或 `{op:"status"}` | 本机待审稿及按设备隔离的回执。电脑端经主人接口 `resolve_upload` 逐条确认。修订必须命中该设备在当前授权内获批的新建文件记录 |
+| `/api/mobile/profile` | `list`、`propose`、`withdraw` | 全局偏好与当前手机的待审建议，编辑需提供版本。撤权后再次检查读写权限 |
+| `/api/mobile/chat-stream` | `{message,history,knowledge?,agent?}` | NDJSON，阶段 `status`、可选的 `thinking` 、`text` 和仅限 Agent 的 `tool`，以含完整正文及可选来源的 `done` 或 `error` 结束。无终帧视作中断 |
 
 设备提交的路径、摘录和访问范围不作为授权。服务端复核注册、冻结状态、可见性与版本，分页游标绑定查询。普通页最多 120 行、8192 个 UTF-16 代码单元，显式下载最多合并六页。单设备资料请求上限为同时 3 次、每分钟 180 次。设备离线时不会远程擦除副本。
 
-省略 `knowledge` 是普通对话。空对象搜索全部授权目录，`{workspaceId}` 限单目录，`{workspaceId,docId,version}` 限单篇。仅服务端重取的正文与节选进入本轮提示，资料视为不可信输入。检查授权后才调用已批准的模型。没有证据时返回 `knowledge_empty`。中断不重发，已开始响应后用错误帧结束。旧客户端仍可使用 `/api/mobile/chat`。
+省略 `knowledge` 时不会开放资料工具。只有明确提供 `agent:true` 且电脑另行授权，才允许调用手机工具集，未附资料时限数字与日期计算。空对象搜索全部授权目录，`{workspaceId}` 限单目录，`{workspaceId,docId,version}` 限单篇。仅服务端重取的正文与节选进入本轮提示，资料视为不可信输入。检查授权后才调用已批准的模型。没有证据时返回 `knowledge_empty`。中断不重发，已开始响应后用错误帧结束。旧客户端仍可使用 `/api/mobile/chat`。
 
 ## 独立命令行配对与电脑分享摘录
 
