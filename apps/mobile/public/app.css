@@ -52,6 +52,12 @@ button:active:not(:disabled) { opacity: .72; }
 :focus-visible, .search:focus-within { outline: 3px solid var(--accent); outline-offset: 3px; }
 svg { width: 23px; height: 23px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }
 .primary { background: var(--solid); color: #fff; }
+#revisit { margin: 14px 0; border-block: 1px solid var(--line); }
+#revisit summary { padding: 12px 0; cursor: pointer; color: var(--accent); font-weight: 560; }
+#revisit .preview { width: 100%; grid-template-columns: minmax(0, 1fr); }
+#revisit small { overflow-wrap: anywhere; }
+#revisit p { font-size: .9rem; color: var(--muted); }
+#return-note { margin-block: 8px; }
 .secondary { background: var(--wash); color: var(--accent); }
 .full { width: 100%; margin-top: 12px; }
 .danger, .link { font-size: .9rem; padding-inline: 6px; color: var(--muted); }

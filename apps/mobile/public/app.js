@@ -3,7 +3,7 @@ import { renderMarkdown, copyButton } from "./markdown.js";
 import { toolEvent, toolTrace, updateMode } from "./agent.js";
 import { profilePanel } from "./profile.js";
 import { transferPanel } from "./transfer.js";
-import { capturePanel } from "./capture.js";
+import { capturePanel, revisit, sharedLink } from "./capture.js";
 import { knowledgePanel } from "./knowledge.js";
 import { applyPage, canSend, chatBody, chatThread, confirmPeer, DEFAULT_RELAY, forget, invitation, matches, readOffline,
   MAX_MESSAGE, MAX_TEXT, noteFrom, openLibrary, PAGE_SIZE, paired, prepare, recordTransport, saveReply, transact } from "./library.js";
@@ -663,6 +663,10 @@ window.addEventListener("beforeunload", event => {
 });
 function closeSheet() {
   if (mode === "compose") capture.close();
+  $("revisit").ontoggle = null;
+  $("revisit").open = false;
+  $("related-notes").replaceChildren();
+  $("return-note").onclick = null;
   sheet.close();
   $("text").value = $("code").value = $("content").textContent = "";
   $("trust-relay").checked = false;
@@ -711,7 +715,41 @@ function chooseNotes() {
   update();
 }
 
-function openSheet(next, id) {
+function attachRevisit(note, parentId) {
+  const panel = $("revisit"), body = $("related-notes"), back = $("return-note");
+  const en = locale === "en";
+  function read(id, parent) {
+    if (busy || !state.notes.has(id)) return;
+    closeSheet();
+    openSheet("reader", id, parent);
+    $("sheet-title").focus();
+  }
+  back.hidden = !parentId || !state.notes.has(parentId);
+  back.textContent = en ? "Back to original note" : "回到原笔记";
+  back.onclick = () => read(parentId);
+  const part = note.text.slice(0, 2048);
+  panel.hidden = !note.local || !!note.libraryId || (!part.includes("#") && !sharedLink(part));
+  if (panel.hidden) return;
+  panel.querySelector("summary").textContent = en ? "Find related local notes" : "回看相关的本机笔记";
+  panel.ontoggle = () => {
+    if (!panel.open || activeId !== note.id) return;
+    const results = revisit(list(), note);
+    body.replaceChildren(...results.map(({ note: other, sameLink, tags }) => {
+      const button = element("button", "", "preview");
+      button.type = "button";
+      const reason = sameLink ? (en ? "Same link" : "相同链接") : tags.slice(0, 2).join(" · ");
+      button.append(element("strong", other.text.trim().split("\n", 1)[0]),
+        element("small", reason + " · " + stamp(other.createdAt)));
+      button.onclick = () => read(other.id, parentId || note.id);
+      return button;
+    }));
+    if (!results.length) body.append(element("p", en
+      ? "No matching link or #topic in the last 200 notes."
+      : "最近 200 条笔记中没有相同的链接或话题。"));
+  };
+}
+
+function openSheet(next, id, parentId) {
   if (busy || sheet.open) return;
   notify();
   mode = next;
@@ -741,6 +779,7 @@ function openSheet(next, id) {
     $("note-upload").hidden = !native || !note.local;
     $("note-upload").onclick = () => { closeSheet(); transfer.fromNote(note); };
     $("content").textContent = note.text;
+    attachRevisit(note, parentId);
     setReaderAction();
   }
   if (mode === "send") chooseNotes();

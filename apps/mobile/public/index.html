@@ -204,7 +204,7 @@
   </dialog>
   <dialog id="sheet" aria-labelledby="sheet-title">
     <div class="sheet-head">
-      <h2 id="sheet-title"></h2>
+      <h2 id="sheet-title" tabindex="-1"></h2>
       <button class="icon" id="close" data-label="close"><svg aria-hidden="true"><use href="#i-close"/></svg></button>
     </div>
     <div id="sheet-body">
@@ -215,6 +215,11 @@
       </div>
       <div id="reader" hidden>
         <p id="meta"></p><article dir="auto" id="content"></article>
+        <button id="return-note" class="secondary full" hidden></button>
+        <details id="revisit" hidden>
+          <summary></summary>
+          <div id="related-notes"></div>
+        </details>
         <button id="note-upload" class="primary full" hidden></button>
       </div>
       <div id="pair" hidden>

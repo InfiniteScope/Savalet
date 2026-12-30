@@ -22,11 +22,39 @@ export function sharedLink(text, en = false) {
   }
 }
 
+function topicSet(text) {
+  const tags = text.slice(0, 2048).matchAll(/(?:^|\s)(#[\p{L}\p{N}_-]{1,32})(?=\s|$|[，。！、,.!?])/gu);
+  return new Set(Array.from(tags, m => m[1]));
+}
+
+// Evaluate only on disclosure. Use explicit user signals and never follow a URL.
+// A shared host, a common word or a copy of the current note is not evidence.
+export function revisit(notes, current) {
+  if (!current?.local || current.libraryId) return [];
+  const text = current.text.slice(0, 2048);
+  const link = sharedLink(text)?.url;
+  const wanted = topicSet(text);
+  if (!link && !wanted.size) return [];
+  const seen = new Set([current.text.trim()]);
+  const matches = [];
+  for (const note of notes.slice(0, 200)) {
+    if (!note.local || note.libraryId || note.id === current.id || seen.has(note.text.trim())) continue;
+    const part = note.text.slice(0, 2048);
+    const sameLink = Boolean(link && sharedLink(part)?.url === link);
+    const tags = wanted.size ? [...topicSet(part)].filter(tag => wanted.has(tag)) : [];
+    if (sameLink || tags.length) {
+      seen.add(note.text.trim());
+      matches.push({ note, sameLink, tags });
+    }
+  }
+  return matches.sort((a, b) => Number(b.sameLink) - Number(a.sameLink)
+    || b.tags.length - a.tags.length).slice(0, 3);
+}
+
 export function topics(notes) {
   const counts = new Map();
   for (const note of notes.slice(0, 200)) {
-    const tags = note.text.slice(0, 2048).matchAll(/(?:^|\s)(#[\p{L}\p{N}_-]{1,32})(?=\s|$|[，。！、,.!?])/gu);
-    for (const tag of new Set(Array.from(tags, m => m[1]))) counts.set(tag, (counts.get(tag) || 0) + 1);
+    for (const tag of topicSet(note.text)) counts.set(tag, (counts.get(tag) || 0) + 1);
   }
   return [...counts].sort((a, b) => b[1] - a[1]).slice(0, 6);
 }
