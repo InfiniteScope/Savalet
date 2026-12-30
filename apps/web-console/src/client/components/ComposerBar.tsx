@@ -16,12 +16,14 @@ import type {
   KnowledgeGroup,
   KnowledgePartitionInfo,
   ModelRegistrySnapshot,
+  PdfSelection,
   SessionContextStats,
   UploadedAttachment,
 } from "../lib/types.ts";
 import { PermissionMenu, WorkspaceMenu } from "./ComposerMenus.tsx";
 import { ArrowUpIcon, ChevronDownIcon, FolderIcon, PlusIcon, StopIcon } from "./icons.tsx";
 import { ModelPickerPopover } from "./ModelPickerPopover.tsx";
+import { PdfButton, pdfRecipient } from "./PdfReader.tsx";
 import { formatContextTokensShort } from "../lib/context-limits.ts";
 import { t } from "../lib/i18n.ts";
 import type { UiLanguage } from "../lib/theme.ts";
@@ -74,6 +76,7 @@ export interface ComposerBarProps {
   uploadingAttachment: boolean;
   onUploadFile: (file: File) => void;
   onRemoveAttachment: (attachmentId: string) => void;
+  onPdfSelection: (attachmentId: string, selection?: PdfSelection) => void;
   contextStats: SessionContextStats | null;
   autoCompactTokens: number;
   modelMaxTokens?: number;
@@ -129,6 +132,7 @@ export function ComposerBar({
   uploadingAttachment,
   onUploadFile,
   onRemoveAttachment,
+  onPdfSelection,
   contextStats,
   autoCompactTokens,
   modelMaxTokens = 128_000,
@@ -237,8 +241,16 @@ export function ComposerBar({
             <div className="v2-attach-strip">
               {attachments.map((att) => (
                 <span key={att.attachment_id} className="v2-attach-pill" title={`${att.parser_used} · ${att.char_count} 字符`}>
-                  <span className="v2-attach-name">{att.file_name}{Date.parse(att.expires_at) <= Date.now()
-                    ? (language === "en" ? " · Expired" : " · 已过期") : ""}</span>
+                  {att.pdf_pages && canManage && Date.parse(att.expires_at) > Date.now() ?
+                    <PdfButton en={en} source={{ attachment_id: att.attachment_id, file_name: att.file_name,
+                      page: att.pdf_selection?.page, figure: att.pdf_selection?.figure }}
+                      label={att.file_name + (att.pdf_selection ? ` · ${en ? "p." : "第"}${att.pdf_selection.page}${en ? "" : "页"}` +
+                        (att.pdf_selection.vision ? en ? " · image" : " · 附图" : en ? " · text" : " · 文字")
+                        : en ? " · View PDF" : " · 查看原页")}
+                      selection={att.pdf_selection} target={pdfRecipient(modelRegistry, interactionMode)}
+                      onPick={selection => onPdfSelection(att.attachment_id, selection)}/> :
+                    <span className="v2-attach-name">{att.file_name}{Date.parse(att.expires_at) <= Date.now()
+                      ? (language === "en" ? " · Expired" : " · 已过期") : ""}</span>}
                   <button
                     type="button"
                     className="v2-attach-remove"
@@ -251,7 +263,7 @@ export function ComposerBar({
                 </span>
               ))}
               {uploadingAttachment ? (
-                <span className="v2-attach-pill">正在解析本机文件…</span>
+                <span className="v2-attach-pill">{en ? "Reading local file…" : "正在解析本机文件…"}</span>
               ) : null}
             </div>
           ) : null}

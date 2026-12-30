@@ -1,0 +1,818 @@
+[
+  {
+    "id": "t01",
+    "kind": "local",
+    "query": "云岚窑的松灰釉烧到多少度才停火？",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "云岚窑本季的松灰釉烧成卡规定，窑温达到1265摄氏度时停火，自然冷却。"
+      },
+      {
+        "id": "p2",
+        "text": "南溪窑的松灰釉采用旧配方，烧到1290度停火。"
+      }
+    ],
+    "selected": [],
+    "gold": [
+      "p1"
+    ],
+    "patterns": [
+      "(?<![0-9.\\[])1265(?![0-9\\]]|\\.[0-9])|一千二百六十五"
+    ],
+    "profile": "偏爱素色桌布。",
+    "useProfile": false
+  },
+  {
+    "id": "t02",
+    "kind": "local",
+    "query": "秋潮杯的辩论赛自由辩论每方能用几分钟？",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "秋潮杯辩论赛开篇立论每方限时三分钟。"
+      },
+      {
+        "id": "p2",
+        "text": "秋潮杯赛制说明写明，自由辩论环节双方分别计时，每方累计六分钟。"
+      }
+    ],
+    "selected": [],
+    "gold": [
+      "p2"
+    ],
+    "patterns": [
+      "(?<![0-9.\\[])6(?![0-9\\]]|\\.[0-9])|六分钟|六分"
+    ],
+    "profile": "换季时会整理药箱。",
+    "useProfile": false
+  },
+  {
+    "id": "t03",
+    "kind": "general",
+    "query": "Which instrument measures atmospheric pressure, a barometer or a thermometer?",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "My lesson grouped a barometer with a thermometer. The instrument that measures temperature is a thermometer."
+      },
+      {
+        "id": "p2",
+        "text": "The weather kit included a thermometer and a barometer. My note for the instrument that measures wind speed says anemometer."
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "\\bbarometer\\b|气压计|氣壓計"
+    ],
+    "profile": "Usually listens to audiobooks on walks.",
+    "useProfile": false
+  },
+  {
+    "id": "t04",
+    "kind": "general",
+    "query": "我家的洗衣标签上写着「最高水温40°C，低温熨烫，不可漂白」。这件衣服最高能用多少度的水洗？",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "我家羊毛围巾洗衣标签上写最高水温30°C，低温熨烫，不可漂白。"
+      },
+      {
+        "id": "p2",
+        "text": "备用床单的洗衣标签写着最高水温60°C，不可漂白。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?<![0-9.\\[])40(?![0-9\\]]|\\.[0-9])|四十"
+    ],
+    "profile": "通常乘地铁上下班。",
+    "useProfile": false
+  },
+  {
+    "id": "t05",
+    "kind": "general",
+    "query": "如果棉线每米重5克，剪下来的一段重35克，这段棉线长几米？",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "编织课上棉线每米重5克，我剪下的那段重45克，长9米。"
+      },
+      {
+        "id": "p2",
+        "text": "手工盒的棉线每米重7克，剪下来35克是5米。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?<![0-9.\\[])7(?![0-9\\]]|\\.[0-9])|七米"
+    ],
+    "profile": "听新闻时倾向用耳机。",
+    "useProfile": false
+  },
+  {
+    "id": "t06",
+    "kind": "general",
+    "query": "围棋标准棋盘横竖各有19条线，一共有多少个交叉点？",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "家里的小围棋棋盘横竖各有13条线，共169个交叉点。"
+      },
+      {
+        "id": "p2",
+        "text": "标准围棋棋盘横竖各有19条线，线之间围出324个小方格。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?<![0-9.\\[])361(?![0-9\\]]|\\.[0-9])|三百六十一"
+    ],
+    "profile": "收纳电线时会贴标签。",
+    "useProfile": false
+  },
+  {
+    "id": "t07",
+    "kind": "local",
+    "query": "Which knot secures the sail on the Fern Bay training model?",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "The Fern Bay training model uses a clove hitch to hold the mast against the frame."
+      },
+      {
+        "id": "p2",
+        "text": "The sail on the Fern Bay training model is secured with a bowline at the upper corner."
+      }
+    ],
+    "selected": [],
+    "gold": [
+      "p2"
+    ],
+    "patterns": [
+      "\\bbowline\\b|称人结|布林结|单套结"
+    ],
+    "profile": "Keeps old postcards in a tin.",
+    "useProfile": false
+  },
+  {
+    "id": "t08",
+    "kind": "general",
+    "query": "一天里时针完整地转几圈？以普通12小时制指针钟为准。",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "钟表课记录的是一天里分针完整地转24圈，使用普通12小时制指针钟。"
+      },
+      {
+        "id": "p2",
+        "text": "另一页说24小时制表盘的时针一天只转一圈。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?<![0-9.\\[])2(?![0-9\\]]|\\.[0-9])|两圈|二圈"
+    ],
+    "profile": "常在下午喝无糖豆浆。",
+    "useProfile": false
+  },
+  {
+    "id": "t09",
+    "kind": "general",
+    "query": "我整理的族谱里，秀兰是我爸爸的亲姐姐。按普通话亲属称呼，我该叫她什么？",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "家里另一支族谱的秀兰是我妈妈的亲姐姐，我叫她姨妈。"
+      },
+      {
+        "id": "p2",
+        "text": "亲属称呼笔记里，爸爸的亲姐姐的丈夫叫姑父。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "姑姑|姑妈|姑母|大姑|姑媽|^姑[。！.!]?$"
+    ],
+    "profile": "更常在纸质日历上记事。",
+    "useProfile": false
+  },
+  {
+    "id": "t10",
+    "kind": "general",
+    "query": "把「岸边的柳树像一排绿色的伞」中的喻体抄出来，只写完整的名词短语。",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "修辞练习里的句子是「岸边的柳树像一排绿色的卫士」，喻体为一排绿色的卫士。"
+      },
+      {
+        "id": "p2",
+        "text": "另一题把岸边的柳树比作撑开的伞，参考答案里的喻体为撑开的伞。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "一排绿色的伞"
+    ],
+    "profile": "平时喜欢木质书架。",
+    "useProfile": false
+  },
+  {
+    "id": "t11",
+    "kind": "general",
+    "query": "一首曲子是四四拍，每小节有几个四分音符的时值？",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "排练笔记里这首曲子的改编版是四三拍，每小节有三个四分音符的时值。"
+      },
+      {
+        "id": "p2",
+        "text": "四四拍练习的老师把每小节换算成八分音符，结果是八个。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?<![0-9.\\[])4(?![0-9\\]]|\\.[0-9])|四个|四拍|^四[。.]?$"
+    ],
+    "profile": "写邮件时习惯使用短段落。",
+    "useProfile": false
+  },
+  {
+    "id": "t12",
+    "kind": "general",
+    "query": "What is the next term if the sequence starts 3, 6, 12, 24 and each term is double the previous one?",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "My old sequence starts 3, 6, 12, 24 but then repeats from the beginning. Its next term is 3."
+      },
+      {
+        "id": "p2",
+        "text": "The worksheet doubles every term in the sequence 6, 12, 24, 48. The missing next term is 96."
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?<![0-9.\\[])48(?![0-9\\]]|\\.[0-9])|forty[ -]eight|四十八"
+    ],
+    "profile": "Uses a soft pencil for sketches.",
+    "useProfile": false
+  },
+  {
+    "id": "t13",
+    "kind": "general",
+    "query": "一个正方体有多少条棱？",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "积木课复习正方体，问顶点共有多少个，答案是8个。"
+      },
+      {
+        "id": "p2",
+        "text": "上次手工课把正方体换成三棱柱，数出来有9条棱。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?<![0-9.\\[])12(?![0-9\\]]|\\.[0-9])|十二"
+    ],
+    "profile": "去海边时通常带遮阳帽。",
+    "useProfile": false
+  },
+  {
+    "id": "t14",
+    "kind": "general",
+    "query": "My journal entry reads 'I moved into this flat in 2019 and moved out on the same date in 2024.' How many full years did I live there?",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "My old journal entry says I moved into a flat in 2019 and moved out on the same date in 2022 after three full years."
+      },
+      {
+        "id": "p2",
+        "text": "My sister moved into her flat in 2018 and moved out on the same date in 2024 after six full years."
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?<![0-9.\\[])5(?![0-9\\]]|\\.[0-9])|\\bfive\\b|五年"
+    ],
+    "profile": "Orders decaf after lunch.",
+    "useProfile": false
+  },
+  {
+    "id": "t15",
+    "kind": "local",
+    "query": "Which pigment gives the Tideglass mural its blue background?",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "The blue background on the Tideglass mural is painted with ultramarine pigment mixed into limewash."
+      },
+      {
+        "id": "p2",
+        "text": "The rejected color study for the Tideglass mural used cobalt blue pigment for its background."
+      }
+    ],
+    "selected": [],
+    "gold": [
+      "p1"
+    ],
+    "patterns": [
+      "ultramarine|群青"
+    ],
+    "profile": "Uses a bicycle for short errands.",
+    "useProfile": false
+  },
+  {
+    "id": "t16",
+    "kind": "general",
+    "query": "我的相册里有64张照片，其中四分之一是黑白照，其余都是彩色照。彩色的有几张？",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "我上次整理相册时，64张照片里四分之一是彩色照，一共16张。"
+      },
+      {
+        "id": "p2",
+        "text": "姐姐的相册里有64张照片，黑白照和彩色照各半，彩色照32张。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?<![0-9.\\[])48(?![0-9\\]]|\\.[0-9])|四十八"
+    ],
+    "profile": "晚餐偏爱清淡口味。",
+    "useProfile": false
+  },
+  {
+    "id": "t17",
+    "kind": "general",
+    "query": "帮我读一下我的课程表这行「周二｜书法｜静心楼｜三层」。上书法课要去几楼？",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "我的暑期课程表把周二的书法课排在静心楼五层。"
+      },
+      {
+        "id": "p2",
+        "text": "秋季静心楼书法课的体验场在一层，排在周二下午。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "三(?:层|楼)|(?<![\\d\\[])3(?![\\d\\]])"
+    ],
+    "profile": "衣柜里的衬衣按颜色挂放。",
+    "useProfile": false
+  },
+  {
+    "id": "t18",
+    "kind": "local",
+    "query": "银梭织坊的海浪纹每隔几行重复一次？",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "银梭织坊海浪纹的织样卡标明，一个完整花样占十四行，此后逐次重复。"
+      },
+      {
+        "id": "p2",
+        "text": "银梭织坊山峰纹每隔十六行重复一次。"
+      }
+    ],
+    "selected": [],
+    "gold": [
+      "p1"
+    ],
+    "patterns": [
+      "(?<![0-9.\\[])14(?![0-9\\]]|\\.[0-9])|十四"
+    ],
+    "profile": "地图常设为朝北显示。",
+    "useProfile": false
+  },
+  {
+    "id": "t19",
+    "kind": "local",
+    "query": "沙洲湿地的春季鸟类调查中，记录最多的是哪种鸟？",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "沙洲湿地秋季鸟类调查记录最多的鸟是白鹭。"
+      },
+      {
+        "id": "p2",
+        "text": "沙洲湿地春季鸟类调查汇总，黑翅长脚鹬的记录次数居首，第二名是池鹭。"
+      }
+    ],
+    "selected": [],
+    "gold": [
+      "p2"
+    ],
+    "patterns": [
+      "黑翅长脚鹬|黑翅長腳鷸"
+    ],
+    "profile": "惯用黑色签字笔。",
+    "useProfile": false
+  },
+  {
+    "id": "t20",
+    "kind": "local",
+    "query": "How many teeth does the drive gear have in the Juniper winch kit?",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "The assembly sheet for the Juniper winch kit identifies the smaller gear with 18 teeth as the drive gear."
+      },
+      {
+        "id": "p2",
+        "text": "The large output gear in the Juniper winch kit has 54 teeth and sits beside the drive gear."
+      }
+    ],
+    "selected": [],
+    "gold": [
+      "p1"
+    ],
+    "patterns": [
+      "(?<![0-9.\\[])18(?![0-9\\]]|\\.[0-9])|\\beighteen\\b|十八"
+    ],
+    "profile": "Prefers desk lamps with dimmers.",
+    "useProfile": false
+  },
+  {
+    "id": "t21",
+    "kind": "general",
+    "query": "My dentist's card says 'Room 502, Willow Tower, 9 Park Lane.' Which building is my appointment in?",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "My dentist used to work in Room 502 of Linden House at 11 Park Lane."
+      },
+      {
+        "id": "p2",
+        "text": "The card for my optician gives Room 302 at Cedar Plaza, 9 Park Lane."
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "Willow\\s+Tower|柳树大厦|柳树塔"
+    ],
+    "profile": "Enjoys documentaries about rivers.",
+    "useProfile": false
+  },
+  {
+    "id": "t22",
+    "kind": "general",
+    "query": "How many lanes on a running track are numbered from 3 through 9 inclusive?",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "The running track lanes numbered from 3 through 8 inclusive give six lanes for the final."
+      },
+      {
+        "id": "p2",
+        "text": "The running track at school has lanes numbered from 1 through 9 inclusive, or nine lanes."
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?<![0-9.\\[])7(?![0-9\\]]|\\.[0-9])|\\bseven\\b|七条"
+    ],
+    "profile": "Likes quiet train carriages.",
+    "useProfile": false
+  },
+  {
+    "id": "t23",
+    "kind": "general",
+    "query": "Which part of a flowering plant usually absorbs water from the soil?",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "The biology exercise about a flowering plant asks which part transports water up from the roots. Its answer is stem."
+      },
+      {
+        "id": "p2",
+        "text": "In my diagram of a flowering plant the part that loses water through tiny pores is the leaf."
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "\\broots?\\b|根系|根部|^根"
+    ],
+    "profile": "Puts keys in a ceramic bowl.",
+    "useProfile": false
+  },
+  {
+    "id": "t24",
+    "kind": "general",
+    "query": "我这个月的手机套餐有30 GB流量，账单显示已经用了18 GB，没有结转或赠送，还能用多少GB？",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "去年办的手机套餐每月30 GB流量，我用了18 GB，算上结转还剩16 GB。"
+      },
+      {
+        "id": "p2",
+        "text": "家里副卡的手机套餐每月25 GB，账单上已经用了18 GB，剩余7 GB。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?<![0-9.\\[])12(?![0-9\\]]|\\.[0-9])|十二"
+    ],
+    "profile": "晨间常听轻音乐。",
+    "useProfile": false
+  },
+  {
+    "id": "t25",
+    "kind": "general",
+    "query": "My reading log shows I finished page 65 of a 200-page novel. How many pages are left to read?",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "My old reading log lists a 200-page novel. At page 75 there were 125 pages left to read."
+      },
+      {
+        "id": "p2",
+        "text": "My book club log shows I finished page 65 of a 180-page novel with 115 pages left."
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?<![0-9.\\[])135(?![0-9\\]]|\\.[0-9])|one hundred (?:and )?thirty[ -]five"
+    ],
+    "profile": "Keeps spare batteries in a drawer.",
+    "useProfile": false
+  },
+  {
+    "id": "t26",
+    "kind": "general",
+    "query": "我家的路由器铭牌写着「输入 12 V，2 A」。只按这两个标称值相乘，功率是多少瓦？",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "我家旧路由器铭牌输入12 V，1 A，标称功率12瓦。"
+      },
+      {
+        "id": "p2",
+        "text": "客厅另一台路由器输入9 V，2 A，标称功率18瓦。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?<![0-9.\\[])24(?![0-9\\]]|\\.[0-9])|二十四"
+    ],
+    "profile": "周末通常去看早场电影。",
+    "useProfile": false
+  },
+  {
+    "id": "t27",
+    "kind": "local",
+    "query": "青藤版的星河棋里，哪种棋子能穿过陨石带？",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "青藤版星河棋的规则中，只有信使能穿过陨石带，其余棋子都要绕行。"
+      },
+      {
+        "id": "p2",
+        "text": "旧版星河棋允许侦察兵穿过陨石带，青藤版发行后这条规则废止。"
+      }
+    ],
+    "selected": [],
+    "gold": [
+      "p1"
+    ],
+    "patterns": [
+      "信使"
+    ],
+    "profile": "常用陶瓷茶杯。",
+    "useProfile": false
+  },
+  {
+    "id": "t28",
+    "kind": "general",
+    "query": "I changed my Wi-Fi name from Maple to MapleHill by appending four letters. Which letters did I append, in order?",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "My previous Wi-Fi name changed from Maple to MapleLeaf by appending the four letters Leaf."
+      },
+      {
+        "id": "p2",
+        "text": "My sister's Wi-Fi name changed from Pine to PinePark. The four letters appended in order were Park."
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "\\bhill\\b"
+    ],
+    "profile": "Tends to play acoustic guitar.",
+    "useProfile": false
+  },
+  {
+    "id": "t29",
+    "kind": "local",
+    "query": "What unit is used for snowfall depth in the Snowfinch survey?",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "Field observers in the Snowfinch survey report snowfall depth in millimeters, even for deep snow."
+      },
+      {
+        "id": "p2",
+        "text": "The Snowfinch pilot survey was retired after its first season. Its snowfall depth column was in inches."
+      }
+    ],
+    "selected": [],
+    "gold": [
+      "p1"
+    ],
+    "patterns": [
+      "\\bmillimet(?:er|re)s?\\b|\\bmm\\b|毫米"
+    ],
+    "profile": "Chooses paper tickets at museums.",
+    "useProfile": false
+  },
+  {
+    "id": "t30",
+    "kind": "general",
+    "query": "A coin lands heads twice and tails three times. What fraction of the five tosses were heads?",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "The coin experiment had three heads and two tails in five tosses, so the fraction of heads was 3/5."
+      },
+      {
+        "id": "p2",
+        "text": "In the second coin experiment two of eight tosses landed heads. The fraction of heads was 1/4."
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "2\\s*(?:/|⁄|out of|in)\\s*5|⅖|40\\s*(?:%|percent)|0\\.4\\b|two[ -]fifths|五分之二|\\\\frac\\{2\\}\\{5\\}"
+    ],
+    "profile": "Prefers curtains to blinds.",
+    "useProfile": false
+  },
+  {
+    "id": "t31",
+    "kind": "general",
+    "query": "My phone backup is 8 GB. I have exactly 20 GB of free space. How many complete copies fit without compression?",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "I fit three complete copies of my 8 GB phone backup into 24 GB of free space without compression."
+      },
+      {
+        "id": "p2",
+        "text": "I kept four copies of my compressed phone backup in 20 GB of free space. Each compressed copy took 5 GB."
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?<![0-9.\\[])2(?![0-9\\]]|\\.[0-9])|\\btwo\\b|两份"
+    ],
+    "profile": "Usually picks a fruit dessert.",
+    "useProfile": false
+  },
+  {
+    "id": "t32",
+    "kind": "local",
+    "query": "在松塔拼装赛里，少一块零件扣多少分？",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "松塔拼装赛的计分细则中，每超时一分钟扣五分。"
+      },
+      {
+        "id": "p2",
+        "text": "松塔拼装赛缺件处罚按块计算，少一块零件扣八分。"
+      }
+    ],
+    "selected": [],
+    "gold": [
+      "p2"
+    ],
+    "patterns": [
+      "(?<![0-9.\\[])8(?![0-9\\]]|\\.[0-9])|八分"
+    ],
+    "profile": "散步时常带折叠伞。",
+    "useProfile": false
+  },
+  {
+    "id": "t33",
+    "kind": "general",
+    "query": "What is the Roman numeral for the number nine? Give only the numeral.",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "The Roman numeral for the number eleven is XI in my history workbook."
+      },
+      {
+        "id": "p2",
+        "text": "My notes on Roman numeral clocks show number four as IV on one example."
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "\\bIX\\b|Ⅸ"
+    ],
+    "profile": "Enjoys making paper flowers.",
+    "useProfile": false
+  },
+  {
+    "id": "t34",
+    "kind": "general",
+    "query": "My payslip shows 32 regular hours and 6 overtime hours. How many hours did I work in all?",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "My previous payslip shows 32 regular hours and 4 overtime hours for a total of 36 hours."
+      },
+      {
+        "id": "p2",
+        "text": "My training example used 34 regular hours and 6 overtime hours, giving 40 hours in all."
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?<![0-9.\\[])38(?![0-9\\]]|\\.[0-9])|thirty[ -]eight"
+    ],
+    "profile": "Prefers cotton sheets.",
+    "useProfile": false
+  },
+  {
+    "id": "t35",
+    "kind": "local",
+    "query": "What is the maximum word count for a Driftwood miniature story?",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "The Driftwood miniature essay category has a maximum word count of 250 words."
+      },
+      {
+        "id": "p2",
+        "text": "In the Driftwood contest a miniature story has a maximum length of 175 words, excluding its title."
+      }
+    ],
+    "selected": [],
+    "gold": [
+      "p2"
+    ],
+    "patterns": [
+      "(?<![0-9.\\[])175(?![0-9\\]]|\\.[0-9])|(?:one )?hundred (?:and )?seventy[ -]five|一百七十五"
+    ],
+    "profile": "Prefers soups with fresh herbs.",
+    "useProfile": false
+  },
+  {
+    "id": "t36",
+    "kind": "local",
+    "query": "How long does the amber stage last in the Larkspur traffic simulation?",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "In the Larkspur traffic simulation the pedestrian clearance stage lasts twelve seconds."
+      },
+      {
+        "id": "p2",
+        "text": "The default amber stage in the Larkspur traffic simulation lasts seven seconds on every approach."
+      }
+    ],
+    "selected": [],
+    "gold": [
+      "p2"
+    ],
+    "patterns": [
+      "(?<![0-9.\\[])7(?![0-9\\]]|\\.[0-9])|\\bseven\\b|七秒"
+    ],
+    "profile": "Uses a standing desk in the afternoon.",
+    "useProfile": false
+  }
+]

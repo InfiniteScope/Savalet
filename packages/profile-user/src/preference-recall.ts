@@ -29,7 +29,7 @@ const has = (text: string, name: string) => mark(text, name) !== text;
 
 // "给我介绍几种常见花卉" and "How do I ...?" are ordinary tasks. Require
 // the speaker, the standing choice and the question independently.
-function personalQuestion(query: string) {
+export function personalQuestion(query: string) {
   if (query.length > 160 || /[\r\n]/u.test(query)) return false;
   const s = norm(query);
   if (!/(?<![给帮替对向让])我(?!们)|\b(?:i|my)\b/u.test(s) ||

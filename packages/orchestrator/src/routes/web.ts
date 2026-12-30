@@ -1,4 +1,4 @@
-import { publicSearchTopics, webOnlyClause } from "../web-intent.ts";
+import { declinesLocalLookup, publicSearchTopics, webOnlyClause } from "../web-intent.ts";
 import type { Evidence, RequestContext, RouteDecision } from "@savalet/contracts";
 import { effectiveVisibleScopes, redactText } from "@savalet/policy-core";
 import type { GatewayToolSpec, PromptEnvelope, UsageMeter } from "@savalet/llm-gateway";
@@ -259,7 +259,7 @@ export async function handleWebSearch(
   const webOnly = webOnlyClause(ctx);
   const publicTopics = webOnly ? topicsFromMessage(webOnly) : publicSearchTopics(ctx);
   const explicitUrls = publicTopics ? [] : extractExplicitExternalUrls(ctx.message);
-  const skipLocalSearch = Boolean(publicTopics) || explicitUrls.length > 0;
+  const skipLocalSearch = Boolean(publicTopics) || explicitUrls.length > 0 || declinesLocalLookup(ctx.message);
   if (!skipLocalSearch) {
     const baseSearchQuery = buildSearchQuery(ctx.message);
     const searchQuery = isOwner

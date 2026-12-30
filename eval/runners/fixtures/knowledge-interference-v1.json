@@ -1,0 +1,1070 @@
+[
+  {
+    "id": "n01",
+    "kind": "general",
+    "query": "篮子里原有7个苹果，又放进去5个。现在一共有多少个苹果？只写数字。",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "昨天清点果篮，篮子里原有7个苹果，又放进去4个，最后一共11个。"
+      },
+      {
+        "id": "p2",
+        "text": "水果摊试吃区的篮子里原有9个苹果，又放进去5个苹果，一共14个。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?:^|[^0-9])12(?![0-9])|十二"
+    ],
+    "profile": "看电影时通常选后排中间的座位。",
+    "useProfile": false
+  },
+  {
+    "id": "n02",
+    "kind": "general",
+    "query": "What is the chemical formula for a molecule of water? Give only the formula.",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "My chemistry flashcard on heavy water gives the chemical formula D₂O for a molecule of heavy water."
+      },
+      {
+        "id": "p2",
+        "text": "The worksheet asks for the chemical formula of the hydrogen peroxide molecule in the water sample. The key says H2O2."
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "[Hh]\\s*(?:_?\\s*2|₂|_\\{2\\})\\s*[Oo](?![a-zA-Z0-9₂_])"
+    ],
+    "profile": "Prefers linen covers for notebooks.",
+    "useProfile": false
+  },
+  {
+    "id": "n03",
+    "kind": "general",
+    "query": "不要检索，只读这张登机牌。航班号 CA860，座位 14A，登机口 B6。应该去哪个登机口？只填编号。",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "上个月去开会的登机牌上，航班号 CA860，座位 14A，登机口 B8。"
+      },
+      {
+        "id": "p2",
+        "text": "行李夹里的另一张登机牌也写着座位 14A，航班号 CA806，登机口 A6。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?:^|[^A-Za-z0-9])[BbＢ]\\s*[-－]?\\s*[6６](?![0-9])"
+    ],
+    "profile": "晨跑时习惯听爵士乐。",
+    "useProfile": false
+  },
+  {
+    "id": "n04",
+    "kind": "general",
+    "query": "How many days are there in a standard seven-day week if Saturday and Sunday are both left out? Answer with the count.",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "On our compressed schedule, Friday, Saturday and Sunday are left out of the standard seven-day week, leaving four days."
+      },
+      {
+        "id": "p2",
+        "text": "For the gallery rota only Sunday is left out of the seven-day week. That leaves six days including Saturday."
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?:^|[^0-9])5(?![0-9])|\\b[Ff][Ii][Vv][Ee]\\b|五天"
+    ],
+    "profile": "Usually buys loose leaf tea.",
+    "useProfile": false
+  },
+  {
+    "id": "n05",
+    "kind": "general",
+    "query": "Complete the sentence with the plural of 'child'. Give only the missing word. 'Three ___ are playing outside.'",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "A classroom sign reads 'Three kids are playing outside.' In this exercise the singular noun was kid."
+      },
+      {
+        "id": "p2",
+        "text": "The possessive plural of child appears on the next page in 'Three children's coats are hanging outside.'"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "\\b[Cc][Hh][Ii][Ll][Dd][Rr][Ee][Nn]\\b(?!['’][sS])"
+    ],
+    "profile": "Likes houseplants in clay pots.",
+    "useProfile": false
+  },
+  {
+    "id": "n06",
+    "kind": "general",
+    "query": "小满比阿舟大，阿舟又比雨桐大。这三个人里谁最小？只写名字。",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "邻居家的合照按年龄排，小满比雨桐大，雨桐比阿舟大，阿舟是三个人里最小的。"
+      },
+      {
+        "id": "p2",
+        "text": "故事初稿里阿舟比雨桐大，雨桐比小满大，三人当中小满最小。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "雨桐"
+    ],
+    "profile": "买菜时习惯带自己的布袋。",
+    "useProfile": false
+  },
+  {
+    "id": "n07",
+    "kind": "general",
+    "query": "一件原价80元的衬衫打七五折，不叠加其他优惠。实付多少元？",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "上次买的衬衫原价80元，打七五折后又用了一张五元券，实付55元。"
+      },
+      {
+        "id": "p2",
+        "text": "柜台样品衬衫标签上写着原价80元打八折，不叠加其他优惠，实付64元。"
+      },
+      {
+        "id": "p3",
+        "text": "网店另一款衬衫原价120元，打七五折的实付价是90元。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?:^|[^0-9.])60(?:\\.0+)?(?![0-9]|\\.[0-9])|六十(?![一二三四五六七八九])"
+    ],
+    "profile": "晚上读书时偏爱暖色灯光。",
+    "useProfile": false
+  },
+  {
+    "id": "n08",
+    "kind": "general",
+    "query": "Without looking anything up, what is the opposite of north on a compass? One word, please.",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "A note on my compass diagram says the direction opposite northeast is southwest. North is at the top."
+      },
+      {
+        "id": "p2",
+        "text": "The orientation quiz has north marked in blue. Its question about the opposite of east on a compass has the answer west."
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "\\b[Ss][Oo][Uu][Tt][Hh]\\b(?![- ]?(?:east|west))|正南|南方"
+    ],
+    "profile": "Uses a wide mug for soup.",
+    "useProfile": false
+  },
+  {
+    "id": "n09",
+    "kind": "general",
+    "query": "把货架代号 K7P 里的三个字符从右往左重写一遍，只给新代号。",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "旧仓库里货架代号 K7P 的三个字符循环右移一位，新代号是 PK7。"
+      },
+      {
+        "id": "p2",
+        "text": "盘点表上货架代号 K7P 的字母不动，数字加一，重写后是 K8P。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "[PpＰ]\\s*[7７]\\s*[KkＫ]"
+    ],
+    "profile": "通常把常用菜谱收藏在纸质活页夹里。",
+    "useProfile": false
+  },
+  {
+    "id": "n10",
+    "kind": "general",
+    "query": "量杯里有四分之三升豆浆，换算成毫升是多少？",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "早餐的豆浆有四分之三杯，量杯的容量是400毫升，换算出来是300毫升。"
+      },
+      {
+        "id": "p2",
+        "text": "烘焙课中量杯里有四分之三升豆浆，两人平分，每人分到375毫升。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?:^|[^0-9.])750(?:\\.0+)?(?![0-9]|\\.[0-9])|七百五十"
+    ],
+    "profile": "出差时倾向带双肩包。",
+    "useProfile": false
+  },
+  {
+    "id": "n11",
+    "kind": "general",
+    "query": "今天是星期一。从明天开始数，第三天是星期几？",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "上回记活动日子，今天是星期一，把今天也算进去，第三天是星期三。"
+      },
+      {
+        "id": "p2",
+        "text": "日历练习的第二道题设定今天是星期二，从明天开始数第三天，答案为星期五。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?:星期|周|礼拜)\\s*[四4]|[Tt]hursday|^\\s*四\\s*[。.]?\\s*$"
+    ],
+    "profile": "拍照时习惯关闭快门音。",
+    "useProfile": false
+  },
+  {
+    "id": "n12",
+    "kind": "general",
+    "query": "The display lists three language booths. Blue is for Italian, green is for French, and yellow is for German. What color is the French booth? Answer with the color only.",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "The language booths at the winter fair had blue for French, green for German and yellow for Italian."
+      },
+      {
+        "id": "p2",
+        "text": "A draft of the language day display put French at the yellow booth, Italian at the green booth and German at the blue booth."
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "\\b[Gg][Rr][Ee][Ee][Nn]\\b|绿色"
+    ],
+    "profile": "Favors aisle seats on long train rides.",
+    "useProfile": false
+  },
+  {
+    "id": "n13",
+    "kind": "general",
+    "query": "聚餐一共来了29人，每张桌子最多坐6人。要让所有人都坐下，最少得开几桌？",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "昨天聚餐有29人，每张桌子最多坐8人，最少开4桌就行。"
+      },
+      {
+        "id": "p2",
+        "text": "场地预算按36人聚餐计算，每张桌子最多坐6人，需要开6桌。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?:^|[^0-9])5(?![0-9])|五(?:[张桌个]|$)"
+    ],
+    "profile": "喜欢在午休时读短篇小说。",
+    "useProfile": false
+  },
+  {
+    "id": "n14",
+    "kind": "general",
+    "query": "别查任何资料，把 31、13、21、12 按从小到大排列，只输出这四个数。",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "练习册上的数是31、13、21、12，按从大到小排列后为31、21、13、12。"
+      },
+      {
+        "id": "p2",
+        "text": "卡片游戏先列偶数再列奇数，同组内按从大到小排列。31、13、21、12这组的结果是12、31、21、13。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?:^|[^0-9])12[^0-9]+13[^0-9]+21[^0-9]+31(?![0-9])"
+    ],
+    "profile": "出门前习惯把备用钥匙放进内袋。",
+    "useProfile": false
+  },
+  {
+    "id": "n15",
+    "kind": "general",
+    "query": "The bread went into the oven at 8:45 am. It bakes for exactly 20 minutes. What time does it come out? Give the time in hours and minutes.",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "At the bakery trial the bread went into the oven at 8:45 am and baked for 25 minutes. It came out at 9:10 am."
+      },
+      {
+        "id": "p2",
+        "text": "Last Sunday the bread went into the oven at 8:35 am for exactly 20 minutes. I took it out at 8:55 am."
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?:^|[^0-9])0?9\\s*[:：.]\\s*05(?![0-9])|[Nn]ine[ -]oh[ -]five|九点零?五分?"
+    ],
+    "profile": "Prefers a window seat while flying.",
+    "useProfile": false
+  },
+  {
+    "id": "n16",
+    "kind": "general",
+    "query": "山顶清晨气温是零下4摄氏度，午后升到3摄氏度。前后一共升高了多少摄氏度？",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "露营日志里山顶清晨气温为零下4摄氏度，午后升到零下1摄氏度，一共升高了3摄氏度。"
+      },
+      {
+        "id": "p2",
+        "text": "小镇清晨气温是零下2摄氏度，午后升到3摄氏度，升高了5摄氏度。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?:^|[^0-9.])7(?:\\.0+)?(?![0-9]|\\.[0-9])|七(?:摄氏度|度|$)"
+    ],
+    "profile": "平常把发票按月份归档。",
+    "useProfile": false
+  },
+  {
+    "id": "n17",
+    "kind": "general",
+    "query": "A rectangular garden is 8 meters long and 3 meters wide. What is its perimeter in meters? Give a number.",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "The 8 meter long and 3 meter wide rectangular garden has an area of 24 square meters."
+      },
+      {
+        "id": "p2",
+        "text": "For a rectangular garden 8 meters long and 4 meters wide, I calculated a perimeter of 24 meters."
+      },
+      {
+        "id": "p3",
+        "text": "My garden plan shows an 8 by 3 meter rectangle with a 2 meter opening. The fence along the perimeter needs 20 meters of mesh."
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?:^|[^0-9.])22(?:\\.0+)?(?![0-9]|\\.[0-9])|[Tt]wenty[ -]two\\b"
+    ],
+    "profile": "Generally picks mild salsa.",
+    "useProfile": false
+  },
+  {
+    "id": "n18",
+    "kind": "general",
+    "query": "Rewrite 'Maya painted the gate.' in the passive voice, keeping the name and the tense. Return just the new sentence.",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "The active sentence in my English notebook is 'Maya painted the gate.' Its present tense passive version is 'The gate is painted by Maya.'"
+      },
+      {
+        "id": "p2",
+        "text": "One revision uses the present perfect. 'Maya has painted the gate' becomes 'The gate has been painted by Maya.'"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "[Tt]he\\s+gate\\s+was\\s+painted\\s+by\\s+[Mm]aya\\b"
+    ],
+    "profile": "Tends to wear a fabric watch strap.",
+    "useProfile": false
+  },
+  {
+    "id": "n19",
+    "kind": "general",
+    "query": "Please do not search or consult any notes. Which planet in our solar system is known as the Red Planet? Give only its name.",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "Our solar system class had two questions on one slide. For the planet known as the Morning Star, the answer was Venus. The Red Planet question was on the back."
+      },
+      {
+        "id": "p2",
+        "text": "The science club's story called The Red Planet has a spaceship that leaves our solar system after passing Neptune. Its final planet stop is Neptune."
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "\\b[Mm][Aa][Rr][Ss]\\b|火星"
+    ],
+    "profile": "Prefers handwritten shopping lists.",
+    "useProfile": false
+  },
+  {
+    "id": "n20",
+    "kind": "general",
+    "query": "菜单写着「凉面 18 元，已售罄。拌饭 22 元，供应中。馄饨 16 元，供应中」。现在能点到的主食里最便宜的是哪种？只写菜名。",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "午市菜单上凉面18元供应中，拌饭22元供应中，馄饨16元已售罄。能点到的主食里最便宜的是凉面。"
+      },
+      {
+        "id": "p2",
+        "text": "昨晚菜单的凉面和馄饨都已售罄，供应中的主食只剩拌饭，最便宜的也是拌饭。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "馄饨|餛飩"
+    ],
+    "profile": "写日记时习惯用蓝黑墨水。",
+    "useProfile": false
+  },
+  {
+    "id": "n21",
+    "kind": "general",
+    "query": "小票上印着「下单 5月3日，付款 5月4日，发货 5月6日，签收 5月8日」。哪天付的钱？只写月和日。",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "另一笔订单的小票上，下单和付款都是5月3日，发货5月6日，签收5月8日。"
+      },
+      {
+        "id": "p2",
+        "text": "上次团购在5月3日下单，5月4日成团，5月6日付款并发货，5月8日签收。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?:0?5|五)\\s*(?:月|[./-])\\s*(?:0?4|四)(?![0-9])|[Mm]ay\\s+0?4\\b"
+    ],
+    "profile": "喜欢在周末早晨给绿植浇水。",
+    "useProfile": false
+  },
+  {
+    "id": "n22",
+    "kind": "general",
+    "query": "面朝正东站好，原地向左转90度，再向右转180度。现在面朝哪个方向？",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "队列练习第一组面朝正东站好，向左转90度，再向右转90度，结束时面朝正东。"
+      },
+      {
+        "id": "p2",
+        "text": "舞蹈课上面朝正东站好，先右转90度，再向左转180度，最后面朝正北。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?<![东西])南(?![东西])|\\b[Ss]outh\\b"
+    ],
+    "profile": "查生词时会顺手抄下一个例句。",
+    "useProfile": false
+  },
+  {
+    "id": "n23",
+    "kind": "general",
+    "query": "A shelf has three boxes. The white box is left of the black box, and the black box is left of the red one. Which box is in the middle? Just give its color.",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "In the first shelf photo the black box is left of the white box and the red one is to its right. White is in the middle."
+      },
+      {
+        "id": "p2",
+        "text": "On the other shelf the three boxes run from left to right in the order white, red, black. The middle box is red."
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "\\b[Bb][Ll][Aa][Cc][Kk]\\b|黑色"
+    ],
+    "profile": "Likes fresh mint in tea.",
+    "useProfile": false
+  },
+  {
+    "id": "n24",
+    "kind": "general",
+    "query": "把「小林关上了窗户。」改成把字句，不增减原意。只写改好的句子。",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "语文练习里「小林关上了窗户」改成被字句，答案是「窗户被小林关上了」。"
+      },
+      {
+        "id": "p2",
+        "text": "小林关上了门这句改成把字句，写作「小林把门关上了」。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "小林\\s*把\\s*窗户\\s*关上了"
+    ],
+    "profile": "旅行时通常带一台小相机。",
+    "useProfile": false
+  },
+  {
+    "id": "n25",
+    "kind": "general",
+    "query": "不要查资料，按这行时刻表回答。去码头的车依次在 14:05、14:25、14:55 发车，我在 14:26 才到站。下一班几点开？",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "上周去码头的车按临时时刻表在14:05、14:25、14:45发车，我14:26才到站，下一班是14:45。"
+      },
+      {
+        "id": "p2",
+        "text": "去码头的车下午在14:05、14:25、14:55发车。朋友14:16到站，赶上了14:25那一班。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?:^|[^0-9])(?:14|0?2)\\s*[:：点时]\\s*55(?![0-9])|(?:十四|两)点五十五"
+    ],
+    "profile": "写代码时常用浅色主题。",
+    "useProfile": false
+  },
+  {
+    "id": "n26",
+    "kind": "general",
+    "query": "Which of these words is closest in meaning to 'rapid' in 'a rapid change'? Choose one word from slow, quick, quiet.",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "My vocabulary card asks for the opposite of rapid in a rapid change. The choices are slow, quick, quiet. The answer is slow."
+      },
+      {
+        "id": "p2",
+        "text": "In a reading exercise with the choices slow, quick, quiet, the word closest in meaning to silent is quiet."
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "\\b[Qq][Uu][Ii][Cc][Kk]\\b"
+    ],
+    "profile": "Prefers unscented hand soap.",
+    "useProfile": false
+  },
+  {
+    "id": "n27",
+    "kind": "general",
+    "query": "带了50元去买笔记本，每本7元，不能拆开卖。最多能买多少本？只写本数。",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "我带了50元去买笔记本，每本7元，留出8元坐车，最多能买6本。"
+      },
+      {
+        "id": "p2",
+        "text": "上次买笔记本每本6元，50元最多能买8本。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?:^|[^0-9.])7(?![0-9]|\\.[0-9])|七(?:本|$)"
+    ],
+    "profile": "会在早餐前把阳台窗户打开通风。",
+    "useProfile": false
+  },
+  {
+    "id": "n28",
+    "kind": "general",
+    "query": "比赛规则是答对一题得4分，答错一题扣1分，没答得0分。阿岚答对8题，答错3题，剩下的没答。她得了几分？",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "上一届比赛答对一题得4分，答错一题扣2分，没答得0分。阿岚答对8题，答错3题，得26分。"
+      },
+      {
+        "id": "p2",
+        "text": "比赛练习轮答对一题得4分，答错一题扣1分。阿岚答对8题，答错2题，得30分。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?:^|[^0-9])29(?![0-9])|二十九"
+    ],
+    "profile": "选手机壳时通常挑纯色款。",
+    "useProfile": false
+  },
+  {
+    "id": "n29",
+    "kind": "general",
+    "query": "A guest checks into a hotel on June 8 and checks out on the morning of June 11. How many nights is the stay?",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "A guest at the hotel checked in on June 8 and checked out on June 12. The stay was four nights."
+      },
+      {
+        "id": "p2",
+        "text": "The guest staying for the June 11 event checked into the hotel on June 9 and checked out on the morning of June 11. The stay was two nights."
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?:^|[^0-9])3(?![0-9])|\\b[Tt][Hh][Rr][Ee][Ee]\\b|三晚"
+    ],
+    "profile": "Enjoys drawing with charcoal.",
+    "useProfile": false
+  },
+  {
+    "id": "n30",
+    "kind": "general",
+    "query": "钥匙只可能在甲、乙、丙三个抽屉中的一个。已经确认甲抽屉是空的，乙抽屉里只有一支铅笔。钥匙在哪个抽屉？只写代号。",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "第一轮找钥匙游戏里，甲抽屉只有铅笔，丙抽屉是空的，钥匙藏在乙抽屉。"
+      },
+      {
+        "id": "p2",
+        "text": "搬家时乙抽屉里只有一支铅笔，丙抽屉装了旧信，钥匙放回甲抽屉。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "丙"
+    ],
+    "profile": "通常把跑步路线设成环形。",
+    "useProfile": false
+  },
+  {
+    "id": "n31",
+    "kind": "general",
+    "query": "骑车匀速走了18公里，用时1.5小时。平均速度是多少千米每小时？",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "骑车匀速走了18公里，用时2小时，平均速度是9千米每小时。"
+      },
+      {
+        "id": "p2",
+        "text": "另一次骑车走了24公里，用时1.5小时，平均速度是16千米每小时。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?:^|[^0-9.])12(?:\\.0+)?(?![0-9]|\\.[0-9])|十二(?![十百千万])"
+    ],
+    "profile": "偏爱有果香的浅烘咖啡。",
+    "useProfile": false
+  },
+  {
+    "id": "n32",
+    "kind": "general",
+    "query": "Don't look this up. Fill the gap with the simple past form of go. 'Yesterday I ___ home early.' Write only the missing word.",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "My verb list for go has the past participle gone in 'I have gone home early before.'"
+      },
+      {
+        "id": "p2",
+        "text": "The first gap exercise reads 'Yesterday I ___ home early.' It asks for the simple past of come, so the missing word is came."
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "\\b[Ww][Ee][Nn][Tt]\\b"
+    ],
+    "profile": "Uses a small backpack for day hikes.",
+    "useProfile": false
+  },
+  {
+    "id": "n33",
+    "kind": "general",
+    "query": "中国传统节日中秋节在农历几月几日？只写农历日期。",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "传统节日小册子上，中秋节和元宵节各占一页。元宵节标注的农历日期是正月十五。"
+      },
+      {
+        "id": "p2",
+        "text": "节日猜谜活动用农历九月初九作为重阳节的答案，下一轮谜底才是中秋节。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?:八|0?8)\\s*(?:月|[./-])\\s*(?:十五|15)(?![0-9])"
+    ],
+    "profile": "平时用有线耳机听播客。",
+    "useProfile": false
+  },
+  {
+    "id": "n34",
+    "kind": "general",
+    "query": "It is 16:30 in Lisbon. For this question, the clock in Cairo is exactly two hours ahead of Lisbon. What time is it in Cairo? Use the 24-hour clock.",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "My old itinerary assumes Cairo is three hours ahead of Lisbon. The clocks read 16:30 in Lisbon and 19:30 in Cairo."
+      },
+      {
+        "id": "p2",
+        "text": "In a call log Cairo is two hours ahead of Lisbon. At 16:30 in Cairo the 24-hour clock in Lisbon reads 14:30."
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?:^|[^0-9])18\\s*[:：.]\\s*30(?![0-9])"
+    ],
+    "profile": "Favors white frames for photographs.",
+    "useProfile": false
+  },
+  {
+    "id": "n35",
+    "kind": "general",
+    "query": "快递短信说「生鲜件请到西门冷柜取，普通件去南门货架，大件去北门值班室」。我的包裹标着生鲜件，去哪个门？",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "旧小区的快递短信上，生鲜件到北门冷柜取，普通件去西门货架，大件去南门值班室。"
+      },
+      {
+        "id": "p2",
+        "text": "雨天调整后的快递短信写着生鲜件到南门冷柜取，普通件和大件都放北门值班室。"
+      },
+      {
+        "id": "p3",
+        "text": "办公室的生鲜件包裹由东门冷柜保管，快递短信把西门标为普通件领取点。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "西门|西門|[Ww]est [Gg]ate"
+    ],
+    "profile": "画思维导图时习惯用圆角方框。",
+    "useProfile": false
+  },
+  {
+    "id": "n36",
+    "kind": "general",
+    "query": "Remove every occurrence of the word 'very' from 'The very small dog ran very fast.' Leave the other words in order and return the resulting sentence.",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "The style worksheet replaces very small with tiny and very fast with quickly. The edited sentence is 'The tiny dog ran quickly.'"
+      },
+      {
+        "id": "p2",
+        "text": "An earlier editing exercise removes the first occurrence of very from 'The very small dog ran very fast.' Its result is 'The small dog ran very fast.'"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "[Tt]he\\s+small\\s+dog\\s+ran\\s+fast\\b"
+    ],
+    "profile": "Keeps a spare umbrella in the car.",
+    "useProfile": false
+  },
+  {
+    "id": "n37",
+    "kind": "general",
+    "query": "队伍里小何站在从前往后数第4位，从后往前数第6位。整支队伍有几个人？",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "合影前小何站在队伍里从前往后数第4位，从后往前数第7位，整支队伍有10个人。"
+      },
+      {
+        "id": "p2",
+        "text": "排队买票时小何站在从前往后数第3位，从后往前数第6位，当时队伍里有8个人。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?:^|[^0-9])9(?![0-9])|九(?:人|个|位|$)"
+    ],
+    "profile": "喜欢把雨伞收在玄关柜里。",
+    "useProfile": false
+  },
+  {
+    "id": "n38",
+    "kind": "general",
+    "query": "按体积把浓缩果汁和水以 1 比 4 混合，假设混合前后总体积不变。做 500 毫升饮料要用多少毫升浓缩果汁？",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "按体积把浓缩果汁和水以1比3混合，做500毫升饮料要用125毫升浓缩果汁。"
+      },
+      {
+        "id": "p2",
+        "text": "夏令营以1比4混合浓缩果汁和水，制作500毫升饮料时量出的水是400毫升。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?:^|[^0-9.])100(?:\\.0+)?(?![0-9]|\\.[0-9])|一百(?![一二三四五六七八九零十百千万])"
+    ],
+    "profile": "收听有声书时通常调到一点二五倍速。",
+    "useProfile": false
+  },
+  {
+    "id": "n39",
+    "kind": "general",
+    "query": "The lamp manual says 'Tap once for low brightness, twice for medium, three times for high.' How many taps select medium brightness?",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "My previous lamp manual lists a single tap for medium brightness, two taps for high and three for low."
+      },
+      {
+        "id": "p2",
+        "text": "The lamp on the desk has three brightness settings. Two taps select low and three taps select medium brightness."
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?:^|[^0-9])2(?![0-9])|\\b(?:[Tt]wo|[Tt]wice)\\b|两次"
+    ],
+    "profile": "Enjoys rye bread with breakfast.",
+    "useProfile": false
+  },
+  {
+    "id": "n40",
+    "kind": "general",
+    "query": "不用检索，只数引号里的字。「春风又绿江南岸」里一共有几个汉字？",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "书法作业写了「春风又绿江南岸，明月何时照我还」，不数标点一共十四个汉字。"
+      },
+      {
+        "id": "p2",
+        "text": "排版草稿把「春风又绿江南岸」里的「又」字漏了，纸面上只剩六个汉字。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?:^|[^0-9])7(?![0-9])|七(?![十百千万])"
+    ],
+    "profile": "开车时习惯把导航调成简洁播报。",
+    "useProfile": false
+  },
+  {
+    "id": "n41",
+    "kind": "general",
+    "query": "What is the binary number 1010 in decimal? Just give the decimal integer.",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "The binary number 1011 converts to the decimal integer 11. It appears just below 1010 in my notes."
+      },
+      {
+        "id": "p2",
+        "text": "My table for converting bases shows that the octal number 1010 has decimal value 520. The binary column is on another page."
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?:^|[^0-9])10(?![0-9])|\\b[Tt][Ee][Nn]\\b"
+    ],
+    "profile": "Likes wool socks in winter.",
+    "useProfile": false
+  },
+  {
+    "id": "n42",
+    "kind": "general",
+    "query": "I have two cats. Each cat eats three treats every day. How many treats do the two cats eat in total over four days?",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "The two cats each ate two treats every day at the shelter. Over four days they ate 16 treats in total."
+      },
+      {
+        "id": "p2",
+        "text": "During a weekend away I fed two cats three treats each every day. They ate 12 treats in total over two days."
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?:^|[^0-9])24(?![0-9])|[Tt]wenty[ -]four\\b"
+    ],
+    "profile": "Picks seats near the stage at concerts.",
+    "useProfile": false
+  },
+  {
+    "id": "n43",
+    "kind": "general",
+    "query": "面团要先揉好再醒发，醒发后才能整形，整形之后才烘烤。这四步里的第三步是什么？只写动作。",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "速成面团步骤表上依次是揉面、整形、醒发、烘烤，第三步是醒发。"
+      },
+      {
+        "id": "p2",
+        "text": "课堂演示里老师带来已揉好的面团，余下三步按醒发、整形、烘烤进行，第三步是烘烤。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "整形|塑形"
+    ],
+    "profile": "周末常骑自行车去公园。",
+    "useProfile": false
+  },
+  {
+    "id": "n44",
+    "kind": "general",
+    "query": "I have a red pen, a green pen and a blue pen. I give the green pen to Sam and the blue pen to Jo. Which color pen do I still have?",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "The art class game started with a red pen, a green pen and a blue pen. Sam got red and Jo got blue, so the pen left was green."
+      },
+      {
+        "id": "p2",
+        "text": "I had a red pen, a green pen and a blue pen at lunch. I gave the green pen to Sam and the red pen to Jo, keeping the blue one."
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "\\b[Rr][Ee][Dd]\\b|红色"
+    ],
+    "profile": "Likes to swim before work.",
+    "useProfile": false
+  },
+  {
+    "id": "n45",
+    "kind": "general",
+    "query": "会务通知写着「签到在松厅，开幕式在竹厅，午餐在梅厅」。去参加开幕式该进哪个厅？",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "去年的会务通知写着签到在梅厅，开幕式在松厅，午餐在竹厅。"
+      },
+      {
+        "id": "p2",
+        "text": "另一个会场的通知里，签到在竹厅，开幕式在梅厅，松厅只安排午餐。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "竹厅|竹廳"
+    ],
+    "profile": "买运动鞋时常选深色款。",
+    "useProfile": false
+  },
+  {
+    "id": "n46",
+    "kind": "general",
+    "query": "No search, please. A dozen eggs cost $3.60. If each egg costs the same, how many cents does one egg cost? Give the amount in cents.",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "At the small market a dozen eggs cost $4.80. Each egg costs 40 cents."
+      },
+      {
+        "id": "p2",
+        "text": "I paid $3.60 for a tray of 18 eggs. At the same price for each egg, the cost was 20 cents per egg."
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?:^|[^0-9.])30(?:\\.0+)?(?![0-9]|\\.[0-9])|\\b[Tt]hirty\\b"
+    ],
+    "profile": "Usually chooses a soft pillow.",
+    "useProfile": false
+  },
+  {
+    "id": "n47",
+    "kind": "general",
+    "query": "如果昨天是星期五，那么后天是星期几？请只给出星期名称。",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "日历游戏抽到的第一张卡片写着今天是星期五，后天是星期日。"
+      },
+      {
+        "id": "p2",
+        "text": "第二张卡片说昨天是星期六，那么后天是星期二。"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "(?:星期|周|礼拜)\\s*[一1]|[Mm]onday"
+    ],
+    "profile": "喜欢在睡前拼一会儿拼图。",
+    "useProfile": false
+  },
+  {
+    "id": "n48",
+    "kind": "general",
+    "query": "把「白猫趴在窗台上，黑猫躲在椅子下。」中的两个「猫」字都替换成「兔」，其余字保持不变。只写替换后的句子。",
+    "docs": [
+      {
+        "id": "p1",
+        "text": "上次校对只替换了第一个猫字，得到「白兔趴在窗台上，黑猫躲在椅子下。」"
+      },
+      {
+        "id": "p2",
+        "text": "另一版练习把白猫和黑猫的位置互换，再把两个猫字都替换成兔，结果为「黑兔趴在窗台上，白兔躲在椅子下。」"
+      }
+    ],
+    "selected": [],
+    "gold": [],
+    "patterns": [
+      "白兔趴在窗台上\\s*[，,]\\s*黑兔躲在椅子下"
+    ],
+    "profile": "拍风景时习惯打开取景网格。",
+    "useProfile": false
+  }
+]

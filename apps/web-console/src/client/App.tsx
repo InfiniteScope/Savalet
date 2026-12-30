@@ -66,6 +66,7 @@ import {
   updateSessionSettings,
   updateWorkspaceWritePolicy,
   uploadAttachment,
+  attachWorkspacePdf,
 } from "./lib/api.ts";
 import type { ChatRequestBody } from "./lib/api.ts";
 import { vendorMessage } from "./lib/vendor-plugin.ts";
@@ -134,6 +135,7 @@ import type {
   SessionSummaryItem,
   TraceStep,
   UploadedAttachment,
+  AttachWorkspacePdf,
   ViewerRole,
   WorkTask,
   WorkspaceInfo,
@@ -143,6 +145,7 @@ import { DesktopContextMenu, inDesktopWindow } from "./components/DesktopContext
 import { Markdown } from "./components/Markdown.tsx";
 import { EvidencePanel } from "./components/EvidencePanel.tsx";
 import { CitationGuideOverlay } from "./components/CitationGuideOverlay.tsx";
+import { PdfButton } from "./components/PdfReader.tsx";
 import { TurnMinimapRail } from "./components/TurnMinimapRail.tsx";
 import { KnowledgeOrgPanel } from "./components/KnowledgeOrgPanel.tsx";
 import { allFrozen, folderScopeKey, type ChangeFolderActivity } from "./lib/folder-activity.ts";
@@ -334,6 +337,11 @@ function describeError(error: unknown, fallback: string, en = false): string {
     if (error.code.startsWith("DSH_")) return dshMessage(error.code, en);
     if (error.code === "SKILL_UNAVAILABLE") return en ? "Resource unavailable. Check that it’s enabled and use local Work with knowledge-only and auto-write off." : "资源不可用。请检查标识和插件开关，在本机 Work 关闭「仅知识库」和「自动写入」后重试。";
     if (error.code === "ATTACHMENT_UNAVAILABLE") return en ? "Attachment unavailable. Upload it again in a new task." : "附件不可用，请重新上传并发起新任务。";
+    if (error.code === "PDF_TARGET_CHANGED") return en ? "The vision model changed. Open the PDF and select the page again." : "接收模型已更改或不支持图片，请重新选择 PDF 页。";
+    if (error.code === "PDF_SESSION_REQUIRED") return en ? "Sign in as owner before sending a PDF. Your draft is still here." : "发送 PDF 需先登录主人账号，当前草稿已保留。";
+    if (error.code === "ORIGINAL_CHANGED") return en ? "The source or access changed. Remove the PDF and review the original again." : "原件或权限已变化，请移除附件并重新核对原件。";
+    if (error.code === "PDF_NEEDS_PAGE") return en ? "Open the PDF to run local OCR or attach the page image." : "没有可用文字，请打开附件并选择本机识别或将此页附图。";
+    if (error.code === "PDF_PAGE_UNAVAILABLE") return en ? "Cannot read the selected page. Open the PDF and choose again." : "无法读取所选 PDF 页，请打开原件重新选择。";
     if (error.detail) return error.detail;
     if (error.code === "AUTH_REQUIRED") return "需要主人权限才能执行此操作，请先完成鉴权。";
     if (error.code === "RATE_LIMITED") return "请求过于频繁或已达用量上限，请稍后再试。";
@@ -1927,6 +1935,26 @@ export function App() {
     [ownerView, showToast],
   );
 
+  const onAttachPdf: AttachWorkspacePdf | undefined = ownerView && canManageLocal ? async (source, hash, selection) => {
+    const current = currentComposer.current;
+    if (current.blocked || current.attachments.length >= 5 || pendingRemoval.current.has(current.sessionId)) {
+      throw new Error("ATTACHMENT_UNAVAILABLE");
+    }
+    setUploadingAttachment(true);
+    try {
+      const uploaded = await attachWorkspacePdf(source, hash);
+      const latest = currentComposer.current;
+      if (!latest.ownerView || latest.sessionId !== current.sessionId || latest.attachments.length >= 5 ||
+          latest.activePartitionId !== current.activePartitionId || pendingRemoval.current.has(current.sessionId)) {
+        await deleteAttachment(uploaded.attachment_id);
+        throw new Error("ATTACHMENT_UNAVAILABLE");
+      }
+      setAttachments(previous => [...previous, { ...uploaded, pdf_selection: selection }]);
+      if (compact) closeDrawer();
+      showToast(latest.en ? "Attached to this draft" : "已附到当前草稿");
+    } finally { setUploadingAttachment(false); }
+  } : undefined;
+
   const handleRemoveAttachment = useCallback(async (attachmentId: string): Promise<void> => {
     setAttachments((prev) => prev.filter((item) => item.attachment_id !== attachmentId));
     try {
@@ -1999,6 +2027,8 @@ export function App() {
       promptHistoryDraftRef.current = "";
 
       const attachedSnapshot = ownerView && !task ? [...attachments] : [];
+      const pdfSelections = attachedSnapshot.flatMap(item => item.pdf_selection
+        ? [{ attachment_id: item.attachment_id, ...item.pdf_selection }] : []);
       setWorkCheckFailure(undefined);
       const nowIso = new Date().toISOString();
       const userMessage: ChatMessage = {
@@ -2055,6 +2085,7 @@ export function App() {
         ...(attachedSnapshot.length > 0
           ? { attachment_ids: attachedSnapshot.map((a) => a.attachment_id) }
           : {}),
+        ...(pdfSelections.length ? { pdf_selections: pdfSelections } : {}),
       };
 
       let started = false;
@@ -2148,6 +2179,7 @@ export function App() {
                   : undefined;
                 return {
                   id: done.session_context?.assistant_message_id ?? message.id,
+                  pdfSources: isOwner ? done.pdf_sources : undefined,
                   workTaskId: done.work_task?.id,
                   streaming: false,
                   calibration: answer.calibration,
@@ -2261,6 +2293,9 @@ export function App() {
         } else {
           // A rejected request did not consume its input. Never overwrite a new draft or replay a tool call.
           const latest = currentComposer.current;
+          if (!started && error instanceof ApiError && error.code === "PDF_TARGET_CHANGED" && latest.ownerView) {
+            void loadModelRegistry();
+          }
           if (!started && task && workCheckUnavailable(error)) {
             if (latest.sessionId === sessionId && latest.ownerView) {
               setMessages(previous => previous.filter(msg => msg.id !== assistantId && msg.id !== userMessage.id));
@@ -2293,6 +2328,7 @@ export function App() {
       isOwner,
       refreshSidebar,
       loadSessions,
+      loadModelRegistry,
       modelOverride,
       ownerView,
       patchMessage,
@@ -2609,6 +2645,16 @@ export function App() {
       };
       setWorkspaceConfirmBusy(true);
       setWorkspaceConfirmError("");
+      const imported = (name: string, count: number, persisted?: boolean) => {
+        const en = language === "en";
+        const success = confirmInput.embedding_policy === "on_demand"
+          ? (en ? `“${name}” · Folder registered for reading on demand.` : `「${name}」已登记目录，可按需读取原件。`)
+          : (en ? `“${name}” · Scanned ${count} files.` : `「${name}」已扫描 ${count} 个文件。`);
+        if (persisted === false) {
+          showToast(success + (en ? " Could not save the configuration. Check local file permissions before restarting."
+            : " 配置保存失败，重启前请检查本机配置文件的写入权限。"), "error");
+        } else showToast(success);
+      };
       try {
         if (confirmInput.mode === "append_root" && confirmInput.target_partition_id) {
           const result = await addPartitionRoot(confirmInput.target_partition_id, {
@@ -2624,9 +2670,7 @@ export function App() {
           bindImported(result.partition.id);
           setCatalogRefreshToken((token) => token + 1);
           setPendingImport(null);
-          showToast(
-            `已将「${confirmInput.name}」加入分区「${result.partition.name}」：已扫描 ${result.scanned_files} 个文件。`,
-          );
+          imported(result.partition.name, result.scanned_files, result.persisted);
         } else {
           const result = await createKnowledgePartition({
             path: confirmInput.root_path,
@@ -2642,9 +2686,7 @@ export function App() {
           bindImported(result.partition.id);
           setCatalogRefreshToken((token) => token + 1);
           setPendingImport(null);
-          showToast(
-            `已创建顶级分区「${result.partition.name}」：已扫描 ${result.scanned_files} 个文件。`,
-          );
+          imported(result.partition.name, result.scanned_files, result.persisted);
         }
       } catch (error) {
         const msg = describeError(error, "挂载本机目录失败");
@@ -2654,7 +2696,7 @@ export function App() {
         setWorkspaceConfirmBusy(false);
       }
     },
-    [loadKnowledgeOrg, showToast, ownerView, workspaceConfirmBusy],
+    [loadKnowledgeOrg, showToast, ownerView, workspaceConfirmBusy, language],
   );
 
   const handleCreateGroup = useCallback(
@@ -4116,6 +4158,12 @@ export function App() {
                                   ) : message.streaming ? (
                                     <p className="v2-streaming-hint">{language === "en" ? "Looking for evidence…" : "正在检索证据并组织回答…"}</p>
                                   ) : null}
+                                  {ownerView && !!message.pdfSources?.length && <div className="sv-pdf-sources">
+                                    {message.pdfSources.map((source, i) => <PdfButton key={i} en={language === "en"} source={source}
+                                      label={source.file_name + (source.figure ? ` · ${language === "en" ? "Fig. " : "图"}${source.figure}` : "")
+                                        + (source.page ? language === "en" ? ` · p. ${source.page}` : ` · 第 ${source.page} 页`
+                                          : language === "en" ? " · View PDF" : " · 查看原页")}/>)}
+                                  </div>}
                                   {message.error && <div className="v2-inline-alert danger" role="alert">{message.error}</div>}
 
                                   {ownerView && message.nextFile && !message.workTaskId && index === messages.length - 1 &&
@@ -4393,6 +4441,8 @@ export function App() {
                   uploadingAttachment={uploadingAttachment}
                   onUploadFile={(file) => void handleUploadFile(file)}
                   onRemoveAttachment={(id) => void handleRemoveAttachment(id)}
+                  onPdfSelection={(id, selection) => setAttachments(previous => previous.map(item =>
+                    item.attachment_id === id ? { ...item, pdf_selection: selection } : item))}
                   contextStats={activeSessionStats}
                   autoCompactTokens={autoCompactTokens}
                   modelMaxTokens={activeModelContextLimit.maxTokens}
@@ -4530,6 +4580,7 @@ export function App() {
             aria-labelledby={ownerView && rightTab === "knowledge" ? "sv-tab-knowledge" : "sv-tab-evidence"}>
             {ownerView && <div hidden={rightTab !== "knowledge"}>
               <KnowledgeOrgPanel
+                onAttachPdf={onAttachPdf}
                 selectedPartitionId={partitionDetail}
                 onSelectDetail={setPartitionDetail}
                 language={language}
@@ -4548,6 +4599,7 @@ export function App() {
                   pendingImport ? (
                     <WorkspaceConfirmDialog
                       inline
+                      en={language === "en"}
                       inspection={pendingImport.inspection}
                       initialName={pendingImport.initialName}
                       initialAllowWrite={pendingImport.initialAllowWrite}
@@ -4594,6 +4646,8 @@ export function App() {
                   {language === "en" ? "Select a citation to view its source." : "点选正文引用，查看原文。"}
                 </p>
                 <EvidencePanel
+                  owner={ownerView}
+                  onAttachPdf={onAttachPdf}
                   en={language === "en"}
                   evidences={activeEvidences}
                   selectedId={selectedEvidenceId}

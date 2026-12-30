@@ -18,6 +18,7 @@ import {
 } from "../lib/api.ts";
 import type {
   AnnotationKind,
+  AttachWorkspacePdf,
   CatalogFile,
   DocumentOutline,
   DocumentOutlineNode,
@@ -30,8 +31,10 @@ import { fileDisplayPath } from "../lib/library-list.ts";
 import { usePathActions } from "./PathActions.tsx";
 import { BookmarkNoteIcon, CheckIcon, EyeIcon, TrashIcon, ChevronLeftIcon, OutlineTreeIcon, RefreshIcon } from "./icons.tsx";
 import { PageNav } from "./PageNav.tsx";
+import { PdfButton } from "./PdfReader.tsx";
 
 export interface CatalogPanelProps {
+  onAttachPdf?: AttachWorkspacePdf;
   workspaces: WorkspaceInfo[];
   canManage: boolean;
   canEditCatalog: boolean;
@@ -149,6 +152,7 @@ function SliceLines({ slice }: { slice: DocumentSlice }) {
 }
 
 export function CatalogPanel({
+  onAttachPdf,
   workspaces,
   canManage, canEditCatalog, en, onChanged,
   partitionId,
@@ -538,6 +542,11 @@ export function CatalogPanel({
     );
   }
 
+  const pdfButton = (file: CatalogFile, line?: number) =>
+    onAttachPdf && file.index_state !== "deleted" && !file.visibility?.startsWith("blog-public") && /\.pdf$/i.test(file.rel_path)
+      ? <PdfButton en={en} label={en ? "View PDF page" : "查看 PDF 原页"} onAttach={onAttachPdf}
+          source={{ workspace_id: file.workspace_id, doc_id: file.doc_id, file_name: basename(file.rel_path),
+            path: file.rel_path, line }}/> : null;
   if (preview) {
     return (
       <section className="catalog-preview">
@@ -561,6 +570,7 @@ export function CatalogPanel({
           </button>
         </div>
         <h3 className="catalog-preview-title" tabIndex={0} {...fileActions(preview.file)}>{preview.file.rel_path || preview.file.doc_id}</h3>
+        {pdfButton(preview.file, preview.slice.start_line)}
         <div className="evidence-footer">
           <span className="tag">{workspaceName(preview.file.workspace_id)}</span>
           <span className={stateClass(preview.file.index_state)}>
@@ -871,6 +881,7 @@ export function CatalogPanel({
                   </span>
                 )}
               </button>
+              {pdfButton(file)}
             </li>
           );
         })}

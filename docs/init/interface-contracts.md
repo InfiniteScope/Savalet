@@ -101,6 +101,8 @@ budget:
 
 ## 4. 文件编目记录 `FileRecord`（Rust `catalog` 核心结构）
 
+本机目录预览 `POST /api/admin/workspaces/inspect` 返回 `supports_on_demand: true` 时，可在创建工作区、创建分区和追加分区根目录时提交 `embedding_policy: "on_demand"`。该 HTTP 选项映射到已有 `default_depth: "catalog-only"`，不增加 IPC 枚举。登记只更新文件清单，省略选项仍使用 `skip_large`。知识库列表 `GET /api/admin/knowledge` 逐个返回 `roots[].default_depth`，以区分混合分区中无需正文索引的目录。该字段不授予读写权限。
+
 ```yaml
 file_id: fl_01H...               # 跨重命名尽量稳定的内部 ID
 doc_id: d_8f3a12                 # 短检索句柄（类似 QMD #docid，方便引用与续读）
@@ -410,6 +412,7 @@ hooks:
 | `workspace.register` | `{ workspace_id, root_path, visibility, default_depth, allow_owner_write }` | `{ workspace_id, scanned_files, changes_count }` |
 | `workspace.unregister` | `{ workspace_id }` | `{ workspace_id, removed_files }` |
 | `workspace.list_dir` | `{ visible_scopes, workspace_id, rel_dir?, limit? }` | `{ workspace_id, rel_dir, entries[], truncated }` |
+| `catalog.original` | `{ visible_scopes, workspace_id, doc_id? 或 path?, verify_hash? }` | `{ file: FileRecord, bytes_base64: string 或 null }`。仅在线守护进程可用。文档 ID 和登记相对路径二选一，路径不作模糊匹配。仅限获授权且未冻结的非公开工作区，排除已删除和已移出文件。校验规范路径、长度与 BLAKE3 版本，传入 `verify_hash` 时核对版本并省略正文。PDF 上限 16 MiB，纯文本、Markdown、CSV 和 HTML 上限 1 MiB。不请求索引或远程解析。 |
 | `catalog.list` | `{ visible_scopes, workspace_id?, filters?: { processing_depth?, index_state?, path_prefix?, name_contains?, extension? }, limit, offset }` | `{ files: FileRecord[], total }`，按相对路径前缀、子串与扩展名（可带前导点，匹配完整后缀）做字面匹配，统一斜杠，忽略 ASCII 大小写。先按权限和条件过滤，再计数、分页。默认隐藏已移出项，`index_state=deleted` 只列主动移出的文件，排除扫描时发现的普通缺失文件。 |
 | `catalog.set_excluded` | `{ visible_scopes, workspace_id, file_id, doc_id, rel_path, excluded }` | `{ excluded, in_catalog }`。由本机主人在界面操作。核对注册的私人工作区、作用域、文件与文档 ID 及相对路径，失配返回 `DOCUMENT_UNAVAILABLE`。移出时撤下索引，保留原件并跨重启跳过该路径。恢复时按原策略增量扫描，`in_catalog` 表示已编目，索引可能仍在进行。解绑目录会清除该目录的排除记录。 |
 | `catalog.summary` | `{ visible_scopes, workspace_id?, include_snapshot?: boolean }` | `{ workspaces: { workspace_id, visibility, file_count, indexed_count }[], source_snapshot? }`。仅统计可见且未删除的记录，按工作区与作用域分组。显式请求指纹时，同一事务内按 `doc_id` 升序将全范围 `doc_id:content_hash` 以 LF 连接（末尾无换行），返回 `sha256:` 加小写十六进制摘要。空作用域返回空数组且无指纹。 |
@@ -563,7 +566,7 @@ query: Tarjan 算法缩点实现与我的编码偏好
 workspace_id: ws_local_notes     # 可选，受服务端 allowed_scopes 约束
 source_path: 算法/图论.md          # 可选，仅限库内相对路径或文件名
 domain: global                   # 可选，指定 global 或已知场景 ID。省略时按问题匹配
-include_profile: true            # 默认 true（仅返回 active 条目，且 guest 永远为空）
+include_profile: true            # 省略时按任务判断，false 跳过，true 尝试匹配。仅限主人和 active 条目
 max_evidence: 5                  # 上限 10，默认 5
 max_chars: 6000                  # 返回上下文总字符预算，上限 24000，默认 6000
 mode: hybrid                     # hybrid | lexical | vector
@@ -580,6 +583,8 @@ estimated_tokens: 1420
 rendered_markdown: "可直接注入宿主 Agent 上下文的精炼 Markdown（含 [ev_xxx] 与行号）"
 ```
 
+本机 TS 简报分别判断是否检索资料和匹配偏好。用户拒绝某项时，即使请求参数要求使用，也跳过该项。未检索时，正文写明“本轮未检索知识库”。已检索但没有结果时，正文写明“无匹配证据”。指定单个来源仍受文件与可见范围约束。详见[资料与偏好选择](../context-selection.md)。
+
 ### 2. MCP 工具表
 
 [服务端工具清单](../../apps/mcp-server/src/index.ts)列出可注册的工具，实际可用范围取决于配置和身份。
@@ -592,7 +597,7 @@ rendered_markdown: "可直接注入宿主 Agent 上下文的精炼 Markdown（�
 | `savalet_get_user_profile` | 只读 | 仅传 `query`（1–500 字符）时，返回任务相关的生效全局与场景偏好，纯文本最多 500 字符，不返回来源、原始记录或工作区偏好。普通模式省略 `query` 时沿用按作用域导出画像的行为。独立 `--preferences-only` 模式仅允许此工具的 `query` 调用。 |
 | `savalet_propose_profile_draft` | 受控写草稿 | 普通模式提交一条用户偏好草稿（服务端强制 `origin: "inferred"` → `status: "draft"`，必须附 `source_session_id` 与 `excerpt`，**绝不直接生效，绝不写磁盘笔记**）。 |
 | `savalet_propose_annotation` | 受控批注 | 写入独立批注层，默认草稿。仅本地主人显式开通信任免审时可直接生效，不改原文。 |
-| `savalet_search_evidence` | 只读（向后兼容） | 查询匹配片段，支持与简报相同的可选 `source_path` 文件限定。 |
+| `savalet_search_evidence` | 只读（向后兼容） | 普通检索支持与简报相同的可选 `source_path` 文件限定。授权主人在 TS MCP 可选 [目录模式](../context-selection.md#外部-agent)，按名称片段或路径前缀查定位信息，不返回正文。 |
 | `savalet_propose_handoff` | 受控写草稿 | 在已授权工作区提交进度或决定，始终需要主人审核。 |
 | `savalet_resume_task` | 只读 | 逐层查找有已采纳记录的目录、最近的标题和指定主题的摘要。 |
 
@@ -662,6 +667,8 @@ rendered_markdown: "可直接注入宿主 Agent 上下文的精炼 Markdown（�
 | `GET /api/admin/mission-control/counts` | 返回最近 7 天调用数 `calls_7d`，待审、生效和过时批注数，画像草稿数 `pending_profile_drafts` 与归纳状态 `profile_sync_pending`。加 `?profile_only=1` 仅返回后两项。不含正文、预览、分区清单或查询日志 |
 | `GET /api/admin/catalog` | 按分区、工作区和索引状态收窄范围。参数 `q` 为相对路径字面子串，交给 [catalog.list](#ipc-v1) 在分页前过滤。`total` 为匹配文件总数，含尚未索引的文件。WebUI 每页 50 条。`index_state=deleted` 仅限本机直连主人 |
 | `POST /api/admin/catalog/exclusion` | 本机直连主人，同源或主人令牌。提交 `workspace_id`、`file_id`、`doc_id`、`rel_path`、`excluded`。服务端按注册信息指定作用域，调用 `catalog.set_excluded` 并审计。失配返回 409 `DOCUMENT_UNAVAILABLE`，离线只读适配器不写入 |
+| `GET /api/admin/workspace-pdf` | 本机直连主人会话或令牌。按 `workspace_id` 与 `doc_id` 或 `path` 定位。传入 `page`、`line`、`figure` 之一，可选 `ocr=1`。成功返回原页、坐标、图片及内容版本，禁止 HTTP 缓存。原页位置不可用返回 422，原件或权限变化可返回 404 或 409。 |
+| `POST /api/admin/workspace-pdf` | 同上。显式提交定位符和预览的 `content_hash`，成功新建临时附件。每次发送前复核原件、权限、工作区与会话范围。附图授权仅对本轮所选模型有效，详见 [PDF 阅读](../pdf-reading.md)。 |
 | `GET /api/admin/workspaces?include_paths=1` | 本机直连主人可为随手记获取可写私人目录的 `root_path`。默认列表不携带路径 |
 | `GET /api/admin/background-tasks` | 本地版直连主人可读，拒绝代理与异源浏览器请求。返回 `observed_at`、`tasks[]` 和可选的 `unavailable[]`。每项仅含进程内标识、任务类型、状态、时间、可选计数 `progress` 与当前批次 `current_progress` 及问题枚举。任务计数含 `done`、`total` 和单位。没有可靠分母时省略计数。不可用与没有任务分开展示。读取不会触发扫描或调用模型 |
 | 后台任务 `tool_catalog` | 本机工具用途索引，`progress.unit = items`，只计本次需准备的不同向量输入。索引取消或降级到词法时移除临时任务，不发布未完成的排名 |

@@ -48,7 +48,7 @@ function median(values, fallback) {
  * 将同一列/区域内的文本 span 按 Y 坐标归行、按 X 坐标拼接，
  * 处理中英文间距与学术论文行尾断词连字符。
  */
-function reconstructRegionLines(spans) {
+function reconstructRegionLines(spans, collect) {
   if (spans.length === 0) return "";
   const heights = spans.map((s) => s.h).filter((h) => h > 1 && h < 80);
   const medianH = median(heights, 10);
@@ -98,7 +98,7 @@ function reconstructRegionLines(spans) {
     }
     const cleaned = text.replace(/[ \t]{2,}/g, " ").trim();
     if (cleaned.length > 0) {
-      lineObjs.push({ y: row.y, h: row.maxH, text: cleaned });
+      lineObjs.push({ y: row.y, h: row.maxH, text: cleaned, items: row.items });
     }
   }
 
@@ -113,14 +113,19 @@ function reconstructRegionLines(spans) {
   const paraBreakGap = Math.max(normalLineStep * 1.48, medianH * 1.7);
 
   const outLines = [];
+  let paragraph = [], start = 0;
   for (let i = 0; i < lineObjs.length; i += 1) {
     const cur = lineObjs[i];
     if (i > 0) {
       const diff = lineObjs[i - 1].y - cur.y;
-      if (diff > paraBreakGap) {
+      if (diff > paraBreakGap || (collect && captionNumber(cur.text))) {
+        collect?.(outLines.slice(start).join("\n"), paragraph);
+        paragraph = [];
         outLines.push("");
+        start = outLines.length;
       }
     }
+    if (collect) for (const item of cur.items) paragraph.push(item);
     // 英文行尾断词连字符（如 `algo-` + `rithm`）：温和拼接以改善全文检索命中率
     const prev = outLines[outLines.length - 1];
     if (
@@ -137,6 +142,7 @@ function reconstructRegionLines(spans) {
     }
   }
 
+  collect?.(outLines.slice(start).join("\n"), paragraph);
   return outLines.join("\n");
 }
 
@@ -146,9 +152,9 @@ function reconstructRegionLines(spans) {
  *   则整行归为通栏（full-width），绝不把连续句子劈成两半；
  * - 连续 >= 4 行同时在左右两侧出现且中线存在清晰空白栏距时，判定为双栏带，按“先左栏、后右栏”顺序重组。
  */
-function reconstructPageText(spans, pageWidth) {
+function reconstructPageText(spans, pageWidth, collect) {
   if (spans.length === 0) return "";
-  if (pageWidth <= 320) return reconstructRegionLines(spans);
+  if (pageWidth <= 320) return reconstructRegionLines(spans, collect);
 
   const heights = spans.map((s) => s.h).filter((h) => h > 1 && h < 80);
   const medianH = median(heights, 10);
@@ -224,18 +230,63 @@ function reconstructPageText(spans, pageWidth) {
     if (band.twoCol && bothCount >= 4) {
       const leftSpans = band.rows.flatMap((r) => r.left);
       const rightSpans = band.rows.flatMap((r) => r.right);
-      const leftText = reconstructRegionLines(leftSpans);
-      const rightText = reconstructRegionLines(rightSpans);
+      const leftText = reconstructRegionLines(leftSpans, collect);
+      const rightText = reconstructRegionLines(rightSpans, collect);
       if (leftText.trim()) sections.push(leftText);
       if (rightText.trim()) sections.push(rightText);
     } else {
       const allSpans = band.rows.flatMap((r) => r.items);
-      const fullText = reconstructRegionLines(allSpans);
+      const fullText = reconstructRegionLines(allSpans, collect);
       if (fullText.trim()) sections.push(fullText);
     }
   }
 
   return sections.join("\n\n");
+}
+
+// Preserve the literal text and physical page. A reference without a caption
+// never identifies a figure's location on its own.
+const FIGURE = /(?:\bfig(?:ure)?\.?|图)\s*([a-z]?\d+(?:[.-]\d+)*[a-z]?)(?![a-z\d])/giu;
+function captionNumber(text) {
+  const match = text.matchAll(FIGURE).next().value;
+  if (!match || match.index !== 0) return;
+  const tail = text.slice(match[0].length).trimStart();
+  if (/^(?:shows?|illustrates?|demonstrates?|presents?|depicts?|compares?|reveals?|is|was|provides?|indicates?|displays?|summarizes?)\b|^(?:所示|显示|表明|中|为|给出|展示)/iu.test(tail)) return;
+  return match[1].toLowerCase();
+}
+
+function paragraphBox(spans, viewport) {
+  // Normalize to the rendered crop box, including page rotation.
+  let x = 1, y = 1, right = 0, bottom = 0;
+  const [a,b,c,d,e,f] = viewport.transform;
+  for (const span of spans) {
+    const low = span.y - span.h * 0.22, high = span.y + span.h * 0.9;
+    const x1 = a * span.x + c * low + e, x2 = a * (span.x + span.w) + c * high + e;
+    const y1 = b * span.x + d * low + f, y2 = b * (span.x + span.w) + d * high + f;
+    x = Math.min(x, x1 / viewport.width, x2 / viewport.width);
+    y = Math.min(y, y1 / viewport.height, y2 / viewport.height);
+    right = Math.max(right, x1 / viewport.width, x2 / viewport.width);
+    bottom = Math.max(bottom, y1 / viewport.height, y2 / viewport.height);
+  }
+  const bounded = n => Math.max(0, Math.min(1, n));
+  return { x: bounded(x), y: bounded(y), width: bounded(bounded(right) - bounded(x)),
+    height: bounded(bounded(bottom) - bounded(y)) };
+}
+
+async function renderWholePage(pdf, page) {
+  const base = page.getViewport({ scale: 1 });
+  const viewport = page.getViewport({ scale: Math.min(3, 2200 / Math.max(base.width, base.height)) });
+  const surface = pdf.canvasFactory.create(Math.ceil(viewport.width), Math.ceil(viewport.height));
+  try {
+    await page.render({ canvas: surface.canvas, canvasContext: surface.context, viewport }).promise;
+    const png = surface.canvas.toBuffer("image/png");
+    const jpeg = png.length > 5 * 1024 * 1024;
+    const buffer = jpeg ? surface.canvas.toBuffer("image/jpeg", 90) : png;
+    if (buffer.length > 5 * 1024 * 1024) throw new Error("PDF page too large");
+    return { mime: jpeg ? "image/jpeg" : "image/png", data: buffer.toString("base64") };
+  } finally {
+    pdf.canvasFactory.destroy(surface);
+  }
 }
 
 async function main() {
@@ -271,11 +322,14 @@ async function main() {
 
   const pdf = await loadingTask.promise;
   const pages = [];
-  let nonWsChars = 0;
+  let nonWsChars = 0, previewChars = 0;
   let ocr = 0, unread = 0;
+  const inspect = workerData.inspect;
+  const mentions = [];
+  let view, line = 1;
 
   try {
-    for (let pageNo = 1; pageNo <= pdf.numPages; pageNo += 1) {
+    for (let pageNo = inspect?.page ?? 1; pageNo <= pdf.numPages; pageNo += 1) {
       const page = await pdf.getPage(pageNo);
       try {
         const viewport = page.getViewport({ scale: 1.0 });
@@ -292,7 +346,34 @@ async function main() {
           const w = typeof item.width === "number" && Number.isFinite(item.width) ? item.width : 0;
           spans.push({ str, x, y, w, h });
         }
-        const pageText = reconstructPageText(spans, viewport.width || 612);
+        const paragraphs = [];
+        let caption;
+        const pageText = reconstructPageText(spans, viewport.width || 612, inspect ? (text, items) => {
+          const figure = captionNumber(text);
+          const paragraph = { text: text.slice(0, 8000), page: pageNo, box: paragraphBox(items, viewport),
+            ...(figure ? { figure } : {}) };
+          if (paragraphs.length < 1000) paragraphs.push(paragraph);
+          if (inspect.figure) {
+            if (figure === inspect.figure) caption ??= paragraph;
+            else if (mentions.length < 16 && [...text.matchAll(FIGURE)].some(m => m[1].toLowerCase() === inspect.figure)) {
+              mentions.push(paragraph);
+            }
+          }
+        } : undefined);
+        if (inspect) {
+          // Lines refer to the indexed native representation, including the
+          // blank line between pages. Resolve before any attachment clipping.
+          if (inspect.line && pageText.trim()) {
+            line += reconstructPageText(spans, viewport.width || 612).trim().split("\n").length + 2;
+          }
+          if (!view && (inspect.page || caption || inspect.line < line)) {
+            view = { page: pageNo, page_count: pdf.numPages, width: viewport.width, height: viewport.height,
+              paragraphs, mentions, ...(caption ? { caption, figure: inspect.figure } : {}) };
+            if (inspect.render) view.image = await renderWholePage(pdf, page);
+            if (!inspect.figure) break;
+          }
+          continue;
+        }
         let trimmed = pageText.trim();
         let label = "";
         // A scanned page may have a real page number, header or footer.
@@ -330,7 +411,14 @@ async function main() {
         if (trimmed.length > 0) {
           nonWsChars += trimmed.replace(/\s+/g, "").length;
         }
-        if (trimmed || label) pages.push(`## Page ${pageNo}${label}\n${trimmed}`);
+        if (trimmed || label) {
+          const block = `## Page ${pageNo}${label}\n${trimmed}`;
+          pages.push(block);
+          previewChars += block.length;
+          // Keep the full final page for redaction. Later pages are accessed
+          // by physical page number or searched on an explicit figure request.
+          if (previewChars > workerData.nativePreviewChars) break;
+        }
       } finally {
         page.cleanup();
       }
@@ -350,6 +438,7 @@ async function main() {
     pageCount: pdf.numPages,
     nonWsChars,
     ocr, unread,
+    view,
   });
 }
 

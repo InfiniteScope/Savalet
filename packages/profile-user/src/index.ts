@@ -305,6 +305,9 @@ export {
   declinesTaskProfile, exampleContextHint, formatTaskBrief, selectTaskPreferences, selectTaskContext, taskSupplementScopes, type TaskProfileOptions,
 } from "./task-profile.ts";
 export {
+  decideTaskContext, declinesLocalLookup, type TaskContextInput, type TaskContextDecision,
+} from "./task-context.ts";
+export {
   buildTombstoneFromEntry,
   computeCompoundedConfidence,
   computeEntrySalience,

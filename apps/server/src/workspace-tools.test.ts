@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createMockSavaletdClient, type FileRecord, type RequestContext } from "@savalet/contracts";
+import { createMockSavaletdClient, IpcClientError, type FileRecord, type RequestContext } from "@savalet/contracts";
 import { createCoreToolAdapters, ToolRuntime } from "@savalet/tool-runtime";
 import { normalizeAppConfig } from "./config.ts";
 import { createWorkspaceTools } from "./workspace-tools.ts";
@@ -50,6 +50,49 @@ function fixture(path: string) {
     invoke("workspace.read_file", { workspace_id, rel_path: file.rel_path, ...args });
   return { file, config, ipc, invoke, read };
 }
+
+test("a pending HTML original preserves structure without executing markup or trusting a cached grant", async t => {
+  const path = mkdtempSync(join(tmpdir(), "savalet-original-"));
+  t.after(() => rmSync(path, { recursive: true, force: true }));
+  const { file, ipc, read } = fixture(path);
+  const bytes = Buffer.from('<h2>Highlights</h2><figure><img alt="Week 2"><figcaption>Rates</figcaption></figure>' +
+    '<script>invisible()</script><table><tr><th>Day</th><td>12</td></tr></table>');
+  Object.assign(file, { rel_path: "updates.html", mime: "text/html", index_state: "pending", size_bytes: bytes.length });
+  writeFileSync(join(path, file.rel_path), bytes);
+  const reads: string[] = [];
+  let allow = true;
+  ipc.readOriginal = async params => {
+    assert.equal(params.path, file.rel_path);
+    reads.push(params.verify_hash ?? "open");
+    if (!allow || (params.verify_hash && params.verify_hash !== file.content_hash)) throw Error("changed");
+    return { file, bytes_base64: params.verify_hash ? null : bytes.toString("base64") };
+  };
+  const page = await read();
+  assert.equal(page.status, "success");
+  const body = JSON.stringify(page.content);
+  assert.match(body, /## Highlights/);
+  assert.match(body, /Week 2/);
+  assert.match(body, /Caption.*Rates/);
+  assert.match(body, /Day \| 12/);
+  assert.doesNotMatch(body, /invisible/);
+  assert.deepEqual(reads, ["open", file.content_hash]);
+  allow = false;
+  const revoked = await read();
+  assert.notEqual(revoked.status, "success");
+  assert.doesNotMatch(JSON.stringify(revoked), /Highlights/);
+});
+
+test("only a daemon missing the original method may substitute its scoped index", async t => {
+  const path = mkdtempSync(join(tmpdir(), "savalet-legacy-"));
+  t.after(() => rmSync(path, { recursive: true, force: true }));
+  const { file, ipc, read } = fixture(path);
+  writeFileSync(join(path, file.rel_path), "test");
+  for (const code of ["METHOD_NOT_FOUND", "DOCUMENT_UNAVAILABLE", "IPC_HTTP_ERROR", "SCOPE_FORBIDDEN"]) {
+    ipc.readOriginal = async () => { throw new IpcClientError(code, "test"); };
+    const result = await read();
+    assert.equal(result.status === "success", code === "METHOD_NOT_FOUND");
+  }
+});
 
 test("direct workspace tools check frozen status before and after a read, even for unindexed files", async t => {
   const path = mkdtempSync(join(tmpdir(), "savalet-folder-activity-"));

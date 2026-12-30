@@ -12,6 +12,7 @@ use savalet_index::{
 };
 use savalet_protocol::{
     CatalogListParams, CatalogListResult, CatalogSetExcludedParams, CatalogSetExcludedResult,
+    CatalogOriginalParams, CatalogOriginalResult,
     CatalogSummaryParams, ChangesRecentParams, EmbeddingRuntime, FileRecord, HealthParams,
     HealthResult, IPC_PROTOCOL_VERSION, IndexConfigureParams, IndexConfigureResult,
     IndexSearchParams, IndexSliceParams, IndexSliceResult, IndexState, IpcRequest, IpcResponse,
@@ -826,6 +827,7 @@ impl Daemon {
                 to_value(result)
             }
             "workspace.list_dir" => to_value(self.list_workspace_dir(parse_params(params)?)?),
+            "catalog.original" => to_value(self.read_original(parse_params(params)?)?),
             "catalog.summary" => {
                 let params: CatalogSummaryParams = parse_params(params)?;
                 to_value(self.catalog.summary(&params)?)
@@ -915,6 +917,67 @@ impl Daemon {
             }
             other => Err(DaemonError::UnknownMethod(other.to_string())),
         }
+    }
+
+    fn read_original(&self, params: CatalogOriginalParams) -> Result<CatalogOriginalResult, DaemonError> {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use savalet_security::{canonical_workspace_root, path_is_still_canonical, resolve_path};
+        use std::io::Read;
+        let unavailable = || IndexError::DocumentUnavailable("original".into());
+        let workspaces = self.workspaces.read().unwrap_or_else(|e| e.into_inner());
+        let entry = workspaces.get(&params.workspace_id).ok_or_else(unavailable)?;
+        let root = &entry.root;
+        if entry.activity.frozen || root.visibility.starts_with("blog-public")
+            || !params.visible_scopes.contains(&root.visibility)
+        {
+            return Err(unavailable().into());
+        }
+        let file = match (&params.doc_id, &params.path) {
+            (Some(id), None) => self.catalog.get_file_by_doc_id(id)?,
+            (None, Some(path)) => self.catalog.get_file_by_rel_path(&params.workspace_id, path)?,
+            _ => return Err(DaemonError::InvalidParams("expected doc_id or path".into())),
+        }.ok_or_else(unavailable)?;
+        if file.index_state == IndexState::Deleted || file.workspace_id != params.workspace_id
+            || file.visibility != root.visibility
+            || params.verify_hash.as_ref().is_some_and(|hash| hash != &file.content_hash)
+        {
+            return Err(unavailable().into());
+        }
+        let limit: u64 = match file.mime.as_str() {
+            "application/pdf" => 16 * 1024 * 1024,
+            "text/plain" | "text/html" | "text/markdown" | "text/csv" => 1024 * 1024,
+            _ => return Err(unavailable().into()),
+        };
+        let target = resolve_path(&self.policy, root, &params.visible_scopes, &file.rel_path, PathOperation::Read)
+            .map_err(|_| unavailable())?;
+        let path = &target.abs_path;
+        let matches_registration = || canonical_workspace_root(root)
+            .is_ok_and(|folder| folder.join(&file.rel_path) == *path && path_is_still_canonical(path));
+        if target.rel_path != file.rel_path || file.size_bytes > limit
+            || !matches_registration() || !path.is_file()
+        {
+            return Err(unavailable().into());
+        }
+        let handle = std::fs::File::open(path).map_err(|_| unavailable())?;
+        let meta = handle.metadata().map_err(|_| unavailable())?;
+        if !meta.is_file() || meta.len() != file.size_bytes {
+            return Err(unavailable().into());
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        handle.take(limit + 1).read_to_end(&mut bytes).map_err(|_| unavailable())?;
+        if bytes.len() as u64 != file.size_bytes || !matches_registration()
+            || format!("blake3:{}", blake3::hash(&bytes).to_hex()) != file.content_hash
+            || !self.catalog.get_file_by_doc_id(&file.doc_id)?.is_some_and(|latest|
+                latest.index_state != IndexState::Deleted && latest.workspace_id == file.workspace_id
+                    && latest.rel_path == file.rel_path && latest.content_hash == file.content_hash
+                    && latest.visibility == file.visibility)
+        {
+            return Err(unavailable().into());
+        }
+        Ok(CatalogOriginalResult {
+            file,
+            bytes_base64: params.verify_hash.is_none().then(|| STANDARD.encode(&bytes)),
+        })
     }
 
     fn list_workspace_dir(
@@ -1291,6 +1354,37 @@ workspaces:
             assert!(started.elapsed() < Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn original_is_scoped_and_versioned_even_during_first_indexing() {
+        let (daemon, temp, release, _) = paused_index();
+        let req = CatalogOriginalParams {
+            workspace_id: "demo".into(), visible_scopes: vec!["ws:demo".into()],
+            path: Some("hold.pdf".into()), doc_id: None, verify_hash: None,
+        };
+        let reply = daemon.read_original(req.clone()).unwrap();
+        assert!(reply.bytes_base64.is_some());
+        let verify = CatalogOriginalParams {
+            path: None, doc_id: Some(reply.file.doc_id), verify_hash: Some(reply.file.content_hash),
+            ..req.clone()
+        };
+        assert!(daemon.read_original(verify.clone()).unwrap().bytes_base64.is_none());
+        for invalid in [
+            CatalogOriginalParams { visible_scopes: vec!["blog-public".into()], ..req.clone() },
+            CatalogOriginalParams { path: Some("../config.yaml".into()), ..req.clone() },
+            CatalogOriginalParams { doc_id: verify.doc_id.clone(), ..req.clone() },
+            CatalogOriginalParams { verify_hash: Some("stale".into()), ..req.clone() },
+        ] {
+            assert!(daemon.read_original(invalid).is_err());
+        }
+        fs::write(temp.join("docs/hold.pdf"), vec![b'y'; 256]).unwrap();
+        assert!(daemon.read_original(verify).is_err());
+        daemon.set_workspace_activity(WorkspaceSetActivityParams {
+            workspace_id: "demo".into(), frozen: Some(true), auto_update: None,
+        }).unwrap();
+        assert!(daemon.read_original(CatalogOriginalParams { path: Some("ready.md".into()), ..req }).is_err());
+        release.send(()).unwrap();
     }
 
     #[test]

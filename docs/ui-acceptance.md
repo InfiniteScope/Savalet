@@ -28,12 +28,16 @@ pnpm --filter @savalet/app-web-console build
 pnpm --filter @savalet/app-web-console typecheck
 pnpm --filter @savalet/app-web-console test
 python apps/web-console/tests/interaction-smoke.py
+python -B apps/web-console/tests/on-demand-import.py --channel msedge
+python -B apps/web-console/tests/pdf-reader.py --channel msedge
 python apps/web-console/tests/work-progress.py
 python apps/web-console/tests/verifier-preview.py
 python apps/web-console/tests/completion-stream.py
 python apps/web-console/tests/settings-language.py
 python apps/web-console/tests/appearance-translation.py
 ```
+
+[按需读取测试](../apps/web-console/tests/on-demand-import.py)通过知识库粘贴合成目录，核对默认索引方式、按需读取、取消重开、模拟 HTTP 失败后保留选择并重试、刷新后权限与处理深度、目录升级说明和源文件不变。使用真实本机 HTTP 服务与模拟 Rust IPC。
 
 [外观与离线翻译测试](../apps/web-console/tests/appearance-translation.py)核对各档字号实际生效、保存失败回滚与重试、重开与刷新。125% 下在 420 和 1350 像素宽度检查压缩阈值前无异常空白，问号说明支持悬停、点击、键盘和 Esc，切换时最多显示一个说明。确认授权、费用、错误信息无需悬停即可阅读。桌面宿主另验换端口重启和悬浮窗同步。
 

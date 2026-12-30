@@ -27,6 +27,15 @@ if (work) {
   };
 }
 if (atlas) {
+  if (atlas.pdf_fixture) {
+    const file = atlas.ipc.files[0];
+    ipc.readOriginal = async params => {
+      if (params.workspace_id !== file.workspace_id || !params.visible_scopes.includes(file.visibility) ||
+          (params.doc_id !== file.doc_id && params.path !== file.rel_path) ||
+          existsSync(join(root, "revoke-pdf"))) throw new Error("Unavailable");
+      return { file, ...(params.verify_hash ? {} : { bytes_base64: atlas.pdf_fixture }) };
+    };
+  }
   // The in-memory mock checks scope but otherwise returns the whole fixture.
   // Respect the requested line window for reader navigation and pagination.
   const read = ipc.sliceDocument;
@@ -43,7 +52,10 @@ if (atlas) {
   };
 }
 const env = { SAVALET_OWNER_TOKEN: randomUUID(), SAVALET_HOME: root, SAVALET_PROFILE_USER_PATH: profile };
+if (atlas?.pdf_fixture && atlas.vision) env.PDF_FIXTURE_KEY = "synthetic";
 const config = normalizeAppConfig({
+  ...(atlas?.pdf_fixture && atlas.vision ? { llm: { api_key_env: "PDF_FIXTURE_KEY",
+    base_url: "http://127.0.0.1:1/v1", fast_model: "synthetic-vision", main_model: "synthetic-vision" } } : {}),
   ...(atlas?.public ? { deployment: { mode: "server" } } : {}),
   server: { host: "127.0.0.1", port: 0 }, ipc: { endpoint: "http://127.0.0.1:1" },
   web_tools: { enabled: false },
@@ -54,7 +66,8 @@ const config = normalizeAppConfig({
     { id: "ws_other", name: "Other", visibility: "ws:other", path: "./other", allow_owner_write: false },
   ] : atlas?.workspaces ?? [],
   storage: { data_dir: join(root, "data"), sqlite_path: join(root, "db.sqlite") },
-  local_admin: { enabled: true, allow_loopback_without_token: !atlas?.public },
+  // PDF tests require the real HttpOnly session, including re-checks after rendering.
+  local_admin: { enabled: true, allow_loopback_without_token: !atlas?.public && !atlas?.pdf_fixture },
 }, env);
 const server = await createSavaletServer({
   cwd: root, config, env, ipc, config_path: null, agent_home_dir: root,
@@ -83,9 +96,10 @@ const server = await createSavaletServer({
       }] } : { text: "Both files contain ready." };
     },
   }) : {
-    async generate() {
+    async generate(_prompt, _budget, options) {
+      const sawPage = atlas?.pdf_fixture && options?.images?.[0]?.data?.startsWith("iVBOR");
       return {
-        text: JSON.stringify({ items: [] }),
+        text: sawPage ? "Synthetic page received" : JSON.stringify({ items: [] }),
         usage: { model_calls: 1, model_tier: "fast", input_tokens: 120, output_tokens: 8, cached_tokens: 0, latency_ms: 1 },
       };
     },

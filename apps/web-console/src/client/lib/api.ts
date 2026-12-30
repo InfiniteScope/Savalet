@@ -54,6 +54,7 @@ import type {
   DocumentOutlineResponse,
   DocumentSlice,
   EmbeddingProtocol,
+  ImportEmbeddingPolicy,
   EmbeddingTestResult,
   EmbeddingIndexStatus,
   EnrichedDocumentAnnotation,
@@ -105,6 +106,9 @@ import type {
   TraceStep,
   TraceStepStatus,
   UploadedAttachment,
+  PdfPage,
+  PdfSource,
+  PdfSelection,
   VerifierConfirmResult,
   WorkTask,
   WorkspaceInfo,
@@ -626,6 +630,7 @@ export async function inspectWorkspace(path: string): Promise<WorkspaceInspectPa
     path: textOf(payload.path) || path,
     suggested_name: textOf(payload.suggested_name) || path,
     already_registered: payload.already_registered === true,
+    supports_on_demand: payload.supports_on_demand === true,
     estimated_files: numberOf(payload.estimated_files) ?? 0,
     count_capped: payload.count_capped === true,
     top_entries: Array.isArray(payload.top_entries)
@@ -699,11 +704,12 @@ export interface CreatePartitionRequest {
   description?: string;
   group_id?: string | null;
   allow_owner_write?: boolean;
-  embedding_policy?: "skip_large" | "lexical_only" | "embed_all";
+  embedding_policy?: ImportEmbeddingPolicy;
   confirm_large_file_embedding?: boolean;
 }
 
 export interface PartitionMutationResult {
+  persisted?: boolean;
   partition: KnowledgePartitionInfo;
   scanned_files: number;
   changes_count: number;
@@ -720,6 +726,7 @@ export async function createKnowledgePartition(
   const scan = asRecord(payload.scan);
   return {
     partition: payload.partition as KnowledgePartitionInfo,
+    persisted: typeof payload.persisted === "boolean" ? payload.persisted : undefined,
     scanned_files: numberOf(scan?.scanned_files) ?? 0,
     changes_count: numberOf(scan?.changes_count) ?? 0,
     profile_compiling: payload.profile_compiling === true,
@@ -761,7 +768,7 @@ export async function addPartitionRoot(
     path: string;
     name?: string;
     allow_owner_write?: boolean;
-    embedding_policy?: "skip_large" | "lexical_only" | "embed_all";
+    embedding_policy?: ImportEmbeddingPolicy;
     confirm_large_file_embedding?: boolean;
   },
 ): Promise<PartitionMutationResult & { root: PartitionRootInfo }> {
@@ -776,6 +783,7 @@ export async function addPartitionRoot(
   return {
     partition: payload.partition as KnowledgePartitionInfo,
     root: payload.root as PartitionRootInfo,
+    persisted: typeof payload.persisted === "boolean" ? payload.persisted : undefined,
     scanned_files: numberOf(scan?.scanned_files) ?? 0,
     changes_count: numberOf(scan?.changes_count) ?? 0,
     profile_compiling: payload.profile_compiling === true,
@@ -1418,6 +1426,28 @@ export async function uploadAttachment(file: File): Promise<UploadedAttachment> 
   return data.attachment;
 }
 
+export function readPdfPage(source: PdfSource, signal: AbortSignal, ocr: boolean) {
+  const query = new URLSearchParams(source.figure ? { figure: source.figure }
+    : source.line ? { line: String(source.line) } : { page: String(source.page ?? 1) });
+  if (ocr) query.set("ocr", "1");
+  if ("attachment_id" in source) {
+    return requestJson<PdfPage>(`/api/admin/attachments/${encodeURIComponent(source.attachment_id)}/pdf?${query}`, { signal });
+  }
+  query.set("workspace_id", source.workspace_id);
+  if (source.doc_id) query.set("doc_id", source.doc_id);
+  else query.set("path", source.path);
+  return requestJson<PdfPage>(`/api/admin/workspace-pdf?${query}`, { signal });
+}
+
+export async function attachWorkspacePdf(source: PdfSource, hash: string) {
+  if (!("workspace_id" in source)) throw new ApiError(400, "ORIGINAL_UNAVAILABLE");
+  const data = await requestJson<{ attachment: UploadedAttachment }>("/api/admin/workspace-pdf", {
+    method: "POST", body: JSON.stringify({ workspace_id: source.workspace_id, content_hash: hash,
+      ...(source.doc_id ? { doc_id: source.doc_id } : { path: source.path }) }),
+  });
+  return data.attachment;
+}
+
 export async function deleteAttachment(attachmentId: string): Promise<void> {
   await requestJson<Record<string, unknown>>(
     `/api/admin/attachments/${encodeURIComponent(attachmentId)}`,
@@ -1448,6 +1478,7 @@ export interface ChatRequestBody {
   permission_mode?: ChatPermissionMode;
   strict_grounding?: boolean;
   attachment_ids?: string[];
+  pdf_selections?: (PdfSelection & { attachment_id: string })[];
 }
 
 export interface RouteTracePayload {

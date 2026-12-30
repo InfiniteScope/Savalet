@@ -40,7 +40,7 @@ export function buildSystemRules(role: ViewerRole, options: SystemRuleOptions = 
   return [...SYSTEM, ...evidence, ...STYLE, ROLES[role]];
 }
 
-export type DialogueMode = DialogueHint | "no_lookup" | "planning";
+export type DialogueMode = DialogueHint | "no_lookup" | "planning" | "self_contained" | "attached";
 export type ConversationMode = DialogueMode | "general_fallback" | "provided_text";
 
 // A request for a plan with its own explicit time budget is usually complete.
@@ -102,6 +102,8 @@ const TURN_RULES: Record<ConversationMode, string> = {
   small_talk: "日常聊天，未检索资料。跟着对方此刻的语气聊，回应一个具体细节。分享喜事就一起高兴，吐槽时别急着分析。对方纠正了你的理解就跟着改。别替人定性感受或得失，不强行找好处、不复述整句话、不报功能清单。",
   follow_up: "只回应这轮新增的问题，按用户要求确定详略。用户选了一个方案，就只展开选中的那个。以最近一次更正为准，保留没改的名称、数值、先后和限制。只要求改写时直接交付成稿，纠错给依据，只问一个例子就用一个具体场景讲清。",
   no_lookup: "本轮按要求不查资料、不执行操作。结合当前对话和用户提供的附件回答，缺少必要信息时说明缺口。",
+  self_contained: "直接根据本轮问题和已给出的信息回答。未检索资料，不声称读过本地记录。",
+  attached: "本轮只读用户附带的材料。根据可见内容回答，尽量指出原页或段落。缺页或图表看不清时明确说明，不推断缺失内容。",
   planning: "按要求的方案数和篇幅直接给安排。按执行顺序写，每项紧跟时长。统一时间单位，逐段扣减预算，最后一项只用剩余时间，核对总时长。没要求就不额外加休息或收尾。优先级未知时说清选择依据。",
   provided_text: "只分析用户在本轮贴出的内容，明确结论的适用范围。没有查到对应原文，不能声称看过笔记或补写其中的内容。",
   general_fallback: "没有找到相关本地记录。根据用户给出的材料和常识回答，不声称读过未提供的文件。闲聊、改写或推理时不必汇报检索过程。",

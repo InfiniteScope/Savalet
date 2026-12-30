@@ -13,6 +13,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { PdfButton } from "./PdfReader.tsx";
 import {
   ApiError,
   fetchDocumentOutline,
@@ -1382,6 +1383,10 @@ export function AtlasView({
 
                 {isOwner ? (
                   <div className="atlas-action-strip">
+                    {reader.node.workspace_id && reader.node.rel_path?.toLowerCase().endsWith(".pdf") &&
+                      <PdfButton en={en} label={text("查看 PDF 原页", "View PDF page")}
+                        source={{ workspace_id: reader.node.workspace_id, doc_id: reader.node.doc_id,
+                          file_name: reader.node.label, path: reader.node.rel_path, line: reader.startLine }}/>}
                     <button
                       type="button"
                       className={reader.node.pinned ? "atlas-act-btn active" : "atlas-act-btn"}

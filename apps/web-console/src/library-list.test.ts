@@ -17,6 +17,16 @@ const book: KnowledgePartitionInfo = {
 };
 const other = { ...book, id: "music", name: "音乐", group_id: null, roots: [] };
 
+test("on-demand folders stay visible without inflating index progress", () => {
+  const folder = { ...book.roots[0]!, default_depth: "catalog-only", indexed_count: 0 };
+  const only = { ...book, roots: [folder], indexed_count: 0 };
+  assert.equal(indexLabel(only, false), "按需读取 · 2,000 个文件");
+  assert.equal(indexLabel(folder, true), "Read on demand · 2,000 files");
+  const mixed = { ...book, file_count: 4000, roots: [...book.roots, folder] };
+  assert.equal(indexLabel(mixed, false), "已索引 532/2,000 · 1 个目录按需读取");
+  assert.equal(indexLabel(mixed, true), "532/2,000 indexed · 1 folder on demand");
+});
+
 test("folder search matches combined paths and group names without losing the original scope", () => {
   const match = libraryList(groups, [book, other], "研究 ＢooKS/Papers 笔记");
   assert.equal(match.count, 1);

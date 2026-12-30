@@ -75,6 +75,7 @@ export function LibraryDetails({
   const [showFolders, setShowFolders] = useState(initiallyExpanded);
   const { id, roots } = item;
   const frozen = allFrozen(roots);
+  const onDemandOnly = roots.length > 0 && roots.every(folder => folder.default_depth === "catalog-only");
   const mixed = !frozen && roots.some(root => root.frozen);
   const status = folderLabel(roots, en);
   const local = canManageLocal && !item.protected;
@@ -87,12 +88,12 @@ export function LibraryDetails({
   if (canManageLocal) items.push({
     label: en ? "Rename" : "重命名", icon: <EditIcon width={16} height={16}/>, select: () => setRename(item.name),
   });
-  if (!frozen && onOpenRecallTestForPartition) items.push({
+  if (!frozen && !onDemandOnly && onOpenRecallTestForPartition) items.push({
     label: en ? "Test retrieval" : "召回测试", icon: <SearchIcon width={16} height={16}/>,
     select: () => onOpenRecallTestForPartition(id),
   });
   if (canManageLocal && !busy) items.push(...folderActions(folderControls, roots, en, () => setShowFolders(true)));
-  if (!frozen) items.push({
+  if (!frozen && !onDemandOnly) items.push({
     label: en ? "Rebuild index" : "全量重建索引", icon: <RefreshIcon width={16} height={16}/>,
     select: () => setPrompt({ action: "rebuild" }),
   });
@@ -110,9 +111,12 @@ export function LibraryDetails({
       ...disconnectDetails(item, en), destructive: true,
       execute: async () => { await onDeletePartition(id); onBack(); },
     };
-    if (prompt.action === "rebuild" && !frozen) return {
+    if (prompt.action === "rebuild" && !frozen && !onDemandOnly) return {
       title: en ? "Rebuild the entire index?" : "重建全部索引？",
-      explanation: (mixed ? (en ? "Frozen folders will be skipped. " : "将跳过已冻结的目录。") : "") + (en ? "Reprocess " + item.file_count + " files in “" + item.name +
+      explanation: (mixed ? (en ? "Frozen folders will be skipped. " : "将跳过已冻结的目录。") : "") +
+        (roots.some(folder => folder.default_depth === "catalog-only")
+          ? (en ? "Folders read on demand will only refresh their file lists. " : "按需读取的目录仅刷新文件清单。") : "") +
+        (en ? "Reprocess " + item.file_count + " files in “" + item.name +
         "”. Remote parsing or embedding may send content to your provider and incur fees."
         : "将按当前设置重新处理「" + item.name + "」中的 " + item.file_count.toLocaleString() +
           " 个文件。启用远程解析或向量模型时，文档内容会发送到所选服务，可能产生费用。"),
@@ -242,6 +246,13 @@ export function LibraryDetails({
             </div>
             <p dir="auto">{fullPath}</p>
             {roots.length > 1 && !folder.frozen && <small>{indexLabel(folder, en)}</small>}
+            {folder.default_depth === "catalog-only" && <small>
+              {en ? "Specify the file path in chat to read it. Scanning updates the file list only."
+                : "对话中指定路径即可按需读取原件。扫描只更新文件清单。"}
+              {local && (en
+                ? " For keyword search, set this folder’s default_depth to metadata in the local configuration, restart Savalet and scan. Check remote parser settings first."
+                : "如需全文检索，先核对远程解析设置，再将本机配置中该目录的 default_depth 改为 metadata，重启后扫描。")}
+            </small>}
             {canManageLocal && <small>{activityExplanation(folder, en)}</small>}
             <div className="sv-folder-actions">
               {canManageLocal && <button type="button" disabled={busy}

@@ -255,6 +255,56 @@ function createExecutor(
     const topKValue = integerArg(args, "top_k", 1, 20);
     if (topKValue === null) return toolError("INVALID_ARGUMENTS");
     const topK = topKValue ?? 5;
+    const ctx = contextFor("savalet_search_evidence");
+    if (args.mode === "catalog") {
+      const decision = policy(ctx, "catalog.read", { owner_only: true });
+      if (!decision.allowed) return toolError(decision.reason_code);
+      if (args.source_path !== undefined) {
+        return toolError("INVALID_ARGUMENTS", "目录查询只接受 query、mode、workspace_id 和 top_k。");
+      }
+      const term = query.trim().replaceAll("\\", "/");
+      const prefix = term.includes("/");
+      const path = sourcePath(term.replace(/\/$/, ""));
+      if (!path || /[\p{Cf}*?]/u.test(term) || redactText(path) !== path) return toolError("INVALID_ARGUMENTS");
+      const target = policy(ctx, "catalog.read", { owner_only: true, rel_path: path });
+      if (!target.allowed) return toolError(target.reason_code);
+      // The registered IPC/readonly adapters filter frozen and excluded files
+      // before pagination. Never fall back to a text search or inspect a root.
+      try {
+        signal?.throwIfAborted();
+        const page = await options.ipc.listCatalog({
+          visible_scopes: allowedScopes, ...(workspaceId ? { workspace_id: workspaceId } : {}),
+          filters: prefix ? { path_prefix: term } : { name_contains: term },
+          limit: topK + 1, offset: 0,
+        }, signal);
+        signal?.throwIfAborted();
+        if (!Array.isArray(page?.files) || !Number.isSafeInteger(page.total) || page.total < page.files.length) {
+          return toolError("IPC_PROTOCOL_ERROR");
+        }
+        const fold = (value: string) => value.replace(/[A-Z]/g, c => c.toLowerCase());
+        const needle = fold(term);
+        const files = [];
+        for (const file of page.files.slice(0, topK + 1)) {
+          if (!file || !allowedScopes.includes(file.visibility) || workspaceId && file.workspace_id !== workspaceId ||
+              typeof file.doc_id !== "string" || !DOC_ID_PATTERN.test(file.doc_id) ||
+              typeof file.workspace_id !== "string" || !WORKSPACE_ID_PATTERN.test(file.workspace_id) ||
+              !["pending", "indexed", "skipped", "failed"].includes(file.index_state) ||
+              !Number.isSafeInteger(file.size_bytes) || file.size_bytes < 0) continue;
+          const relative = sourcePath(file.rel_path);
+          if (!relative || /[\p{Cf}]/u.test(relative) || redactText(relative) !== relative ||
+              redactText(file.doc_id) !== file.doc_id || redactText(file.workspace_id) !== file.workspace_id) continue;
+          if (!(prefix ? fold(relative).startsWith(needle) : fold(relative).includes(needle))) continue;
+          if (!policy(ctx, "catalog.read", { owner_only: true, scope: file.visibility, rel_path: relative }).allowed) continue;
+          files.push({ doc_id: file.doc_id, workspace_id: file.workspace_id, path: relative,
+            index_state: file.index_state, size_bytes: file.size_bytes });
+        }
+        return textResult({ mode: "catalog", files: files.slice(0, topK), count: Math.min(topK, files.length),
+          truncated: files.length > topK || page.total > page.files.length,
+          note: "仅供定位，目录项不能作为证据。用 doc_id 调用 savalet_slice_evidence 核对可读原文。" });
+      } catch (error) {
+        return toolError(knowledgeFailureCode(error));
+      }
+    }
     const mode =
       args.mode === "lexical" || args.mode === "vector" || args.mode === "hybrid"
         ? args.mode
@@ -263,7 +313,6 @@ function createExecutor(
           : null;
     if (mode === null) return toolError("INVALID_ARGUMENTS");
 
-    const ctx = contextFor("savalet_search_evidence");
     const decision = policy(ctx, "knowledge.search");
     if (!decision.allowed) return toolError(decision.reason_code);
 

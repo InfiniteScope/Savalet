@@ -457,6 +457,14 @@ fn protected_ipc_lists_allowed_directories_and_watches_runtime_workspaces() {
         "entries": [{"rel_path": "notes/a.md", "name": "a.md", "kind": "file", "size_bytes": 3}],
     }));
     assert_eq!(list("blog-public", None, None)["error"]["code"], "SCOPE_FORBIDDEN");
+    let original = |scope, path| call("catalog.original", json!({
+        "visible_scopes": [scope], "workspace_id": "ws_runtime", "path": path,
+    }));
+    let bytes = original("owner-private", "notes/a.md");
+    assert_eq!(ok_result(&bytes)["bytes_base64"], "YWJj");
+    assert!(original("blog-public", "notes/a.md")["result"].is_null());
+    assert!(original("owner-private", "../outside/hidden.md")["result"].is_null());
+    assert!(original("owner-private", ".env.local/nested/hidden.md")["result"].is_null());
     for dir in ["../outside", "escape", ".git", "node_modules", ".env.local/nested", "notes/a.md"] {
         assert_eq!(
             list("owner-private", Some(dir), None)["error"]["code"], "PATH_FORBIDDEN", "{dir}"

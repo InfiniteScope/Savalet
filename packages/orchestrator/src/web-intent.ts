@@ -1,6 +1,9 @@
 import type { RequestContext } from "@savalet/contracts";
 import { evaluatePolicy } from "@savalet/policy-core";
+import { declinesLocalLookup } from "@savalet/profile-user";
 import type { OrchestratorDeps } from "./types.ts";
+
+export { declinesLocalLookup };
 
 export function webAvailable(ctx: RequestContext, deps: OrchestratorDeps): boolean {
   return !declinesWeb(ctx.message) && !!(deps.webSearch || deps.webTools) &&
@@ -48,14 +51,6 @@ export function declinesWeb(text: string): boolean {
   return text.split(CLAUSE).some(part => cancelled(part, WEB_SOURCE) ||
     /(?:都别查|不要搜|不用搜|别搜|别去搜|别给我搜|不要在网上)/.test(part)) ||
     /(?:don['’]t|do not|without)\s+(?:search(?:ing)?|brows(?:e|ing))\s+(?:the\s+)?(?:web|internet)/i.test(text);
-}
-
-export function declinesLocalLookup(text: string): boolean {
-  text = intentText(text);
-  if (/(?:别|不要|不用|不必|无需|禁止|先不)(?:再|去)?(?:查|搜|检索|查找|搜索)(?:任何|其他|别的)?资料(?:[，,。！!？?；;\s]|$)/.test(text) ||
-      /(?:只|仅)(?:根据|凭|用|看|按)(?:这轮|本轮|我|这次)(?:发的|贴的|给的|提供的)(?:材料|内容|文字|文本|附件)/.test(text)) return true;
-  return text.split(CLAUSE).some(part => cancelled(part, LOCAL_SOURCE)) ||
-    /都别查|(?:只|仅)(?:根据|凭|用|看|按)(?:刚才的|当前的|这段)?(?:对话|上文|聊天记录)/.test(text);
 }
 
 export function webOnlyClause(ctx: RequestContext): string | undefined {

@@ -1,4 +1,5 @@
 import { Worker } from "node:worker_threads";
+import type { PdfPage, PdfSelector } from "./pdf-reader.ts";
 import JSZip from "jszip";
 import mammoth from "mammoth";
 import { extractLocalText } from "./local-extract.mjs";
@@ -123,6 +124,10 @@ export function htmlToMarkdown(html: string): string {
   }
 
   out = out
+    .replace(/<img\b[^>]*\balt\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>/gi,
+      (_, a, b) => "\n[Image] " + (a ?? b).trim() + "\n")
+    .replace(/<(figcaption|caption)\b[^>]*>/gi, "\n[Caption] ")
+    .replace(/<\/(figcaption|caption|thead|figure)>/gi, "\n")
     .replace(/<li\b[^>]*>([\s\S]*?)<\/li>/gi, (_, inner: string) => `\n- ${inner.replace(/<[^>]+>/g, " ").trim()}`)
     .replace(/<br\s*\/?>/gi, "\n")
     .replace(/<\/(p|div|section|article|blockquote|pre|tr|table|ul|ol|dl|dt|dd)>/gi, "\n\n")
@@ -586,14 +591,17 @@ function parseIpynb(bytes: Buffer): DocumentParseResult {
   return { text, parser_used: "ipynb-json", warnings: [] };
 }
 
-function parsePdfWithWorker(
+export function parsePdfWithWorker(
   bytes: Buffer,
   timeoutMs: number,
   allowLocalOcr: boolean,
-): Promise<{ text: string; pageCount: number; nonWsChars: number; ocr: number; unread: number }> {
+  inspect?: PdfSelector & { render: boolean },
+  nativePreviewChars?: number,
+): Promise<{ text: string; pageCount: number; nonWsChars: number; ocr: number; unread: number; view?: PdfPage }> {
   return new Promise((resolve, reject) => {
     const worker = new Worker(PDF_WORKER_URL, {
-      workerData: { bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength), timeoutMs, allowLocalOcr },
+      workerData: { bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+        timeoutMs, allowLocalOcr, inspect, nativePreviewChars },
     });
 
     let settled = false;
@@ -621,6 +629,7 @@ function parsePdfWithWorker(
             pageCount: typeof rec.pageCount === "number" ? rec.pageCount : 0,
             nonWsChars: typeof rec.nonWsChars === "number" ? rec.nonWsChars : 0,
             ocr: Number(rec.ocr ?? 0), unread: Number(rec.unread ?? 0),
+            ...(inspect && rec.view ? { view: rec.view as PdfPage } : {}),
           });
         } else {
           reject(new Error(typeof rec?.error === "string" ? rec.error : "PDF worker 解析失败"));

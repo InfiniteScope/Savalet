@@ -229,9 +229,11 @@ import {
 import {
   createAttachmentStore,
   formatAttachmentsForPrompt,
+  projectPdfAttachments,
   textOnlyAttachments,
   type StoredAttachmentWithText,
 } from "./attachments.ts";
+import { inspectPdfPage } from "./pdf-reader.ts";
 import {
   ModelRegistryError,
   backgroundSlots,
@@ -894,7 +896,7 @@ async function inspectWorkspaceDirectory(dirPath: string): Promise<{
   };
 }
 
-type ImportEmbeddingPolicy = "skip_large" | "lexical_only" | "embed_all";
+type ImportEmbeddingPolicy = "skip_large" | "lexical_only" | "embed_all" | "on_demand";
 
 async function resolveImportEmbeddingDepth(
   body: Record<string, unknown>,
@@ -902,12 +904,15 @@ async function resolveImportEmbeddingDepth(
 ): Promise<
   | { ok: true; depth: WorkspaceConfig["default_depth"]; policy: ImportEmbeddingPolicy }
   | { ok: false; status: number; code: string; detail: Record<string, unknown> }> {
-  const rawPolicy = typeof body.embedding_policy === "string" ? body.embedding_policy.trim() : "";
-  const policy: ImportEmbeddingPolicy =
-    rawPolicy === "lexical_only" || rawPolicy === "embed_all" || rawPolicy === "skip_large"
-      ? rawPolicy
-      : "skip_large";
+  const policy = body.embedding_policy === undefined ? "skip_large"
+    : typeof body.embedding_policy === "string" ? body.embedding_policy.trim() : null;
+  if (policy !== "lexical_only" && policy !== "embed_all" && policy !== "skip_large" && policy !== "on_demand") {
+    return { ok: false, status: 400, code: "INVALID_ARGUMENTS", detail: { field: "embedding_policy" } };
+  }
 
+  if (policy === "on_demand") {
+    return { ok: true, depth: "catalog-only", policy };
+  }
   if (policy === "lexical_only") {
     return { ok: true, depth: "metadata", policy };
   }
@@ -1447,6 +1452,28 @@ export async function createSavaletServer(
   const DOMAIN_SCOPE_RE = /^domain:[a-z0-9_-]{2,40}$/;
   let learningEpoch = 0;
   let folderEpoch = 0;
+  function originalScope(id: string) {
+    const workspace = config.workspaces.find(ws => ws.id === id);
+    if (!workspace || deployment.mode !== "local" || workspace.visibility.startsWith("blog-public") ||
+        !ownerVisibleScopes(config).includes(workspace.visibility)) return;
+    return { workspace_id: id, visible_scopes: [workspace.visibility] };
+  }
+
+  async function verifyAttachmentSource(item: Pick<StoredAttachmentWithText, "workspace_source">) {
+    const source = item.workspace_source;
+    if (!source) return true;
+    const scope = originalScope(source.workspace_id);
+    const epoch = folderEpoch;
+    if (!scope || !options.ipc.readOriginal) return false;
+    try {
+      const result = await options.ipc.readOriginal({
+        ...scope, doc_id: source.doc_id, verify_hash: source.content_hash,
+      });
+      return epoch === folderEpoch && result.file.content_hash === source.content_hash &&
+        result.file.doc_id === source.doc_id && result.file.workspace_id === scope.workspace_id &&
+        originalScope(source.workspace_id)?.visible_scopes.includes(result.file.visibility) === true;
+    } catch { return false; }
+  }
   let pendingExtractions = 0;
   let profileSyncInFlight: Promise<{
     created: UserProfileEntry[];
@@ -2570,12 +2597,75 @@ export async function createSavaletServer(
         return;
       }
     }
+    const resolveImageTarget = () => resolvedAttachments.length && modelRegistry.getRoutingSummary().configured
+      ? pinnedModelId ? modelRegistry.resolvePinnedLlmTarget(pinnedModelId)
+        : modelRegistry.resolveLlmTarget(interactionMode === "work" ? "main" : "fast", modelOverride)
+      : null;
+    const imageTarget = resolveImageTarget();
+    type PdfDenial = { status: number; code: string };
+    let verifyPdfDispatch: (() => Promise<PdfDenial | undefined>) | undefined;
+    if (body.value.pdf_selections !== undefined || resolvedAttachments.some(item => item.pdf_bytes)) {
+      if (!owner) return sendFailure(res, 403, "ACTION_FORBIDDEN");
+      if (!authenticateOwner(req, false).authenticated) return sendFailure(res, 403, "PDF_SESSION_REQUIRED");
+      const sourceAllowed = async (item: StoredAttachmentWithText) => {
+        if (!item.workspace_source) return true;
+        const id = item.workspace_source.workspace_id;
+        if (turnFolderEpoch !== folderEpoch || blocked.has(id) || (ctx.location.workspace_id && id !== ctx.location.workspace_id) ||
+            !originalScope(id)?.visible_scopes.some(scope => ctx.viewer.visible_scopes.includes(scope))) return false;
+        if (selectedPartition) {
+          const current = knowledgeOrg.findPartition(selectedPartition.id);
+          if (current?.scope !== selectedPartition.scope || !current.roots.some(root => root.workspace_id === id)) return false;
+        } else if (!ctx.location.workspace_id &&
+            knowledgeOrg.findPartitionByWorkspace(id)?.rag_overrides?.include_in_default_search === false) return false;
+        return await verifyAttachmentSource(item) && folderEpoch === turnFolderEpoch;
+      };
+      for (const item of resolvedAttachments) {
+        if (item.workspace_source && (!isLocalExtensionRequest(req) || !await sourceAllowed(item))) {
+          return sendFailure(res, 409, "ORIGINAL_CHANGED");
+        }
+      }
+      try {
+        resolvedAttachments = await projectPdfAttachments(resolvedAttachments, config.document_parser,
+          message, body.value.pdf_selections, imageTarget);
+      } catch (error) {
+        if (error instanceof RangeError && error.message === "PDF_TARGET_CHANGED") {
+          return sendFailure(res, 409, "PDF_TARGET_CHANGED", { detail: "接收模型已更改或不支持图片，请重新选择 PDF 页。" });
+        }
+        if (error instanceof RangeError && error.message === "PDF_NEEDS_PAGE") {
+          return sendFailure(res, 422, "PDF_NEEDS_PAGE", { detail: "没有可用文字，请打开附件并选择本机识别或将此页附图。" });
+        }
+        return sendFailure(res, 422, "PDF_PAGE_UNAVAILABLE", { detail: "无法读取所选 PDF 页，请打开原件重新选择。" });
+      }
+      const attachmentIds = resolvedAttachments.map(item => item.attachment_id);
+      const hasPdfImage = resolvedAttachments.some(item => item.pdf_pages && item.image);
+      verifyPdfDispatch = async () => {
+        if (serverClosed || !authenticateOwner(req, false).authenticated) return { status: 403, code: "PDF_SESSION_REQUIRED" };
+        for (const item of resolvedAttachments) {
+          if (item.workspace_source && (!isLocalExtensionRequest(req) || !await sourceAllowed(item))) {
+            return { status: 409, code: "ORIGINAL_CHANGED" };
+          }
+        }
+        // The IPC checks can take time. Recheck the session, cache and recipient
+        // afterwards, including on the second and subsequent steps of a Work turn.
+        if (serverClosed || !authenticateOwner(req, false).authenticated) return { status: 403, code: "PDF_SESSION_REQUIRED" };
+        if (attachmentStore.getMany(attachmentIds).length !== attachmentIds.length) {
+          return { status: 400, code: "ATTACHMENT_UNAVAILABLE" };
+        }
+        if (hasPdfImage) {
+          const current = resolveImageTarget();
+          if (!current?.capabilities?.vision || !imageTarget || current.model !== imageTarget.model ||
+              current.protocol !== imageTarget.protocol || current.baseUrl !== imageTarget.baseUrl ||
+              current.apiKey !== imageTarget.apiKey) return { status: 409, code: "PDF_TARGET_CHANGED" };
+        }
+      };
+      const denial = await verifyPdfDispatch();
+      if (denial) return sendFailure(res, denial.status, denial.code);
+    }
     let images = resolvedAttachments.flatMap(item => item.image ? [item.image] : []);
-    if (images.length && !options.llm && modelRegistry.getRoutingSummary().configured) {
+    if (images.length && !options.llm && (imageTarget || modelRegistry.getRoutingSummary().configured)) {
       // Freeze the user's selection for the turn. Do not silently switch providers
       // or send an image to a secondary classifier/summary/profile model.
-      const target = pinnedModelId ? modelRegistry.resolvePinnedLlmTarget(pinnedModelId)
-        : modelRegistry.resolveLlmTarget(interactionMode === "work" ? "main" : "fast", modelOverride);
+      const target = imageTarget;
       if (!target?.capabilities?.vision) {
         const projected = target && await textOnlyAttachments(resolvedAttachments, config.document_parser);
         if (!target || !projected) {
@@ -2780,6 +2870,23 @@ export async function createSavaletServer(
       }
     }
     if (imageGateway) effectiveLlm = imageGateway;
+    let pdfDenial: PdfDenial | undefined;
+    if (effectiveLlm && verifyPdfDispatch) {
+      const recipient = effectiveLlm;
+      const verify = verifyPdfDispatch;
+      effectiveLlm = {
+        async generate(...args) {
+          // Do not let orchestration retries or fallback replies revive a denied turn.
+          if (!pdfDenial) {
+            const denial = await verify().catch(() => ({ status: 409, code: "ORIGINAL_CHANGED" }));
+            if (denial) pdfDenial ??= denial;
+          }
+          if (pdfDenial) turnAbort.abort();
+          if (turnAbort.signal.aborted) throw new LlmGatewayError("ABORTED", pdfDenial?.code ?? "ABORTED");
+          return recipient.generate(...args);
+        },
+      };
+    }
     const exchangeEpoch = learningEpoch;
     const learnFromExchange = owner && permissionMode !== "read_only" &&
       (!requestedPartitionId || !!selectedPartition) && activeHarness.safety.auto_extract_profile_drafts &&
@@ -3084,12 +3191,12 @@ export async function createSavaletServer(
     if (activity) res.once("close", () => activity.finish(res.writableFinished ? "failed" : "discard"));
     try {
       answer = await handler(ctx, turnDeps);
+      if (pdfDenial) throw new LlmGatewayError("ABORTED", pdfDenial.code);
     } catch (error) {
       activity?.finish(turnAbort.signal.aborted ? "discard" : "failed");
       stopSseKeepalive();
       if (task) await serializeWorkspaceMutation(() => work.finish(task!, ctx, permissionMode === "auto_write", "INTERNAL_ERROR"));
-      const reasonCode =
-        error instanceof LlmGatewayError ? error.code : "INTERNAL_ERROR";
+      const reasonCode = pdfDenial?.code ?? (error instanceof LlmGatewayError ? error.code : "INTERNAL_ERROR");
       logEvent(options.logger, {
         event: "chat_failed",
         request_id: ctx.request_id,
@@ -3101,7 +3208,7 @@ export async function createSavaletServer(
         writeSseEvent(res, "error", { reason_code: reasonCode });
         res.end();
       } else {
-        sendFailure(res, reasonCode === "TIMEOUT" ? 504 : 500, reasonCode);
+        sendFailure(res, pdfDenial?.status ?? (reasonCode === "TIMEOUT" ? 504 : 500), reasonCode);
       }
       return;
     } finally {
@@ -3252,7 +3359,11 @@ export async function createSavaletServer(
     const incomplete = failure || answer.warnings.some(code =>
       ["WORK_ROLLED_BACK", "WORK_CONFLICT", "WORK_TEST_EDIT_PENDING", "TESTS_PENDING"].includes(code));
     activity?.finish(incomplete ? "failed" : approvals.length ? "discard" : "completed");
+    const pdfSources = resolvedAttachments.filter(item => item.pdf_pages).map(item => ({
+      attachment_id: item.attachment_id, file_name: item.file_name, ...item.pdf_location,
+    }));
     const modeFields = {
+      ...(pdfSources.length ? { pdf_sources: pdfSources } : {}),
       ...(task ? { work_task: work.view(task) } : {}),
       interaction_mode: answer.interaction_mode ?? interactionMode,
       ...(answer.escalated_to_work
@@ -3706,6 +3817,46 @@ export async function createSavaletServer(
     return null;
   }
 
+  // All callers allocate and publish inside serializeWorkspaceMutation. A fresh
+  // workspace must not inherit another workspace's scope, including its aliases.
+  function newDirectoryIdentity(name: string, pathKey: string) {
+    const scopes = new Set(ownerVisibleScopes(config));
+    for (const part of knowledgeOrg.list().partitions) scopes.add(part.scope);
+    const slug = workspaceSlug(name);
+    const hash4 = createHash("sha256").update(pathKey).digest("hex").slice(0, 4);
+    const baseId = `ws_${slug}_${hash4}`;
+    let id = baseId;
+    for (let suffix = 2; scopes.has("ws:" + id) || scopes.has("ws:" + id.slice(3)); suffix++) {
+      id = baseId + "_" + suffix;
+    }
+    const baseScope = "ws:" + slug;
+    let visibility = baseScope;
+    for (let suffix = 1; scopes.has(visibility); suffix++) {
+      visibility = baseScope + "-" + hash4 + (suffix === 1 ? "" : "-" + suffix);
+    }
+    return { id, visibility, scopes };
+  }
+
+  async function registerDirectoryImport(res: ServerResponse, workspace: WorkspaceConfig) {
+    if (mountedAt(workspace.path)) return sendFailure(res, 409, "WORKSPACE_EXISTS");
+    const scan = await registerImport(res, workspace);
+    if (!scan) return;
+    const next = [...config.workspaces, workspace];
+    const outcome = persistLocalWorkspacesDetailed(localConfigPath, next);
+    if (outcome === "failed" && workspace.default_depth === "catalog-only") {
+      // Roll back only the new registration before publishing its scope.
+      const removed = await options.ipc.unregisterWorkspace?.({ workspace_id: workspace.id }).catch(() => null);
+      return sendFailure(res, 500, "CONFIG_PERSIST_FAILED", {
+        rollback_failed: !removed,
+        message: removed ? "目录配置未保存，已撤回登记。请检查本机配置文件写入权限后重试。"
+          : "目录配置未保存，后台登记状态待核对。请重启本地服务后重试。",
+      });
+    }
+    config.workspaces = next;
+    addMcpScopesForWorkspace(workspace);
+    return { scan, persisted: outcome === "persisted" };
+  }
+
   function mountedAt(path: string) {
     const key = workspacePathKey(path);
     return config.workspaces.find(ws => workspacePathKey(realPathOrSelf(workspaceRoot(ws, cwd))) === key);
@@ -3804,28 +3955,15 @@ export async function createSavaletServer(
     const name = typeof body.value.name === "string" && body.value.name.trim()
       ? body.value.name.trim().slice(0, 80)
       : basename(canonicalTarget);
-    const slug = workspaceSlug(name);
-    const hash4 = createHash("sha256").update(targetKey).digest("hex").slice(0, 4);
-    const scopes = new Set(ownerVisibleScopes(config));
-    const ids = new Set(config.workspaces.map(({ id }) => id));
-    const baseVisibility = `ws:${slug}`;
-    const useBaseVisibility = !scopes.has(baseVisibility);
+    const { id, visibility } = newDirectoryIdentity(name, targetKey);
     const workspace: WorkspaceConfig = {
-      id: `ws_${slug}_${hash4}`,
+      id,
       name,
       path: canonicalTarget,
-      visibility: useBaseVisibility ? baseVisibility : `${baseVisibility}-${hash4}`,
+      visibility,
       default_depth: body.value.index_into_kb === true ? "deep-index" : "catalog-only",
       allow_owner_write: body.value.allow_owner_write === undefined || body.value.allow_owner_write === true,
     };
-    for (
-      let suffix = 2;
-      ids.has(workspace.id) || workspaceScopeAliases(workspace).some((scope) => scopes.has(scope));
-      suffix += 1
-    ) {
-      workspace.id = `ws_${slug}_${hash4}_${suffix}`;
-      if (!useBaseVisibility) workspace.visibility = `${baseVisibility}-${hash4}-${suffix}`;
-    }
     const scan = await registerImport(res, workspace);
     if (!scan) return;
 
@@ -4858,14 +4996,12 @@ export async function createSavaletServer(
         typeof body.value.name === "string" && body.value.name.trim().length > 0
           ? body.value.name.trim().slice(0, 80)
           : basename(resolved.path);
-      const slug = workspaceSlug(name);
-      const hash4 = createHash("sha256").update(resolved.path).digest("hex").slice(0, 4);
-      const workspaceId = `ws_${slug}_${hash4}`;
+      const { id: workspaceId, visibility, scopes } = newDirectoryIdentity(name, resolved.path);
       const explicitVisibility =
         typeof body.value.visibility === "string" && body.value.visibility.trim().length > 0
           ? body.value.visibility.trim()
           : null;
-      let requestedVisibility = explicitVisibility ?? `ws:${slug}`;
+      const requestedVisibility = explicitVisibility ?? visibility;
       if (requestedVisibility.startsWith("blog-public")) {
         sendFailure(res, 403, "SCOPE_FORBIDDEN");
         return;
@@ -4874,19 +5010,8 @@ export async function createSavaletServer(
         sendFailure(res, 400, "INVALID_ARGUMENTS");
         return;
       }
-      if (explicitVisibility) {
-        if (config.workspaces.some((workspace) => workspace.visibility === explicitVisibility)) {
-          sendFailure(res, 409, "SCOPE_CONFLICT");
-          return;
-        }
-      } else if (
-        config.workspaces.some((workspace) => workspace.visibility === requestedVisibility)
-      ) {
-        // 同名目录不能共享 visibility，否则会互相扩大可见范围。
-        requestedVisibility = `ws:${slug}-${hash4}`;
-      }
-      if (config.workspaces.some(workspace => workspace.id === workspaceId)) {
-        return sendFailure(res, 409, "WORKSPACE_EXISTS");
+      if (explicitVisibility && scopes.has(explicitVisibility)) {
+        return sendFailure(res, 409, "SCOPE_CONFLICT");
       }
       const allowOwnerWrite = body.value.allow_owner_write === true;
       const depthPlan = await resolveImportEmbeddingDepth(body.value, resolved.path);
@@ -4902,11 +5027,9 @@ export async function createSavaletServer(
         default_depth: depthPlan.depth,
         allow_owner_write: allowOwnerWrite,
       };
-      const scan = await registerImport(res, workspace);
-      if (!scan) return;
-      config.workspaces = deduplicateWorkspaces([...config.workspaces, workspace]);
-      addMcpScopesForWorkspace(workspace);
-      const persisted = persistLocalWorkspaces(localConfigPath, config.workspaces);
+      const imported = await registerDirectoryImport(res, workspace);
+      if (!imported) return;
+      const { scan, persisted } = imported;
       knowledgeOrg.syncWithWorkspaces(config.workspaces);
       const ctx = ownerContext({ workspace_id: workspace.id }, "");
       activeAudit.record(
@@ -4920,7 +5043,8 @@ export async function createSavaletServer(
         workspace_id: workspace.id,
         persisted,
       });
-      const profileCompiling = scheduleCorpusProfile(ctx, workspace.id, workspace.visibility);
+      const profileCompiling = workspace.default_depth !== "catalog-only" &&
+        scheduleCorpusProfile(ctx, workspace.id, workspace.visibility);
       sendJson(res, 200, {
         workspace: {
           id: workspace.id,
@@ -4963,6 +5087,7 @@ export async function createSavaletServer(
         path: resolved.path,
         suggested_name: basename(resolved.path) || resolved.path,
         already_registered: alreadyRegistered,
+        supports_on_demand: true,
         estimated_files: preview.estimated_files,
         count_capped: preview.count_capped,
         total_bytes: preview.total_bytes,
@@ -5167,6 +5292,7 @@ export async function createSavaletServer(
           return {
             ...root,
             ...activityFields(activity, root.workspace_id),
+            default_depth: wsCfg?.default_depth,
             ...(local && wsCfg ? { resolved_path: workspaceRoot(wsCfg, cwd) } : {}),
             ...(typeof wsCfg?.embed_enabled === "boolean"
               ? { embed_enabled: wsCfg.embed_enabled }
@@ -5364,25 +5490,7 @@ export async function createSavaletServer(
         typeof body.value.name === "string" && body.value.name.trim().length > 0
           ? body.value.name.trim().slice(0, 80)
           : basename(resolved.path);
-      const slug = workspaceSlug(partitionName);
-      const hash4 = createHash("sha256").update(resolved.path).digest("hex").slice(0, 4);
-      let workspaceId = `ws_${slug}_${hash4}`;
-      let suffixIndex = 1;
-      while (config.workspaces.some((workspace) => workspace.id === workspaceId)) {
-        workspaceId = `ws_${slug}_${hash4}_${suffixIndex}`;
-        suffixIndex += 1;
-      }
-      let scope = `ws:${slug}`;
-      if (
-        config.workspaces.some((workspace) => workspace.visibility === scope) ||
-        knowledgeOrg.findPartitionByScope(scope)
-      ) {
-        scope = `ws:${slug}-${hash4}`;
-      }
-      if (scope.startsWith("blog-public")) {
-        sendFailure(res, 403, "SCOPE_FORBIDDEN");
-        return;
-      }
+      const { id: workspaceId, visibility: scope } = newDirectoryIdentity(partitionName, resolved.path);
       const allowOwnerWrite = body.value.allow_owner_write === true;
       const depthPlan = await resolveImportEmbeddingDepth(body.value, resolved.path);
       if (!depthPlan.ok) {
@@ -5397,11 +5505,9 @@ export async function createSavaletServer(
         default_depth: depthPlan.depth,
         allow_owner_write: allowOwnerWrite,
       };
-      const scan = await registerImport(res, workspace);
-      if (!scan) return;
-      config.workspaces = deduplicateWorkspaces([...config.workspaces, workspace]);
-      addMcpScopesForWorkspace(workspace);
-      const persisted = persistLocalWorkspaces(localConfigPath, config.workspaces);
+      const imported = await registerDirectoryImport(res, workspace);
+      if (!imported) return;
+      const { scan, persisted } = imported;
       const partition = knowledgeOrg.createPartition({
         name: partitionName,
         ...(typeof body.value.description === "string"
@@ -5424,7 +5530,8 @@ export async function createSavaletServer(
         { workspace_id: workspace.id, partition_id: partition.id },
         decisionOf(true, "ALLOWED"),
       );
-      const profileCompiling = scheduleCorpusProfile(ctx, partition.id, partition.scope);
+      const profileCompiling = workspace.default_depth !== "catalog-only" &&
+        scheduleCorpusProfile(ctx, partition.id, partition.scope);
       sendJson(res, 200, {
         partition,
         scan,
@@ -5472,14 +5579,7 @@ export async function createSavaletServer(
         typeof body.value.name === "string" && body.value.name.trim().length > 0
           ? body.value.name.trim().slice(0, 80)
           : basename(resolved.path);
-      const slug = workspaceSlug(rootName);
-      const hash4 = createHash("sha256").update(resolved.path).digest("hex").slice(0, 4);
-      let workspaceId = `ws_${slug}_${hash4}`;
-      let suffixIndex = 1;
-      while (config.workspaces.some((workspace) => workspace.id === workspaceId)) {
-        workspaceId = `ws_${slug}_${hash4}_${suffixIndex}`;
-        suffixIndex += 1;
-      }
+      const { id: workspaceId } = newDirectoryIdentity(rootName, resolved.path);
       const allowOwnerWrite = body.value.allow_owner_write === true;
       const depthPlan = await resolveImportEmbeddingDepth(body.value, resolved.path);
       if (!depthPlan.ok) {
@@ -5504,7 +5604,7 @@ export async function createSavaletServer(
       };
       // workspace.register starts the first scan before returning. A later sync would already
       // have sent the first batch from a lexical-only partition to the configured provider.
-      if (workspace.embed_enabled === false) {
+      if (workspace.embed_enabled === false && workspace.default_depth !== "catalog-only") {
         const configured = await options.ipc.configureIndex?.({
           workspace_overrides: [{ workspace_id: workspace.id, embed_enabled: false }],
         }).catch(() => null);
@@ -5514,11 +5614,9 @@ export async function createSavaletServer(
           });
         }
       }
-      const scan = await registerImport(res, workspace);
-      if (!scan) return;
-      config.workspaces = deduplicateWorkspaces([...config.workspaces, workspace]);
-      addMcpScopesForWorkspace(workspace);
-      const persisted = persistLocalWorkspaces(localConfigPath, config.workspaces);
+      const imported = await registerDirectoryImport(res, workspace);
+      if (!imported) return;
+      const { scan, persisted } = imported;
       const rootRecord = {
         workspace_id: workspace.id,
         name: rootName,
@@ -5534,9 +5632,12 @@ export async function createSavaletServer(
         { workspace_id: workspace.id, partition_id: partitionId },
         decisionOf(true, "ALLOWED"),
       );
-      const profileCompiling = scheduleCorpusProfile(ctx, updatedPartition.id, updatedPartition.scope);
-      knowledgeAtlas.scheduleAutoSync(ownerVisibleScopes(config), partitionId);
-      scheduleAutoProfileSync(1500);
+      const profileCompiling = workspace.default_depth !== "catalog-only" &&
+        scheduleCorpusProfile(ctx, updatedPartition.id, updatedPartition.scope);
+      if (workspace.default_depth !== "catalog-only") {
+        knowledgeAtlas.scheduleAutoSync(ownerVisibleScopes(config), partitionId);
+        scheduleAutoProfileSync(1500);
+      }
       sendJson(res, 200, {
         partition: updatedPartition,
         root: rootRecord,
@@ -7383,6 +7484,32 @@ export async function createSavaletServer(
       return;
     }
 
+    const pdfMatch = /^\/api\/admin\/attachments\/(att_[a-f0-9]+)\/pdf$/.exec(path);
+    if (pdfMatch?.[1]) {
+      if (req.method !== "GET") return sendMethodNotAllowed(res, "GET");
+      const [attachment] = attachmentStore.getMany([pdfMatch[1]]);
+      if (!attachment?.pdf_bytes) return sendFailure(res, 404, "ATTACHMENT_UNAVAILABLE");
+      if (attachment.workspace_source && (!isLocalExtensionRequest(req) || !authenticateOwner(req, false).authenticated)) {
+        return sendFailure(res, 403, "LOCAL_ONLY");
+      }
+      if (attachment.workspace_source && !await verifyAttachmentSource(attachment)) return sendFailure(res, 409, "ORIGINAL_CHANGED");
+      const query = url.searchParams;
+      const page = query.get("page"), figure = query.get("figure");
+      try {
+        const view = await inspectPdfPage(attachment.pdf_bytes, config.document_parser, {
+          ...(page !== null ? { page: Number(page) } : {}),
+          ...(figure !== null ? { figure } : {}),
+        }, { ocr: query.get("ocr") === "1" });
+        if (attachment.workspace_source && !await verifyAttachmentSource(attachment)) return sendFailure(res, 409, "ORIGINAL_CHANGED");
+        if (!requireOwner(req, res)) return;
+        if (attachment.workspace_source && !authenticateOwner(req, false).authenticated) return sendFailure(res, 403, "LOCAL_ONLY");
+        if (attachmentStore.getMany([pdfMatch[1]])[0] !== attachment) return sendFailure(res, 404, "ATTACHMENT_UNAVAILABLE");
+        return sendJson(res, 200, view);
+      } catch (error) {
+        return sendFailure(res, 422, error instanceof RangeError ? "PDF_LOCATION_NOT_FOUND" : "PDF_PAGE_UNAVAILABLE");
+      }
+    }
+
     const attachmentMatch = /^\/api\/admin\/attachments\/([^/]+)$/.exec(path);
     if (attachmentMatch && attachmentMatch[1]) {
       if (req.method !== "DELETE") return sendMethodNotAllowed(res, "DELETE");
@@ -8182,6 +8309,68 @@ export async function createSavaletServer(
         }
       }
       return hashMap;
+    }
+
+    if (path === "/api/admin/workspace-pdf") {
+      if (req.method !== "GET" && req.method !== "POST") return sendMethodNotAllowed(res, "GET, POST");
+      if (!isLocalExtensionRequest(req) || !authenticateOwner(req, false).authenticated) {
+        return sendFailure(res, 403, "LOCAL_ONLY");
+      }
+      res.setHeader("Cache-Control", "no-store");
+      if (!options.ipc.readOriginal) return sendFailure(res, 503, "ORIGINAL_UNAVAILABLE");
+      const attach = req.method === "POST";
+      let input: Record<string, unknown> = Object.fromEntries(url.searchParams);
+      if (attach) {
+        if (!/^application\/json(?:;|$)/i.test(req.headers["content-type"] ?? "")) return sendFailure(res, 415, "INVALID_BODY");
+        const body = await readJsonBody(req, 4096);
+        if (!body.ok || !body.value || typeof body.value.content_hash !== "string") return sendFailure(res, 400, "INVALID_BODY");
+        input = body.value;
+      }
+      const { workspace_id, doc_id, path: rel } = input;
+      const scope = typeof workspace_id === "string" && originalScope(workspace_id);
+      if (!scope) return sendFailure(res, 404, "ORIGINAL_UNAVAILABLE");
+      const target = typeof doc_id === "string" && doc_id && rel === undefined ? { doc_id } :
+        typeof rel === "string" && /\.pdf$/i.test(rel) && doc_id === undefined ? { path: rel } : undefined;
+      if (!target) return sendFailure(res, 400, "INVALID_ARGUMENTS");
+      const epoch = folderEpoch;
+      const ctx = ownerContext({ workspace_id: scope.workspace_id }, "");
+      const access = { owner_only: true, workspace_id: scope.workspace_id, scope: scope.visible_scopes[0]! };
+      const decision = evaluatePolicy(ctx, "catalog.read", access);
+      activeAudit.record(ctx, "catalog.read", access, decision);
+      if (!decision.allowed) return sendFailure(res, 403, "ACTION_FORBIDDEN");
+      const valid = () => !res.destroyed && epoch === folderEpoch && authenticateOwner(req, false).authenticated;
+      const reply = await options.ipc.readOriginal({ ...scope, ...target }).catch(error =>
+        error instanceof IpcClientError && error.code === "METHOD_NOT_FOUND" ? "unsupported" as const : null);
+      if (reply === "unsupported") return sendFailure(res, 503, "ORIGINAL_UNAVAILABLE");
+      if (!valid() || !reply?.bytes_base64 || reply.file.mime !== "application/pdf" ||
+          reply.file.workspace_id !== scope.workspace_id || !scope.visible_scopes.includes(reply.file.visibility)) {
+        return sendFailure(res, 404, "ORIGINAL_UNAVAILABLE");
+      }
+      const { content_hash, rel_path } = reply.file;
+      const workspace_source = { workspace_id: scope.workspace_id, doc_id: reply.file.doc_id, content_hash };
+      const bytes = Buffer.from(reply.bytes_base64, "base64");
+      if (attach) {
+        if (content_hash !== input.content_hash) return sendFailure(res, 409, "ORIGINAL_CHANGED");
+        const uploaded = await attachmentStore.upload({ file_name: basename(rel_path), bytes, mime: "application/pdf", workspace_source });
+        if (!uploaded.ok) return sendFailure(res, uploaded.status, uploaded.code, { detail: uploaded.detail });
+        if (!await verifyAttachmentSource({ workspace_source }) || !valid()) {
+          attachmentStore.remove(uploaded.attachment.attachment_id);
+          return sendFailure(res, 409, "ORIGINAL_CHANGED");
+        }
+        return sendJson(res, 201, { attachment: uploaded.attachment });
+      }
+      try {
+        const view = await inspectPdfPage(bytes, config.document_parser, {
+          page: input.page === undefined ? undefined : Number(input.page),
+          line: input.line === undefined ? undefined : Number(input.line),
+          figure: typeof input.figure === "string" ? input.figure : undefined,
+        }, { ocr: input.ocr === "1" });
+        if (!await verifyAttachmentSource({ workspace_source }) || !valid()) return sendFailure(res, 409, "ORIGINAL_CHANGED");
+        return sendJson(res, 200, { ...view, content_hash });
+      } catch (error) {
+        return error instanceof RangeError ? sendFailure(res, 422, "PDF_LOCATION_NOT_FOUND") :
+          sendFailure(res, 404, "ORIGINAL_UNAVAILABLE");
+      }
     }
 
     if (path === "/api/admin/annotations") {
@@ -9069,6 +9258,7 @@ export async function createSavaletServer(
     close(): Promise<void> {
       if (closing) return closing;
       serverClosed = true;
+      attachmentStore.clear();
       const stoppedCatalog = toolVectors.close();
       const stoppedAgents = agentBridge.close();
       closeTerminalStreams?.();

@@ -125,9 +125,10 @@ export function WorkspaceMenu({
           const roots = partition?.roots ?? [];
           const writable = !partition?.protected && roots.some(root => root.allow_owner_write && !root.frozen);
           const frozen = allFrozen(roots);
-          const workOnly = roots.length > 0 && roots.every(root => workOnlyIds?.has(root.workspace_id));
+          const workOnly = roots.length > 0 && roots.every(root =>
+            root.default_depth === "catalog-only" || (!root.default_depth && workOnlyIds?.has(root.workspace_id)));
           const details = !partition ? (en ? "Search across collections" : "跨分组检索")
-            : workOnly ? (en ? "Work only · Not indexed" : "仅工作目录 · 未加入知识库")
+            : workOnly ? (en ? "Read on demand · No text index" : "按需读取 · 未建正文索引")
             : roots.some(root => root.is_default_notes) ? (en ? "Notes folder" : "默认笔记目录")
             : en ? `${partition.indexed_count}/${partition.file_count} indexed` : `已索引 ${partition.indexed_count}/${partition.file_count}`;
           const access = writable ? (en ? "Writable" : "可写") : (en ? "Read only" : "只读");

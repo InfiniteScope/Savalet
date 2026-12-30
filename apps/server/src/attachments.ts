@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { redactText } from "@savalet/policy-core";
 import type { DocumentParserConfig } from "./config.ts";
 import { parseDocumentBuffer } from "./doc-parser.ts";
+import { inspectPdfPage, pdfPageText, readNativePdf, requestedPdfLocation } from "./pdf-reader.ts";
+import type { LlmTargetConfig } from "@savalet/llm-gateway";
 
 /**
  * 受控临时附件解析与缓存（G2）。
@@ -23,11 +25,15 @@ export interface StoredAttachment {
   warnings: string[];
   created_at: string;
   expires_at: string;
+  pdf_pages?: number;
 }
 
 export interface StoredAttachmentWithText extends StoredAttachment {
   text: string;
   image?: { mime: "image/png" | "image/jpeg" | "image/webp"; data: string };
+  pdf_bytes?: Buffer;
+  pdf_location?: { page: number; figure?: string };
+  workspace_source?: { workspace_id: string; doc_id: string; content_hash: string };
 }
 
 export interface AttachmentStore {
@@ -35,6 +41,7 @@ export interface AttachmentStore {
     file_name: string;
     mime?: string;
     bytes: Buffer;
+    workspace_source?: StoredAttachmentWithText["workspace_source"];
   }): Promise<
     | { ok: true; attachment: StoredAttachment }
     | { ok: false; status: number; code: string; detail: string }
@@ -60,6 +67,7 @@ export interface AttachmentStoreOptions {
 const DEFAULT_MAX_ITEMS = 32;
 // Base64 strings remain in memory until expiry. Bound the total as well as each upload.
 const MAX_IMAGE_CHARS = 36 * 1024 * 1024;
+const MAX_PDF_BYTES = 48 * 1024 * 1024;
 const DEFAULT_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
 const DEFAULT_MAX_FILE_BYTES = 16 * 1024 * 1024; // 16 MiB raw binary upload cap
 const DEFAULT_MAX_TEXT_CHARS = 24_000;
@@ -92,6 +100,28 @@ export function createAttachmentStore(options: AttachmentStoreOptions): Attachme
   const maxTextChars = options.max_text_chars ?? DEFAULT_MAX_TEXT_CHARS;
   const now = options.now ?? (() => Date.now());
   const entries = new Map<string, StoredAttachmentWithText>();
+  let expiryTimer: ReturnType<typeof setTimeout> | undefined;
+  let nextExpiry = Infinity;
+
+  // Release cached originals while the server is idle. Use one timer per store,
+  // never capture an entry in its callback or keep a CLI process alive.
+  function scheduleExpiry(): void {
+    let next = Infinity;
+    for (const entry of entries.values()) next = Math.min(next, Date.parse(entry.expires_at));
+    if (next === nextExpiry) return;
+    clearTimeout(expiryTimer);
+    nextExpiry = next;
+    if (!Number.isFinite(next)) {
+      expiryTimer = undefined;
+      return;
+    }
+    expiryTimer = setTimeout(() => {
+      expiryTimer = undefined;
+      nextExpiry = Infinity;
+      pruneExpired();
+    }, Math.min(2_147_483_647, Math.max(1, next - now())));
+    expiryTimer.unref?.();
+  }
 
   function pruneExpired(): void {
     const current = now();
@@ -101,14 +131,17 @@ export function createAttachmentStore(options: AttachmentStoreOptions): Attachme
         entries.delete(id);
       }
     }
-    let imageChars = 0;
-    for (const item of entries.values()) imageChars += item.image?.data.length ?? 0;
-    if (imageChars > MAX_IMAGE_CHARS) {
+    let imageChars = 0, pdfBytes = 0;
+    for (const item of entries.values()) {
+      imageChars += item.image?.data.length ?? 0;
+      pdfBytes += item.pdf_bytes?.length ?? 0;
+    }
+    if (imageChars > MAX_IMAGE_CHARS || pdfBytes > MAX_PDF_BYTES) {
       for (const [id, item] of entries) {
-        if (!item.image) continue;
+        if (!(item.image && imageChars > MAX_IMAGE_CHARS) && !(item.pdf_bytes && pdfBytes > MAX_PDF_BYTES)) continue;
         entries.delete(id);
-        imageChars -= item.image.data.length;
-        if (imageChars <= MAX_IMAGE_CHARS) break;
+        imageChars -= item.image?.data.length ?? 0;
+        pdfBytes -= item.pdf_bytes?.length ?? 0;
       }
     }
     while (entries.size > maxItems) {
@@ -116,10 +149,12 @@ export function createAttachmentStore(options: AttachmentStoreOptions): Attachme
       if (!oldestKey) break;
       entries.delete(oldestKey);
     }
+    scheduleExpiry();
   }
 
   function stripText(item: StoredAttachmentWithText): StoredAttachment {
-    const { text: _text, image: _image, ...meta } = item;
+    const { text: _text, image: _image, pdf_bytes: _pdf, workspace_source: _source, ...meta } = item;
+    if (_source) return { ...meta, preview: "", warnings: [] };
     return meta;
   }
 
@@ -161,6 +196,12 @@ export function createAttachmentStore(options: AttachmentStoreOptions): Attachme
         : b.length >= 12 && b[0] === 255 && b[1] === 216 && b[2] === 255 ? "image/jpeg"
         : b.length >= 20 && b.toString("ascii", 0, 4) === "RIFF" && b.toString("ascii", 8, 12) === "WEBP" ? "image/webp"
         : undefined;
+      // A workspace PDF must not fall through to an image or text upload,
+      // which would lose the original's authorization and version checks.
+      if (input.workspace_source && (mime || options.local_text_only || input.mime !== "application/pdf" ||
+          !b.subarray(0, 1024).includes(Buffer.from("%PDF-")))) {
+        return { ok: false, status: 422, code: "ATTACHMENT_UNREADABLE", detail: "无法核对 PDF 原件。" };
+      }
       if (mime && !options.local_text_only) {
         if (b.length > 5 * 1024 * 1024) {
           return { ok: false, status: 413, code: "ATTACHMENT_TOO_LARGE", detail: "每张图片最多 5 MiB。" };
@@ -182,7 +223,12 @@ export function createAttachmentStore(options: AttachmentStoreOptions): Attachme
         return { ok: false, status: 422, code: "ATTACHMENT_UNREADABLE", detail: "图片格式不受支持或文件已损坏，请上传 PNG、JPEG 或 WebP。" };
       }
 
-      const parsed = await parseDocumentBuffer(input.bytes, {
+      const isPdf = !options.local_text_only && (/\.pdf$/i.test(fileName) || input.mime?.toLowerCase() === "application/pdf");
+      const pdf = isPdf ? await readNativePdf(input.bytes, options.parser_config, maxTextChars).catch(() => null) : undefined;
+      if (pdf === null) return { ok: false, status: 422, code: "ATTACHMENT_UNREADABLE",
+        detail: "无法在本机打开 PDF，请检查解析设置、文件格式或密码保护。" };
+      const parsed = pdf ? { text: pdf.text, parser_used: "pdfjs-worker", warnings: pdf.text ? [] : ["PDF_NO_NATIVE_TEXT"],
+        skipped_reason: undefined } : await parseDocumentBuffer(input.bytes, {
         fileName,
         ...(mime || input.mime ? { mime: mime ?? input.mime } : {}),
         config: options.parser_config,
@@ -196,8 +242,8 @@ export function createAttachmentStore(options: AttachmentStoreOptions): Attachme
           detail: parsed.skipped_reason,
         };
       }
-      const cleanText = redactText(parsed.text).trim();
-      if (cleanText.length === 0) {
+      const cleanText = redactText(parsed.text, { preserve_line_breaks: !!pdf }).trim();
+      if (cleanText.length === 0 && !pdf) {
         return {
           ok: false,
           status: 422,
@@ -227,11 +273,13 @@ export function createAttachmentStore(options: AttachmentStoreOptions): Attachme
         size_bytes: input.bytes.byteLength,
         parser_used: parsed.parser_used,
         char_count: clippedText.length,
-        preview: clippedText.slice(0, 240),
+        preview: input.workspace_source ? "" : clippedText.slice(0, 240),
         warnings,
         created_at: new Date(createdMs).toISOString(),
         expires_at: new Date(createdMs + ttlMs).toISOString(),
         text: clippedText,
+        ...(pdf ? { pdf_pages: pdf.page_count, pdf_bytes: Buffer.from(input.bytes) } : {}),
+        ...(input.workspace_source ? { workspace_source: input.workspace_source } : {}),
       };
       entries.set(id, item);
       pruneExpired();
@@ -256,20 +304,79 @@ export function createAttachmentStore(options: AttachmentStoreOptions): Attachme
 
     remove(id) {
       pruneExpired();
-      return entries.delete(id);
+      const removed = entries.delete(id);
+      if (removed) scheduleExpiry();
+      return removed;
     },
 
     clear() {
       const count = entries.size;
       entries.clear();
+      scheduleExpiry();
       return count;
     },
 
     list() {
       pruneExpired();
-      return [...entries.values()].map(stripText);
+      return [...entries.values()].map(item => {
+        if (!item.workspace_source) return stripText(item);
+        // Listing is not a grant to inspect a workspace. Keep only accounting
+        // and removal information, even if the original has since changed.
+        return { attachment_id: item.attachment_id, file_name: "", mime: "application/pdf",
+          size_bytes: item.size_bytes, parser_used: item.parser_used, char_count: 0, preview: "", warnings: [],
+          created_at: item.created_at, expires_at: item.expires_at };
+      });
     },
   };
+}
+
+/** Bind an optional page image to the current attachment, physical page and
+ * exact verified recipient. Never infer permission to transmit pixels from text. */
+export async function projectPdfAttachments(
+  items: StoredAttachmentWithText[], config: DocumentParserConfig, question: string,
+  selections: unknown, target: LlmTargetConfig | null,
+): Promise<StoredAttachmentWithText[]> {
+  if (selections !== undefined && (!Array.isArray(selections) || selections.length > items.length)) {
+    throw new RangeError("PDF_SELECTION_INVALID");
+  }
+  const selected = new Map<string, { page: number; figure?: string; ocr: boolean; render: boolean }>();
+  for (const pick of selections ?? []) {
+    if (!pick || typeof pick !== "object" || selected.has(pick.attachment_id) ||
+        !items.some(item => item.pdf_bytes && item.attachment_id === pick.attachment_id) ||
+        !Number.isSafeInteger(pick.page) || pick.page < 1 ||
+        (pick.figure !== undefined && typeof pick.figure !== "string") ||
+        (pick.ocr !== undefined && typeof pick.ocr !== "boolean")) throw new RangeError("PDF_SELECTION_INVALID");
+    const vision = pick.vision;
+    if (vision !== undefined && (!target?.capabilities?.vision || vision?.model !== target.model ||
+        vision?.protocol !== target.protocol || vision?.base_url !== target.baseUrl)) throw new RangeError("PDF_TARGET_CHANGED");
+    selected.set(pick.attachment_id, { page: pick.page, figure: pick.figure, ocr: !!pick.ocr, render: !!vision });
+  }
+  const inferred = requestedPdfLocation(question);
+  const projected: StoredAttachmentWithText[] = [];
+  for (const item of items) {
+    if (!item.pdf_bytes) { projected.push(item); continue; }
+    const { pdf_bytes: bytes, ...copy } = item;
+    const pick = selected.get(item.attachment_id);
+    const selector = pick ? pick.figure ? { figure: pick.figure } : { page: pick.page } : inferred;
+    if (!selector) {
+      if (!item.text) throw new RangeError("PDF_NEEDS_PAGE");
+      projected.push({ ...copy, text: "仅提供 PDF 文字层，未提供图像。\n" + copy.text });
+      continue;
+    }
+    try {
+      const view = await inspectPdfPage(bytes, config, selector, { render: !!pick?.render, ocr: !!pick?.ocr });
+      if (pick && view.page !== pick.page) throw new RangeError("PDF_SELECTION_INVALID");
+      if (!view.image && !view.ocr && !view.paragraphs.length) throw new RangeError("PDF_NEEDS_PAGE");
+      const text = redactText(pdfPageText(view), { preserve_line_breaks: true });
+      projected.push({ ...copy, text, char_count: text.length,
+        pdf_location: { page: view.page, ...(view.figure ? { figure: view.figure } : {}) },
+        ...(view.image ? { image: view.image } : {}) });
+    } catch (error) {
+      if (pick || !(error instanceof RangeError) || error.message !== "PDF_LOCATION_NOT_FOUND") throw error;
+      projected.push({ ...copy, text: "在文字层未找到指定页或图注。请核对原页，不能推断图表内容。\n" + copy.text });
+    }
+  }
+  return projected;
 }
 
 /** One-turn projection. Keep originals in the transient store for a later vision request. */
@@ -297,10 +404,14 @@ export function formatAttachmentsForPrompt(
   attachments: readonly StoredAttachmentWithText[],
 ): string {
   if (attachments.length === 0) return "";
+  // The orchestrator has a 12k total budget. Reserve space for each selected
+  // document so a long first attachment cannot displace later figure evidence.
+  const excerptLimit = attachments.some(item => item.pdf_pages)
+    ? Math.min(8000, Math.floor(11500 / attachments.length) - 280) : 8000;
   const blocks = attachments.map((att, idx) => {
-    if (att.image) return "图片 #" + (idx + 1) + "：" + att.file_name + "（请结合本轮图片内容回答）";
+    if (att.image && !att.pdf_pages) return "图片 #" + (idx + 1) + "：" + att.file_name + "（请结合本轮图片内容回答）";
     const excerpt =
-      att.text.length > 8000 ? `${att.text.slice(0, 8000)}\n…[附件单轮摘要截断]` : att.text;
+      att.text.length > excerptLimit ? `${att.text.slice(0, excerptLimit)}\n…[附件单轮摘要截断]` : att.text;
     return [
       `--- 临时附件 #${idx + 1}：${att.file_name}（解析器：${att.parser_used}，${att.char_count} 字符）---`,
       ...(att.parser_used === "local-ocr" ? ["仅识别到图片文字，未提供原图。图形、数字与公式需要核对原图。"] : []),

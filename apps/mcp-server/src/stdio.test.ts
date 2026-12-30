@@ -301,6 +301,32 @@ test("linked stdio launch negotiates protocol and reads only configured evidence
   assert.deepEqual(replies.get(3).result.structuredContent.evidences, []);
 });
 
+test("offline stdio catalog can locate pending files without an evidence index", t => {
+  const { send, path } = fixture(t);
+  const db = new DatabaseSync(path);
+  try {
+    db.exec(`
+      CREATE TABLE workspace_activity(workspace_id, frozen, auto_update);
+      INSERT INTO workspace_activity VALUES ('paused', 1, 1);
+      CREATE TABLE files(file_id, doc_id, workspace_id, rel_path, visibility, index_state, size_bytes,
+        mime, content_hash, processing_depth, source_updated_at, indexed_at, error_message);
+      INSERT INTO files (file_id, doc_id, workspace_id, rel_path, visibility, index_state, size_bytes, error_message) VALUES
+        ('a','doc_a','station','field/Guide.pdf','ws:station','pending',42,'private diagnostics'),
+        ('b','doc_b','other','field/guide.pdf','ws:other','indexed',23,NULL),
+        ('c','doc_c','paused','field/guide.pdf','ws:station','indexed',31,NULL),
+        ('d','doc_d','station','field/guide_old.pdf','ws:station','deleted',75,NULL);`);
+  } finally { db.close(); }
+  const replies = send(["guide", "FIELD/"].map((query, id) => ({
+    ...call(id), params: { name: "savalet_search_evidence", arguments: { mode: "catalog", query } },
+  })));
+  for (const { result } of replies.values()) {
+    assert.deepEqual(JSON.parse(result.content[0].text).files, [
+      { doc_id: "doc_a", workspace_id: "station", path: "field/Guide.pdf", index_state: "pending", size_bytes: 42 },
+    ]);
+    assert.doesNotMatch(JSON.stringify(result), /private diagnostics|doc_b|doc_c|doc_d/);
+  }
+});
+
 test("stdio missing index and refused runtime bindings remain explicit failures while ping stays live", t => {
   const { send } = fixture(t);
   for (const [extra, expected] of [

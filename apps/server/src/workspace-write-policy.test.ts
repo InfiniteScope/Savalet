@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
   existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync,
   writeFileSync,
@@ -1825,6 +1826,66 @@ test("quick-attach reuses exact private and public roots without upgrading write
   assert.deepEqual(changes, []);
   assert.deepEqual(config.mcp.allowed_scopes, scopes);
   assert.equal(existsSync(localYaml), false);
+});
+
+test("directory imports reject invalid indexing choices before registration and protect existing grants", async t => {
+  const { cwd, request, changes, config, localYaml } = await start(t);
+  const path = join(cwd, "incoming");
+  mkdirSync(path);
+  const scopes = [...config.mcp.allowed_scopes];
+  const org = await request("GET", "/api/admin/knowledge");
+  const mounted = org.body.partitions.find((item: { scope: string }) => item.scope === "ws:mounted");
+  const routes = [WORKSPACES, "/api/admin/partitions", "/api/admin/partitions/" + mounted.id + "/roots"];
+  for (const route of routes) {
+    for (const embedding_policy of ["on-demand", "", null, true]) {
+      const response = await request("POST", route, { path, embedding_policy });
+      assert.equal(response.status, 400);
+      assert.equal(response.body.field, "embedding_policy");
+    }
+  }
+  for (const visibility of ["global", "ws:ws_mounted", "ws:public", "ws:mounted"]) {
+    const response = await request("POST", WORKSPACES, { path, visibility });
+    assert.equal(response.status, 409);
+    assert.equal(response.body.error, "SCOPE_CONFLICT");
+  }
+  assert.equal(changes.length, 0);
+  assert.deepEqual(config.mcp.allowed_scopes, scopes);
+  assert.equal(existsSync(localYaml), false);
+});
+
+test("concurrent imports with the same name keep separate scopes across entry points", async t => {
+  const { cwd, request, persisted } = await start(t);
+  const routes = [WORKSPACES, "/api/admin/partitions", QUICK_ATTACH, "/api/admin/knowledge-partitions"];
+  const responses = await Promise.all(routes.map((route, i) => {
+    const path = join(cwd, "source-" + i);
+    mkdirSync(path);
+    return request("POST", route, {
+      path, name: "研究资料", allow_owner_write: false,
+      ...(route === QUICK_ATTACH ? {} : { embedding_policy: "on_demand" }),
+    });
+  }));
+  assert.deepEqual(responses.map(response => response.status), [200, 200, 200, 200]);
+  const added = persisted().filter(ws => ws.name === "研究资料");
+  assert.equal(added.length, routes.length);
+  assert.equal(new Set(added.map(ws => ws.visibility)).size, routes.length);
+  assert.equal(new Set(added.map(ws => ws.id)).size, routes.length);
+  assert.ok(added.every(ws => ws.default_depth === "catalog-only" && !ws.allow_owner_write));
+});
+
+test("an occupied fallback scope gets a fresh suffix without touching the previous owner", async t => {
+  const { cwd, request, persisted } = await start(t);
+  const first = join(cwd, "reserved");
+  const path = join(cwd, "also-mounted");
+  mkdirSync(first);
+  mkdirSync(path);
+  const hash = createHash("sha256").update(realpathSync.native(path)).digest("hex").slice(0, 4);
+  const visibility = "ws:mounted-" + hash;
+  const initial = await request("POST", WORKSPACES, { path: first, visibility });
+  assert.equal(initial.status, 200);
+  const next = await request("POST", "/api/admin/partitions", { path, name: "Mounted" });
+  assert.equal(next.status, 200);
+  assert.equal(next.body.partition.scope, visibility + "-2");
+  assert.deepEqual(persisted().filter(ws => ws.visibility === visibility).map(ws => ws.id), [initial.body.workspace.id]);
 });
 
 test("quick-attach serializes concurrent requests for the same directory", async (t) => {

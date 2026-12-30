@@ -1,9 +1,12 @@
 /** 引用证据抽屉：标题、定位、脱敏摘要与作用域标签。 */
 
 import { useEffect, useRef, type MouseEvent } from "react";
-import type { EvidenceSummary } from "../lib/types.ts";
+import type { AttachWorkspacePdf, EvidenceSummary } from "../lib/types.ts";
+import { PdfButton } from "./PdfReader.tsx";
 
 export interface EvidencePanelProps {
+  owner?: boolean;
+  onAttachPdf?: AttachWorkspacePdf;
   en: boolean;
   evidences: EvidenceSummary[];
   selectedId: string | null;
@@ -37,7 +40,7 @@ function Locator({ evidence, en }: { evidence: EvidenceSummary; en: boolean }) {
   return <p className="evidence-locator">{locatorText(evidence, en)}</p>;
 }
 
-export function EvidencePanel({ evidences, selectedId, onSelect, en }: EvidencePanelProps) {
+export function EvidencePanel({ evidences, selectedId, onSelect, en, owner, onAttachPdf }: EvidencePanelProps) {
   const cardRefs = useRef(new Map<string, HTMLDivElement>());
 
   useEffect(() => {
@@ -85,6 +88,11 @@ export function EvidencePanel({ evidences, selectedId, onSelect, en }: EvidenceP
             <p className="evidence-locator">{evidence.evidence_id}</p>
             {!legacyFallback ? <Locator evidence={evidence} en={en} /> : null}
             {evidence.excerpt ? <p className="evidence-excerpt">{evidence.excerpt}</p> : null}
+            {owner && evidence.locator?.workspace_id && evidence.locator.path?.toLowerCase().endsWith(".pdf") &&
+              <PdfButton en={en} label={en ? "View PDF page" : "查看 PDF 原页"} onAttach={onAttachPdf}
+                source={{ workspace_id: evidence.locator.workspace_id, doc_id: evidence.doc_id,
+                  path: evidence.locator.path, file_name: evidence.locator.path.split(/[\\/]/).pop()!,
+                  line: evidence.locator.start_line ?? undefined }}/>}
             <div className="evidence-footer">
               {evidence.source_type ? <span className="tag">{evidence.source_type}</span> : null}
               {evidence.visibility ? <span className="tag tag-jade">{evidence.visibility}</span> : null}

@@ -821,6 +821,16 @@ impl SqliteCatalog {
             .optional()?)
     }
 
+    pub fn get_file_by_rel_path(
+        &self,
+        workspace_id: &str,
+        rel_path: &str,
+    ) -> Result<Option<FileRecord>, CatalogError> {
+        let conn = self.read_conn()?;
+        let sql = format!("SELECT {FILE_COLUMNS} FROM files WHERE workspace_id = ?1 AND rel_path = ?2 AND {ACTIVE}");
+        Ok(conn.query_row(&sql, [workspace_id, rel_path], row_to_file).optional()?)
+    }
+
     pub fn get_file_by_id(&self, file_id: &str) -> Result<Option<FileRecord>, CatalogError> {
         let conn = self.read_conn()?;
         let sql = format!("SELECT {FILE_COLUMNS} FROM files WHERE file_id = ?1 AND {ACTIVE}");

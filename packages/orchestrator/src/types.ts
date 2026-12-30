@@ -183,6 +183,8 @@ export interface AnnotationLookupService {
 
 export interface OrchestratorDeps {
   ipc: SavaletdClient;
+  /** Internal per-turn veto. Can only narrow automatic profile reads. */
+  skipTaskProfile?: boolean;
   signal?: AbortSignal;
   llm?: LlmGateway;
   images?: import("@savalet/llm-gateway").GatewayRequestOptions["images"];

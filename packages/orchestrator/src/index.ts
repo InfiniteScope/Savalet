@@ -15,7 +15,8 @@ import type {
   ToolResult,
 } from "@savalet/contracts";
 import { evaluatePolicy, type PolicyAction } from "@savalet/policy-core";
-import { declinesTaskProfile } from "@savalet/profile-user";
+import { decideTaskContext, declinesTaskProfile } from "@savalet/profile-user";
+export { decideTaskContext, type TaskContextInput, type TaskContextDecision } from "@savalet/profile-user";
 import { UsageMeter } from "@savalet/llm-gateway";
 import { budgetForRoute, decideRouteByRules, hasReplyContext, isSmallTalkMessage, namedFileTask, planRoute } from "@savalet/router";
 import { exactIntegerReply, isCasualShare, isTimeBoxedPlan, type DialogueMode } from "./dialogue.ts";
@@ -232,6 +233,18 @@ export async function handleRequest(
     ctx.viewer.role === "owner" && deps.tools?.has("agent.delegate");
   const directText = delegation || deps.requestedSkill || deps.requestedPlugin ? undefined : capability ?? arithmetic;
   const fileTask = ctx.viewer.role === "owner" ? namedFileTask(ctx.message) : undefined;
+  const attached = ctx.viewer.role === "owner" && (!!ctx.session_window?.attachments_context?.trim() ||
+    !!deps.images?.length || /^(?:以下内容为本轮用户主动上传的临时附加文件|--- 临时附件 #)/m.test(ctx.session_window?.summary ?? ""));
+  const followUp = isConversationalFollowUp(ctx);
+  const context = decideTaskContext({
+    query: ctx.message, owner: ctx.viewer.role === "owner", strict: !!ctx.strict_grounding,
+    selectedSource: attached, project: !!(ctx.location?.workspace_id || deps.selectedProfileScope),
+    followUp, casual: isSmallTalkMessage(ctx.message) || isCasualShare(ctx),
+  });
+  traceDeps.skipTaskProfile = context.profile === "skip" || !!deps.skipTaskProfile;
+  const directConversation = interactionMode === "chat" && ruleRoute.route === "LOCAL_RAG" &&
+    (context.knowledgeReason === "supplied" || context.knowledgeReason === "self_contained" &&
+      !fileTask && !isStrictLocalFileQuery(ctx.message) && !isSmallTalkMessage(ctx.message));
   let decision: RouteDecision;
   let dialogue: DialogueMode | undefined;
   try {
@@ -261,9 +274,14 @@ export async function handleRequest(
     } else if (webOnlyClause(ctx)) {
       decision = { route: "WEB_SEARCH", planner: "rule", reason: "仅检索明确指定的公开主题",
         needs_web: true, budget: budgetForRoute("WEB_SEARCH") };
-    } else if (declinesLocalLookup(ctx.message)) {
-      dialogue = "no_lookup";
+    } else if (context.knowledgeReason === "declined") {
+      dialogue = attached ? "attached" : "no_lookup";
       decision = { route: "LOCAL_RAG", planner: "rule", reason: "本轮按要求仅使用对话或附件",
+        needs_web: false, budget: budgetForRoute("LOCAL_RAG") };
+    } else if (interactionMode === "chat" && attached && context.knowledge === "selected" &&
+        (ruleRoute.route === "LOCAL_RAG" || ruleRoute.route === "CORPUS_PROFILE")) {
+      dialogue = "attached";
+      decision = { route: "LOCAL_RAG", planner: "rule", reason: "直接阅读本轮已提供的材料",
         needs_web: false, budget: budgetForRoute("LOCAL_RAG") };
     } else if (interactionMode === "work" && ctx.viewer.role === "owner" && ctx.location?.workspace_id &&
                !ctx.strict_grounding && planWork(ctx.message).change && deps.tools?.has("workspace.read_file")) {
@@ -287,7 +305,8 @@ export async function handleRequest(
         needs_web: false, budget: budgetForRoute("AGENT_LOOP") };
     } else if (declinesWeb(ctx.message) && !(interactionMode === "work" && (requestsLocalLookup(ctx.message) || fileTask)) &&
                fileTask !== "edit") {
-      if (!ctx.strict_grounding && hasReplyContext(ctx) && !isStrictLocalFileQuery(ctx.message) &&
+      if (directConversation) dialogue = "self_contained";
+      else if (!ctx.strict_grounding && hasReplyContext(ctx) && !isStrictLocalFileQuery(ctx.message) &&
           !requestsLocalLookup(ctx.message)) dialogue = "follow_up";
       decision = { route: "LOCAL_RAG", planner: "rule", reason: "本轮不使用联网检索",
         needs_web: false, budget: budgetForRoute("LOCAL_RAG") };
@@ -316,9 +335,12 @@ export async function handleRequest(
     } else if (ruleRoute.route === "LOCAL_RAG" && isTimeBoxedPlan(ctx) && !requestsLocalLookup(ctx.message)) {
       dialogue = "planning";
       decision = { ...ruleRoute, planner: "rule", reason: "根据本轮给定的目标和时长规划" };
+    } else if (directConversation) {
+      dialogue = "self_contained";
+      decision = { ...ruleRoute, reason: "当前问题可直接回答，跳过资料检索" };
     } else if (ruleRoute.route === "LOCAL_RAG" && localFactQuestion(ctx)) {
       decision = ruleRoute;
-    } else if (ownerHarness?.enable_model_router_fallback === false || isConversationalFollowUp(ctx)) {
+    } else if (ownerHarness?.enable_model_router_fallback === false || followUp) {
       decision = ruleRoute;
     } else {
       const plan = await planRoute(ctx, { fastGateway: deps.llm, signal: deps.signal });
@@ -330,6 +352,7 @@ export async function handleRequest(
     decision = ruleRoute;
   }
 
+  if (dialogue === "follow_up" && context.profileReason !== "requested") traceDeps.skipTaskProfile = true;
   // 应用主人级编排预算覆盖（仅放宽或收紧安全上限内的步数/输出/超时，绝不突破零模型直出规则）。
   decision = applyHarnessBudget(decision, ownerHarness, ctx);
 

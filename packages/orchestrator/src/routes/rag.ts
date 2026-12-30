@@ -249,8 +249,7 @@ async function generateConversationalAnswer(
   }
 
   // `loadOwnerProfileContext` 内部对非 owner 固定返回空结构，确保公开访客零画像泄漏。
-  const ownerProfile = mode === "no_lookup" ? EMPTY_OWNER_PROFILE_CONTEXT :
-    preloadedProfile ?? await loadOwnerProfileContext(ctx, deps, warnings, mode === "small_talk");
+  const ownerProfile = preloadedProfile ?? await loadOwnerProfileContext(ctx, deps, warnings, mode === "small_talk");
   const canEscalate = canAutoEscalateToWork(ctx, deps, mode);
   const capabilityNotes = mode === "general_fallback" || (mode === "small_talk" && /能做什么|可以做什么|会什么|怎么用你|工具|联网/.test(ctx.message))
     ? await loadCapabilityNotes(ctx, deps) : [];
@@ -269,7 +268,7 @@ async function generateConversationalAnswer(
       ...ownerProfile.domain_suffix,
       ...attachmentsSuffix,
       ...capabilityNotes,
-      ...(mode === "general_fallback" ? conceptGuidance(ctx, deps) : []),
+      ...(mode === "general_fallback" || mode === "self_contained" ? conceptGuidance(ctx, deps) : []),
       `请求时间：${ctx.received_at}`,
       ...(mode === "general_fallback" ? ["知识库检索结果：0 条命中"] : []),
       `用户消息：${ctx.message}`,
@@ -389,6 +388,10 @@ export async function handleLocalRag(
   }
 
   if (dialogue === "planning" && !strictGrounding && deps.llm) {
+    return generateConversationalAnswer(ctx, deps, decision, meter, start, warnings, dialogue, scopes);
+  }
+
+  if (dialogue === "attached" || (dialogue === "self_contained" && !strictGrounding)) {
     return generateConversationalAnswer(ctx, deps, decision, meter, start, warnings, dialogue, scopes);
   }
 

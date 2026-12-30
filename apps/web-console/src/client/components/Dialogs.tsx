@@ -355,6 +355,7 @@ export interface DirectoryImportConfirmInput {
 }
 
 export interface WorkspaceConfirmDialogProps {
+  en?: boolean;
   inspection: WorkspaceInspectPayload | null;
   groups: KnowledgeGroup[];
   partitions: KnowledgePartitionInfo[];
@@ -372,6 +373,7 @@ export interface WorkspaceConfirmDialogProps {
 }
 
 export function WorkspaceConfirmDialog({
+  en = false,
   inspection,
   groups,
   partitions,
@@ -456,7 +458,14 @@ export function WorkspaceConfirmDialog({
     });
   };
 
-  const hasExtraDetails = inspection.top_entries.length > 0 || inspection.will_actions.length > 0;
+  const onDemand = embeddingPolicy === "on_demand";
+  const actions = onDemand
+    ? [en ? "Register file names and paths. Open supported originals when requested."
+      : "登记文件名与路径，在对话中指定文件时读取支持的原件。"]
+    : embeddingPolicy === "lexical_only"
+      ? [en ? "Build a local keyword index without embeddings." : "建立本地全文索引，不调用向量模型。"]
+      : en ? ["Scan supported files and create an index using the selected settings."] : inspection.will_actions;
+  const hasExtraDetails = inspection.top_entries.length > 0 || actions.length > 0;
   const visibleLargeFiles = largeFiles.slice(0, 3);
   const hiddenLargeFiles = largeFiles.slice(3, 12);
 
@@ -464,7 +473,7 @@ export function WorkspaceConfirmDialog({
     <>
       <div className="korg-import-head">
         <h2 id="ws-confirm-title" className={inline ? "korg-import-title" : "modal-title"}>
-          {inline ? "入库确认" : "确认让 Savalet 开始阅读此目录？"}
+          {en ? "Add folder to library" : inline ? "入库确认" : "确认让 Savalet 开始阅读此目录？"}
         </h2>
         {inline ? (
           <button
@@ -472,8 +481,8 @@ export function WorkspaceConfirmDialog({
             className="korg-import-close"
             onClick={onCancel}
             disabled={busy}
-            aria-label="取消入库"
-            title="取消"
+            aria-label={en ? "Cancel import" : "取消入库"}
+            title={en ? "Cancel" : "取消"}
           >
             ×
           </button>
@@ -488,42 +497,45 @@ export function WorkspaceConfirmDialog({
             <div className="import-summary-metrics">
               <span className="import-metric-pill">
                 {inspection.estimated_files}
-                {inspection.count_capped ? "+" : ""} 文件
+                {inspection.count_capped ? "+" : ""} {en ? "files" : "文件"}
               </span>
               {typeof inspection.total_bytes === "number" && inspection.total_bytes > 0 ? (
                 <span className="import-metric-pill">{formatBytesLabel(inspection.total_bytes)}</span>
               ) : null}
-              {inspection.embedding_mode === "remote" ? (
+              {onDemand || embeddingPolicy === "lexical_only" ? (
+                <span className="import-metric-pill">{en ? "No embeddings" : "不调用向量模型"}</span>
+              ) : inspection.embedding_mode === "remote" ? (
                 <span
                   className="import-metric-pill"
-                  title={inspection.embedding_model ? `模型：${inspection.embedding_model}` : "远程 Embedding API"}
+                  title={inspection.embedding_model || (en ? "Remote embedding API" : "远程 Embedding API")}
                 >
-                  远程向量 · 约 {formatTokenCount(inspection.estimated_embed_tokens ?? 0)} tok
+                  {en ? "Remote embeddings · ~" : "远程向量 · 约 "}{(inspection.estimated_embed_tokens ?? 0).toLocaleString()} tok
                 </span>
               ) : (
                 <span className="import-metric-pill" title={inspection.embedding_model}>
-                  {inspection.embedding_mode === "local_hash" ? "本地哈希"
-                    : inspection.embedding_mode === "local_bridge" ? "本地向量服务"
-                    : inspection.embedding_mode === "disabled" ? "仅关键词" : "向量模式未知"}
+                  {inspection.embedding_mode === "local_hash" ? (en ? "Local hashing" : "本地哈希")
+                    : inspection.embedding_mode === "local_bridge" ? (en ? "Local embeddings" : "本地向量服务")
+                    : inspection.embedding_mode === "disabled" ? (en ? "Keyword search" : "仅关键词")
+                    : en ? "Unknown embedding mode" : "向量模式未知"}
                 </span>
               )}
             </div>
             {hasExtraDetails ? (
               <details className="import-details">
                 <summary className="import-details-toggle">
-                  查看目录预览与执行步骤
-                  {inspection.top_entries.length > 0 ? `（${inspection.top_entries.length} 项）` : ""}
+                  {en ? "Preview files and steps" : "查看目录预览与执行步骤"}
+                  {inspection.top_entries.length > 0 ? (en ? ` (${inspection.top_entries.length})` : `（${inspection.top_entries.length} 项）`) : ""}
                 </summary>
                 <div className="import-details-body">
                   {inspection.top_entries.length > 0 ? (
                     <p className="import-details-entries">
-                      <strong>顶层内容：</strong>
-                      {inspection.top_entries.join("、")}
+                      <strong>{en ? "Top level · " : "顶层内容："}</strong>
+                      {inspection.top_entries.join(en ? ", " : "、")}
                     </p>
                   ) : null}
-                  {inspection.will_actions.length > 0 ? (
+                  {actions.length > 0 ? (
                     <ul className="import-details-list">
-                      {inspection.will_actions.map((action, index) => (
+                      {actions.map((action, index) => (
                         <li key={index}>{action}</li>
                       ))}
                     </ul>
@@ -533,16 +545,18 @@ export function WorkspaceConfirmDialog({
             ) : null}
           </div>
 
-          {requiresLargeConfirm ? (
+          {requiresLargeConfirm && !onDemand && embeddingPolicy !== "lexical_only" ? (
             <div className="import-cost-warn" role="alert">
               <div className="import-cost-warn-head">
                 <strong>
-                  含大文档{largeFilesCount > 0 ? `（${largeFilesCount} 个 > ${thresholdMb} MB）` : ""}
+                  {en ? `Large files (${largeFilesCount} > ${thresholdMb} MB)`
+                    : `含大文档（${largeFilesCount} 个 > ${thresholdMb} MB）`}
                 </strong>
-                <span className="import-cost-warn-tag">额度保护</span>
+                <span className="import-cost-warn-tag">{en ? "Cost control" : "额度保护"}</span>
               </div>
               <p className="import-cost-warn-desc">
-                默认仅建词法索引以省额度；若需语义搜索可在下方切换全量向量化。
+                {en ? "Large files use keyword search by default. Embedding them may incur charges."
+                  : "大文档默认仅建词法索引，开启全量向量化可能产生费用。"}
               </p>
               {visibleLargeFiles.length > 0 ? (
                 <ul className="import-large-list">
@@ -561,7 +575,7 @@ export function WorkspaceConfirmDialog({
               {hiddenLargeFiles.length > 0 || largeFilesCount > visibleLargeFiles.length ? (
                 <details className="import-large-more">
                   <summary className="import-details-toggle">
-                    展开其余 {Math.max(hiddenLargeFiles.length, largeFilesCount - visibleLargeFiles.length)} 个大文档
+                    {en ? "Show remaining large files" : "展开其余大文档"}
                   </summary>
                   {hiddenLargeFiles.length > 0 ? (
                     <ul className="import-large-list">
@@ -584,7 +598,7 @@ export function WorkspaceConfirmDialog({
 
           <fieldset className="import-mode-group" disabled={busy || inspection.already_registered}>
             <legend className="field-label">
-              {inline ? "向量化策略" : "向量化与 API 额度保护策略"}
+              {en ? "Indexing" : inline ? "索引方式" : "向量化与 API 额度保护策略"}
             </legend>
             <label
               className={
@@ -605,11 +619,12 @@ export function WorkspaceConfirmDialog({
               />
               <span>
                 <span className="import-card-title-row">
-                  <strong>{inline ? "跳过大文档" : "跳过大文档向量化"}</strong>
-                  <em className="import-opt-badge recommended">推荐</em>
+                  <strong>{en ? "Skip large file embeddings" : "跳过大文档向量化"}</strong>
+                  <em className="import-opt-badge recommended">{en ? "Default" : "默认"}</em>
                 </span>
                 <small>
-                  常规混合检索；&gt; {thresholdMb} MB 仅建词法（上限 48 段/文件）
+                  {en ? `Hybrid search. Files above ${thresholdMb} MB use keyword search.`
+                    : `常规混合检索，超过 ${thresholdMb} MB 仅建词法索引。`}
                 </small>
               </span>
             </label>
@@ -632,12 +647,20 @@ export function WorkspaceConfirmDialog({
               />
               <span>
                 <span className="import-card-title-row">
-                  <strong>{inline ? "仅词法检索" : "整个目录仅词法检索"}</strong>
-                  <em className="import-opt-badge">零额度</em>
+                  <strong>{en ? "Keyword search only" : inline ? "仅词法检索" : "整个目录仅词法检索"}</strong>
                 </span>
-                <small>仅本地 FTS5 全文检索，不调用 Embedding API</small>
+                <small>{en ? "Local full-text index without embeddings." : "建立本地全文索引，不调用向量模型。"}</small>
               </span>
             </label>
+            {inspection.supports_on_demand && <label className={onDemand ? "import-mode-card import-mode-card-active" : "import-mode-card"}>
+              <input type="radio" name="import-embedding-policy" value="on_demand" checked={onDemand}
+                onChange={() => { setEmbeddingPolicy("on_demand"); setConfirmLargeEmbed(false); }}/>
+              <span>
+                <strong>{en ? "Read on demand" : "按需读取"}</strong>
+                <small>{en ? "List files now. Specify a path in chat to read a file. No text or vector index."
+                  : "只登记文件清单。对话中指定路径读取原件，不建全文或向量索引。"}</small>
+              </span>
+            </label>}
             <label
               className={
                 embeddingPolicy === "embed_all"
@@ -654,10 +677,10 @@ export function WorkspaceConfirmDialog({
               />
               <span>
                 <span className="import-card-title-row">
-                  <strong>全量向量化</strong>
-                  <em className="import-opt-badge warn">含大文档</em>
+                  <strong>{en ? "Embed all files" : "全量向量化"}</strong>
+                  <em className="import-opt-badge warn">{en ? "Includes large files" : "含大文档"}</em>
                 </span>
-                <small>全部建向量（上限 200 段/文件，消耗较多额度）</small>
+                <small>{en ? "Up to 200 chunks per file. Higher usage." : "全部建向量（上限 200 段/文件，消耗较多额度）"}</small>
               </span>
             </label>
           </fieldset>
@@ -670,12 +693,12 @@ export function WorkspaceConfirmDialog({
                 disabled={busy || inspection.already_registered}
                 onChange={(event) => setConfirmLargeEmbed(event.target.checked)}
               />
-              <span>已知晓全量向量化会消耗较多 Embedding 额度，确认继续</span>
+              <span>{en ? "I understand that embedding all files increases usage." : "已知晓全量向量化会消耗较多 Embedding 额度，确认继续"}</span>
             </label>
           ) : null}
 
           <fieldset className="import-mode-group" disabled={busy || inspection.already_registered}>
-            <legend className="field-label">{inline ? "分区归属" : "接入方式（分区归属）"}</legend>
+            <legend className="field-label">{en ? "Destination" : inline ? "分区归属" : "接入方式（分区归属）"}</legend>
             <div className="import-mode-grid-2">
               <label
                 className={
@@ -683,7 +706,7 @@ export function WorkspaceConfirmDialog({
                     ? "import-mode-card import-mode-card-compact import-mode-card-active"
                     : "import-mode-card import-mode-card-compact"
                 }
-                title="新建独立知识库分区（独立权限作用域与目录画像）"
+                title={en ? "Use a separate access scope" : "新建独立知识库分区，单独管理访问范围"}
               >
                 <input
                   type="radio"
@@ -693,8 +716,8 @@ export function WorkspaceConfirmDialog({
                   onChange={() => setMode("new_partition")}
                 />
                 <span>
-                  <strong>{inline ? "新建独立分区" : "作为新的顶级分区根目录"}</strong>
-                  <small>独立作用域与画像</small>
+                  <strong>{en ? "New library" : inline ? "新建独立分区" : "作为新的顶级分区根目录"}</strong>
+                  <small>{en ? "Separate access scope" : "独立访问范围"}</small>
                 </span>
               </label>
               <label
@@ -707,8 +730,8 @@ export function WorkspaceConfirmDialog({
                 }
                 title={
                   canAppend
-                    ? "增量扫描并归入目标分区，共用 RAG 检索与统一画像"
-                    : "当前尚无已创建的个人分区，请先新建分区"
+                    ? (en ? "Share the selected library’s access scope" : "沿用所选分区的访问范围")
+                    : (en ? "Create a library first" : "当前尚无已创建的个人分区，请先新建分区")
                 }
               >
                 <input
@@ -720,8 +743,8 @@ export function WorkspaceConfirmDialog({
                   onChange={() => setMode("append_root")}
                 />
                 <span>
-                  <strong>添加到已有分区</strong>
-                  <small>{canAppend ? "并入同一知识库" : "暂无可用分区"}</small>
+                  <strong>{en ? "Existing library" : "添加到已有分区"}</strong>
+                  <small>{canAppend ? (en ? "Shared scope" : "共用访问范围") : en ? "None available" : "暂无可用分区"}</small>
                 </span>
               </label>
             </div>
@@ -731,7 +754,7 @@ export function WorkspaceConfirmDialog({
             <div className="import-fields-stack">
               <div className="import-field-item">
                 <label className="field-label" htmlFor="confirm-ws-name">
-                  分区名称
+                  {en ? "Library name" : "分区名称"}
                 </label>
                 <input
                   id="confirm-ws-name"
@@ -739,7 +762,7 @@ export function WorkspaceConfirmDialog({
                   type="text"
                   value={name}
                   disabled={busy || inspection.already_registered}
-                  placeholder="例如：读书笔记、项目资料"
+                  placeholder={en ? "e.g. Reading notes" : "例如：读书笔记、项目资料"}
                   onChange={(event) => setName(event.target.value)}
                 />
               </div>
@@ -747,10 +770,10 @@ export function WorkspaceConfirmDialog({
                 <label
                   className="field-label import-label-inline"
                   htmlFor="confirm-group-select"
-                  title="仅用于侧栏展示分类，不影响检索与权限边界"
+                  title={en ? "For display only" : "仅用于侧栏展示分类，不影响检索与权限边界"}
                 >
-                  <span>归入分组</span>
-                  <span className="import-label-opt">可选 · 仅展示分类</span>
+                  <span>{en ? "Group" : "归入分组"}</span>
+                  <span className="import-label-opt">{en ? "Optional · Display only" : "可选 · 仅展示分类"}</span>
                 </label>
                 <select
                   id="confirm-group-select"
@@ -759,7 +782,7 @@ export function WorkspaceConfirmDialog({
                   disabled={busy || inspection.already_registered}
                   onChange={(event) => setGroupId(event.target.value)}
                 >
-                  <option value="">未分组</option>
+                  <option value="">{en ? "Ungrouped" : "未分组"}</option>
                   {groups.map((group) => (
                     <option key={group.id} value={group.id}>
                       {group.name}
@@ -772,7 +795,7 @@ export function WorkspaceConfirmDialog({
             <div className="import-fields-stack">
               <div className="import-field-item">
                 <label className="field-label" htmlFor="confirm-target-partition">
-                  目标分区
+                  {en ? "Destination library" : "目标分区"}
                 </label>
                 <select
                   id="confirm-target-partition"
@@ -781,17 +804,17 @@ export function WorkspaceConfirmDialog({
                   disabled={busy || inspection.already_registered}
                   onChange={(event) => setTargetPartitionId(event.target.value)}
                 >
-                  {!targetPartition && <option value={targetPartitionId} disabled>请重新选择分区</option>}
+                  {!targetPartition && <option value={targetPartitionId} disabled>{en ? "Select a library" : "请重新选择分区"}</option>}
                   {writablePartitions.map((partition) => (
                     <option key={partition.id} value={partition.id}>
-                      {partition.name}（{partition.roots.length} 目录）
+                      {partition.name} ({partition.roots.length} {en ? "folders" : "目录"})
                     </option>
                   ))}
                 </select>
               </div>
               <div className="import-field-item">
                 <label className="field-label" htmlFor="confirm-root-name">
-                  目录备注名
+                  {en ? "Folder label" : "目录备注名"}
                 </label>
                 <input
                   id="confirm-root-name"
@@ -799,13 +822,14 @@ export function WorkspaceConfirmDialog({
                   type="text"
                   value={name}
                   disabled={busy || inspection.already_registered}
-                  placeholder="例如：博客暂存处"
+                  placeholder={en ? "e.g. Drafts" : "例如：博客暂存处"}
                   onChange={(event) => setName(event.target.value)}
                 />
               </div>
               {targetPartition ? (
                 <p className="muted-small import-target-hint">
-                  将并入「{targetPartition.name}」并增量更新索引。
+                  {en ? `This folder shares access with “${targetPartition.name}”. Existing folders keep their indexing settings.`
+                    : `沿用「${targetPartition.name}」的访问范围。已有目录的索引方式不变。`}
                 </p>
               ) : null}
             </div>
@@ -819,13 +843,13 @@ export function WorkspaceConfirmDialog({
               onChange={(event) => setAllowWrite(event.target.checked)}
             />
             <span className="import-write-copy">
-              <strong>允许受控写入笔记</strong>
-              <small>默认只读；写入或修订前需逐次确认</small>
+              <strong>{en ? "Allow controlled edits" : "允许受控写入笔记"}</strong>
+              <small>{en ? "Read only by default. Edits normally require individual approval." : "默认只读，写入或修订通常需逐次确认。"}</small>
             </span>
           </label>
           {inspection.already_registered ? (
             <p className="error-text" role="alert">
-              该目录已在知识库中，无需重复添加。
+              {en ? "This folder is already in your library." : "该目录已在知识库中，无需重复添加。"}
             </p>
           ) : null}
           {error ? (
@@ -836,7 +860,7 @@ export function WorkspaceConfirmDialog({
         </div>
         <div className={inline ? "modal-actions korg-import-actions" : "modal-actions modal-sticky-actions"}>
           <button type="button" className="ghost-btn" onClick={onCancel} disabled={busy}>
-            取消
+            {en ? "Cancel" : "取消"}
           </button>
           <button
             type="submit"
@@ -849,12 +873,12 @@ export function WorkspaceConfirmDialog({
             }
           >
             {busy
-              ? "正在入库…"
+              ? (en ? "Adding…" : "正在入库…")
               : submitBlockedByAck
-                ? "请先勾选额度确认"
-                : mode === "append_root"
-                  ? "确认追加目录"
-                  : "确认入库"}
+                ? (en ? "Confirm usage first" : "请先勾选额度确认")
+                : onDemand ? (en ? "Register folder" : "确认登记目录")
+                : mode === "append_root" ? (en ? "Add folder" : "确认追加目录")
+                  : (en ? "Create library" : "确认入库")}
           </button>
         </div>
       </form>

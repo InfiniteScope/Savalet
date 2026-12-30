@@ -5,6 +5,8 @@ import { sourceMatches, sourcePath } from "./source-reference.ts";
 import type {
   CatalogListParams,
   CatalogListResult,
+  CatalogOriginalParams,
+  CatalogOriginalResult,
   CatalogSetExcludedResult,
   CatalogSummary,
   EmbeddingStatus,
@@ -502,6 +504,23 @@ export function createHttpSavaletdClient(
 
     setCatalogExcluded(params) {
       return request<CatalogSetExcludedResult>("catalog.set_excluded", params, scanTimeoutMs);
+    },
+
+    async readOriginal(params: CatalogOriginalParams, signal?: AbortSignal): Promise<CatalogOriginalResult> {
+      const result = await request<CatalogOriginalResult>("catalog.original", params, scanTimeoutMs, signal);
+      const file = result?.file;
+      if (!file || file.workspace_id !== params.workspace_id || !file.doc_id || !file.content_hash ||
+          typeof file.visibility !== "string" || file.visibility.startsWith("blog-public") ||
+          file.index_state === "deleted" || !normalizeVisibleScopes(params.visible_scopes).includes(file.visibility) ||
+          (params.doc_id !== undefined && params.doc_id !== file.doc_id) ||
+          (params.path !== undefined && params.path !== file.rel_path) ||
+          !Number.isSafeInteger(file.size_bytes) || file.size_bytes < 0 || file.size_bytes > 16 * 1024 * 1024 ||
+          (params.verify_hash !== undefined
+            ? params.verify_hash !== file.content_hash || result.bytes_base64 !== null
+            : typeof result.bytes_base64 !== "string" || result.bytes_base64.length !== Math.ceil(file.size_bytes / 3) * 4)) {
+        throw new IpcClientError("IPC_PROTOCOL_ERROR", "Invalid catalog.original response");
+      }
+      return result;
     },
 
     async listCatalog(params: CatalogListParams, signal?: AbortSignal): Promise<CatalogListResult> {

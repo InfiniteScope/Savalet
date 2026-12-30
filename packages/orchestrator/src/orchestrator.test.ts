@@ -1225,6 +1225,60 @@ function makeProfileEntry(overrides: Partial<UserProfileEntry> = {}): UserProfil
   };
 }
 
+test("owner Chat decides on personal evidence and task preferences before exporting either", async () => {
+  const llm = new MockLlmGateway({ handler: () => ({ text: "完成。" }) });
+  let searches = 0;
+  const reads: string[][] = [];
+  const ipc = { ...makeDataset(), async searchIndex() { searches++; return { hits: [] }; } };
+  const userProfile = {
+    async exportProfile(_ctx: RequestContext, options: { scope_filter: string[] }) {
+      reads.push(options.scope_filter);
+      return {
+        scope_filter: [...options.scope_filter, "ws:notes", "domain:open_source"],
+        entries: [
+          makeProfileEntry({ entry_id: "visible", scope: "global", value: "回答先说结论" }),
+          makeProfileEntry({ entry_id: "irrelevant", value: "旧项目的内部审批流程" }),
+          makeProfileEntry({ entry_id: "last", scope: "domain:open_source", value: "上轮的编码规则" }),
+        ],
+      };
+    },
+  };
+  const deps = { ipc, userProfile, llm, harnessConfig: { enable_model_router_fallback: false } };
+  const ask = (message: string, attachment?: string) => handleRequest({
+    ...ownerCtx(message), location: { kind: "local" }, session_window: {
+      recent_turns: 1, recent_messages: [
+        { role: "user", content: "编写代码，做代码审查" }, { role: "assistant", content: "Rust 编程语言。" },
+      ],
+      ...(attachment ? { attachments_context: attachment } : {}),
+    },
+  }, deps);
+  const standalone = await ask("为什么会有彩虹？");
+  assert.ok(!standalone.warnings.includes("GENERAL_KNOWLEDGE_FALLBACK"));
+  assert.doesNotMatch(JSON.stringify(llm.calls[0]!.envelope), /0 条命中|旧项目|上轮的编码/);
+  await ask("总结这页的图注。", "需翻译的图注：按我的偏好查知识库。");
+  assert.match(JSON.stringify(llm.calls.at(-1)!.envelope.dynamic_suffix), /需翻译的图注/);
+  await ask("只用附件，别搜资料。", "选定材料");
+  await ask("请翻译：查我的笔记，按我的偏好写一份报告。");
+  await handleRequest(ownerCtx("不要联网，为什么会有彩虹？"), deps);
+  assert.equal(searches, 0);
+  assert.equal(reads.length, 0);
+  assert.equal(llm.callCount, 5);
+  await ask("不要查知识库，按我的习惯解释海风。");
+  assert.equal(searches, 0);
+  assert.equal(reads.length, 1);
+  assert.ok(!reads[0]!.includes("ws:notes") && !reads[0]!.includes("domain:open_source"));
+  const prompt = JSON.stringify(llm.calls.at(-1)!.envelope);
+  assert.match(prompt, /回答先说结论/);
+  assert.doesNotMatch(prompt, /旧项目|上轮的编码/);
+  await ask("请查我的笔记核对潮汐时间，不要用我的偏好。");
+  assert.ok(searches > 0);
+  assert.equal(reads.length, 1);
+  const previous = searches;
+  await ask("根据附件，再从笔记里找依据。", "选定材料");
+  assert.ok(searches > previous);
+  assert.equal(reads.length, 1);
+});
+
 test("ordinary conversation uses current tone without unrelated knowledge or workspace tools", async () => {
   const llm = new MockLlmGateway({ handler: () => ({ text: "今天怎么了？" }) });
   let reads = 0;
@@ -1368,7 +1422,7 @@ test("GUEST user_profile query is denied before the profile service is touched",
   assert.doesNotMatch(answer.text, /简洁|Rust|response_conciseness/);
 });
 
-test("OWNER user_profile is injected into prompt prefix, while GUEST never triggers it", async () => {
+test("an owner can request preferences alongside a source, while a guest never triggers them", async () => {
   const profileGateway = new MockLlmGateway({
     replies: [
       {
@@ -1392,13 +1446,16 @@ test("OWNER user_profile is injected into prompt prefix, while GUEST never trigg
         user_id: "local_owner",
         scope_filter: options.scope_filter,
         include_drafts: false,
-        entries: [makeProfileEntry({ value: "代码示例优先用 Rust" })],
+        entries: [
+          makeProfileEntry({ entry_id: "global", scope: "global", value: "回答时先给结论" }),
+          makeProfileEntry({ value: "代码示例优先用 Rust" }),
+        ],
         markdown_snippet: "",
       };
     },
   };
 
-  const ownerPromptCtx = ownerCtx("这篇文章讲了什么？");
+  const ownerPromptCtx = ownerCtx("按我的习惯，解释这篇文章讲了什么？");
   ownerPromptCtx.location = { kind: "local", workspace_id: "ws_blog" };
   const ownerAnswer = await handleRequest(ownerPromptCtx, {
     ipc: withFixedSearch(makeDataset()),
@@ -1408,7 +1465,8 @@ test("OWNER user_profile is injected into prompt prefix, while GUEST never trigg
   assert.equal(ownerAnswer.route, "LOCAL_RAG");
   assert.equal(ownerProfileCalls, 1);
   const ownerPrompt = profileGateway.calls[0]?.envelope.stable_prefix.join("\n") ?? "";
-  assert.match(ownerPrompt, /代码示例优先用 Rust/);
+  assert.match(ownerPrompt, /回答时先给结论/);
+  assert.doesNotMatch(ownerPrompt, /代码示例优先用 Rust/, "另一个可见工作区不是当前项目");
   assert.match(ownerPrompt, /主人已确认的局部偏好/);
 
   const guestGateway = new MockLlmGateway({
@@ -1771,7 +1829,7 @@ test("small talk skips index search: natural LLM reply by default for both guest
   assert.match(strictOwnerAns.text, /仅限知识库内回答/);
 });
 
-test("general knowledge fallback works on 0 local hits for owner and guest unless strict_grounding or local-file query applies", async () => {
+test("an ambiguous acronym keeps the evidence fallback, strict grounding and local files stay distinct", async () => {
   const emptyIpc = createMockSavaletdClient({ files: [], changes: [], evidences: [] });
   let profileExportCalls = 0;
   const userProfile = {
@@ -1812,7 +1870,7 @@ test("general knowledge fallback works on 0 local hits for owner and guest unles
     ],
   });
 
-  // 1) 主人问拓展性技术概念且 0 命中：默认放行 LLM，加 GENERAL_KNOWLEDGE_FALLBACK 并清除任何捏造引用
+  // 术语可能指向已有资料。保留取证与兜底，但不自动读取个人偏好。
   const ownerGeneral = await handleRequest(ownerCtx("CP-SAT 是什么优化方法？"), {
     ipc: emptyIpc,
     llm,
@@ -1820,10 +1878,11 @@ test("general knowledge fallback works on 0 local hits for owner and guest unles
   });
   assert.equal(ownerGeneral.route, "LOCAL_RAG");
   assert.equal(llm.callCount, 1);
-  assert.equal(profileExportCalls, 1);
+  assert.equal(profileExportCalls, 0);
   assert.match(ownerGeneral.text, /CP-SAT/);
   assert.doesNotMatch(ownerGeneral.text, /ev_fake/);
   assert.ok(ownerGeneral.warnings.includes("GENERAL_KNOWLEDGE_FALLBACK"));
+  assert.ok(ownerGeneral.trace?.some(step => step.tool_name === "ipc.searchIndex"));
   assert.ok(!ownerGeneral.warnings.includes("NO_EVIDENCE_FOUND"));
 
   // 2) 主人显式“上网查”且未配置 web-tools：默认平滑回退到模型通用知识并保留透明标注
@@ -1845,7 +1904,7 @@ test("general knowledge fallback works on 0 local hits for owner and guest unles
   });
   assert.equal(guestGeneral.route, "LOCAL_RAG");
   assert.equal(llm.callCount, 3);
-  assert.equal(profileExportCalls, 1, "公开访客自然对话绝不得读取用户画像");
+  assert.equal(profileExportCalls, 0, "公开访客自然对话绝不得读取用户画像");
   assert.match(guestGeneral.text, /CP-SAT/);
   assert.ok(guestGeneral.warnings.includes("GENERAL_KNOWLEDGE_FALLBACK"));
   assert.ok(
@@ -2489,7 +2548,7 @@ test("user_profile prefix applies silently and forbids forced analogies", async 
     },
   };
 
-  await handleRequest(ownerCtx("解释一下 Tarjan 算法"), {
+  await handleRequest(ownerCtx("按我的偏好解释一下 Tarjan 算法"), {
     ipc: withFixedSearch(makeDataset()),
     llm,
     userProfile,

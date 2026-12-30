@@ -408,7 +408,7 @@ test("large-file inspection warns before vectorization and enforces server-side 
   const dirLexical = join(workRoot, "archive-xlsx");
   const dirSkip = join(workRoot, "mixed-notes");
   const dirFull = join(workRoot, "confirmed-csv");
-  const { mkdirSync } = await import("node:fs");
+  const { mkdirSync, readFileSync, rmdirSync } = await import("node:fs");
   mkdirSync(dirLexical, { recursive: true });
   mkdirSync(dirSkip, { recursive: true });
   mkdirSync(dirFull, { recursive: true });
@@ -422,8 +422,13 @@ test("large-file inspection warns before vectorization and enforces server-side 
   writeFileSync(join(dirFull, "dataset.csv"), "a,b,c\n".repeat(140_000));
 
   const registeredDepths: Array<{ path: string; depth?: string }> = [];
+  const rollbacks: string[] = [];
   const fakeIpc: SavaletdClient = {
     ...createFakeIpc(),
+    async unregisterWorkspace({ workspace_id }) {
+      rollbacks.push(workspace_id);
+      return { workspace_id, removed_files: 0 };
+    },
     async registerWorkspace(params) {
       registeredDepths.push({ path: params.root_path, depth: params.default_depth });
       return {
@@ -484,6 +489,21 @@ test("large-file inspection warns before vectorization and enforces server-side 
     assert.equal(inspected.large_files_count, 1);
     assert.equal(inspected.large_files[0]?.rel_path, "统计年鉴.xlsx");
     assert.ok(inspected.estimated_embed_tokens > 0);
+    assert.equal("supports_on_demand" in inspected && inspected.supports_on_demand, true);
+
+    // An unwritable configuration must leave no published scope and must permit retry.
+    const configPath = join(workRoot, "savalet.local.yaml");
+    mkdirSync(configPath);
+    const invalidSave = await fetch(server.url + "/api/admin/partitions", {
+      method: "POST", headers: { "content-type": "application/json", Cookie: cookie },
+      body: JSON.stringify({ path: dirLexical, name: "retry", embedding_policy: "on_demand" }),
+    });
+    assert.equal(invalidSave.status, 500);
+    assert.equal((await invalidSave.json()).error, "CONFIG_PERSIST_FAILED");
+    assert.equal(rollbacks.length, 1);
+    assert.ok(!config.workspaces.some(ws => ws.path === dirLexical));
+    assert.ok(!config.mcp.allowed_scopes.includes("ws:retry"));
+    rmdirSync(configPath);
 
     // 2. embed_all without explicit confirm_large_file_embedding must be rejected (400)
     const blockedRes = await fetch(`${server.url}/api/admin/partitions`, {
@@ -535,6 +555,36 @@ test("large-file inspection warns before vectorization and enforces server-side 
     });
     assert.equal(fullRes.status, 200);
     assert.equal(registeredDepths.at(-1)?.depth, "code-aware");
+
+    // The same policy must work on all three local entry points. Registering
+    // a file list must never turn on edits or trigger corpus compilation.
+    const add = async (route: string, label: string) => {
+      const path = join(workRoot, label);
+      mkdirSync(path);
+      writeFileSync(join(path, "notes.md"), "# Test");
+      const response = await fetch(server.url + route, {
+        method: "POST",
+        headers: { "content-type": "application/json", Cookie: cookie },
+        body: JSON.stringify({ path, name: label, embedding_policy: "on_demand" }),
+      });
+      assert.equal(response.status, 200);
+      assert.equal(registeredDepths.at(-1)?.depth, "catalog-only");
+      const result = await response.json();
+      assert.equal(result.profile_compiling, false);
+      const registered = config.workspaces.find(ws => ws.name === label);
+      assert.equal(registered?.default_depth, "catalog-only");
+      assert.equal(registered?.allow_owner_write, false);
+      return result;
+    };
+    const created = await add("/api/admin/partitions", "reference");
+    await add("/api/admin/partitions/" + created.partition.id + "/roots", "supplement");
+    await add("/api/admin/workspaces", "direct");
+    const knowledge = await (await fetch(server.url + "/api/admin/knowledge", { headers: { Cookie: cookie } })).json();
+    const partition = knowledge.partitions.find((item: { id: string }) => item.id === created.partition.id);
+    assert.deepEqual(partition.roots.map((root: { default_depth: string }) => root.default_depth),
+      ["catalog-only", "catalog-only"]);
+    assert.equal(config.workspaces.find(ws => ws.path === dirSkip)?.default_depth, "deep-index");
+    assert.equal(readFileSync(configPath, "utf8").match(/default_depth: "catalog-only"/g)?.length, 3);
   } finally {
     await server.close();
     rmSync(workRoot, { recursive: true, force: true });

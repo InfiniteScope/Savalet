@@ -1,6 +1,29 @@
 use super::*;
 
 #[test]
+fn brief_separates_local_evidence_from_preference_use() {
+    for query in [
+        "不要查知识库，按我的习惯给建议",
+        "只根据附件概括要点",
+        "这部分别查文件",
+        "Don't search my notes. Use my preferences.",
+        "什么是折射？",
+        "Explain how tides work",
+    ] {
+        assert!(!brief_needs_search(query), "{query}");
+    }
+    for query in [
+        "不要看我的偏好，按笔记核对日期",
+        "分别查文档和工作区",
+        "解释知识库里关于折射的记录",
+        "What is the deadline in our notes?",
+        "复诊日期是什么？",
+    ] {
+        assert!(brief_needs_search(query), "{query}");
+    }
+}
+
+#[test]
 fn decline_requires_a_grant_but_does_not_open_the_store() {
     // A directory would fail the file check if the caller touched it.
     let invalid = Some(Path::new("."));

@@ -525,6 +525,24 @@ pub struct CatalogListResult {
     pub total: u64,
 }
 
+/// Read one catalogued original. Exactly one of doc_id and path must be present.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogOriginalParams {
+    pub visible_scopes: Vec<String>,
+    pub workspace_id: String,
+    pub doc_id: Option<String>,
+    pub path: Option<String>,
+    /// Revalidate access and content after processing without transferring bytes twice.
+    pub verify_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogOriginalResult {
+    pub file: FileRecord,
+    pub bytes_base64: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogSummaryParams {
     pub visible_scopes: Vec<String>,

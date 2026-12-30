@@ -844,7 +844,7 @@ async function commandBrief(
         ...(workspaceId ? { workspace_id: workspaceId } : {}),
         ...(parsed.values["source-path"] !== undefined ? { source_path: parsed.values["source-path"] } : {}),
         ...(domain ? { domain } : {}),
-        include_profile: includeProfile,
+        ...(!includeProfile ? { include_profile: false } : {}),
         max_evidence: topK,
         max_chars: maxChars,
         mode: modeRaw as SearchMode,

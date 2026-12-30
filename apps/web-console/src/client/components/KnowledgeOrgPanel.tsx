@@ -29,9 +29,11 @@ import { folderActions, FolderNotice, type FolderControls } from "./FolderActivi
 import { CloseIcon, EditIcon, SearchIcon, TrashIcon, ChatFolderIcon, CheckIcon, ChevronDownIcon, ChevronRightIcon, FolderIcon, MoreIcon, PlusIcon, RefreshIcon } from "./icons.tsx";
 import { t } from "../lib/i18n.ts";
 import type { UiLanguage } from "../lib/theme.ts";
+import type { AttachWorkspacePdf } from "../lib/types.ts";
 import { retainAdvancedOverrides, vectorPolicy, vectorRootCount } from "../lib/partition-retrieval.ts";
 
 export interface KnowledgeOrgPanelProps extends LibraryActions {
+  onAttachPdf?: AttachWorkspacePdf;
   language?: UiLanguage;
   partitions: KnowledgePartitionInfo[];
   ragSettings?: RagSettingsSnapshot | null;
@@ -407,6 +409,7 @@ const LibraryRow = memo(function LibraryRow({
 });
 
 export function KnowledgeOrgPanel({
+  onAttachPdf,
   language = "zh",
   groups,
   partitions,
@@ -741,6 +744,7 @@ export function KnowledgeOrgPanel({
           <p className="panel-hint">{en ? "Search and indexing are paused. Unfreeze a folder under Folders & access."
             : "已暂停检索与索引。可在「目录与权限」中解冻目录。"}</p>
         ) : <CatalogPanel
+            onAttachPdf={onAttachPdf}
             key={JSON.stringify(partitionWorkspaces.map(ws => ws.id))}
             workspaces={partitionWorkspaces}
             en={en} canEditCatalog={canManageLocal && !selectedPartition.protected} onChanged={onRefresh}

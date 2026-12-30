@@ -304,20 +304,6 @@ export async function saveExplicitUserPreference(
   return { ok: true, entry };
 }
 
-/** 复用 `@savalet/profile-user` 的统一场景领域分类器，消除重复正则漂移。 */
-function inferActiveScenarioDomain(ctx: RequestContext): string | null {
-  const current = classifyScenarioDomain(ctx.message);
-  if (current !== "global") return current;
-  const recentText = Array.isArray(ctx.session_window?.recent_messages)
-    ? ctx.session_window.recent_messages
-        .slice(-3)
-        .map((m) => (typeof m?.content === "string" ? m.content.slice(0, 200) : ""))
-        .join(" ")
-    : "";
-  const classified = classifyScenarioDomain(ctx.message ?? "", recentText);
-  return classified === "global" ? null : classified;
-}
-
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -389,14 +375,18 @@ export async function loadOwnerProfileContext(
   warnings: string[],
   casual = false,
 ): Promise<LoadedOwnerProfileContext> {
-  if (ctx?.viewer?.role !== "owner" || !deps.userProfile || declinesTaskProfile(ctx.message)) {
+  if (ctx?.viewer?.role !== "owner" || !deps.userProfile || deps.skipTaskProfile ||
+      declinesTaskProfile(ctx.message) || !evaluatePolicy(ctx, "profile.user.read").allowed) {
     return EMPTY_OWNER_PROFILE_CONTEXT;
   }
   ctx = profileContext(ctx, deps);
   const smallTalk = casual || isSmallTalkMessage(ctx.message) || isOwnerPersonalStatement(ctx);
-  const available = resolveUserProfileScopeFilter(ctx);
-  const baseFilter = (smallTalk || available.length > 2) && !resolveWorkspaceScope(ctx) ? ["global"] : available;
-  let activeDomain: string | null = smallTalk ? "domain:casual_chat" : inferActiveScenarioDomain(ctx);
+  // An accessible project is not necessarily the selected one. Never carry
+  // a previous topic or an assistant's example into the next task.
+  const workspace = smallTalk ? null : resolveWorkspaceScope(ctx);
+  const baseFilter = workspace ? ["global", workspace] : ["global"];
+  const current = smallTalk ? "domain:casual_chat" : classifyScenarioDomain(ctx.message);
+  let activeDomain: string | null = current === "global" ? null : current;
   let scopeFilter =
     activeDomain && !baseFilter.includes(activeDomain)
       ? [...baseFilter, activeDomain]
@@ -432,12 +422,13 @@ export async function loadOwnerProfileContext(
           omit_markdown: true,
         });
         labels = exported.scenario_labels;
-        if (exported.matched_scenario) activeDomain = exported.matched_scenario;
-        scopeFilter = exported.scope_filter ?? scopeFilter;
+        if (exported.matched_scenario && isDomainScope(exported.matched_scenario)) activeDomain = exported.matched_scenario;
+        scopeFilter = (exported.scope_filter ?? scopeFilter).filter(scope =>
+          (scopeFilter.includes(scope) || scope === activeDomain) && evaluatePolicy(ctx, "profile.user.read", { scope }).allowed);
         return selectTaskContext(exported.entries, {
           user_id: ctx.viewer.user_id, query: ctx.message, scopes: scopeFilter,
           matchedScenarioLabel: exported.matched_scenario ? labels?.[exported.matched_scenario] : undefined,
-          domain: activeDomain, small_talk: smallTalk, workspaceScope: resolveWorkspaceScope(ctx), now: deps.now?.(),
+          domain: activeDomain, small_talk: smallTalk, workspaceScope: workspace, now: deps.now?.(),
           allowTaskContext: !smallTalk,
         }, embedding);
       },

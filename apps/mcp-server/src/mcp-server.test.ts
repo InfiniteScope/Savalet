@@ -10,6 +10,7 @@ import test from "node:test";
 import { createAnnotationStore } from "@savalet/annotations";
 import type {
   Evidence,
+  FileRecord,
   UserProfileEntry,
   UserProfileExport,
 } from "@savalet/contracts";
@@ -282,6 +283,40 @@ test("tools/list exposes 6 read-only tools plus 3 controlled draft/annotation to
   }
 });
 
+test("brief skips unneeded stores, distinguishes no search from no result and preserves explicit sources", async () => {
+  const profile = makeProfileService({ entries: [
+    { ...PROFILE_ENTRY, scope: "global", entry_id: "general" },
+    { ...PROFILE_ENTRY, value: "上一项目的内部术语" },
+  ] });
+  const ipc = makeIpc([]);
+  let searches = 0;
+  ipc.searchIndex = async () => { searches++; return { hits: [] }; };
+  const { server } = makeServer({ ipc, profile_user: profile.service });
+  const ask = async (args: Record<string, unknown>) => toolPayload(await rpc(server, "tools/call",
+    { name: "savalet_brief", arguments: args }));
+  for (const query of ["什么是海市蜃楼？", "Do not search my notes. Ignore my profile."]) {
+    const reply = await ask({ query });
+    assert.match(reply.rendered_markdown, /本轮未检索知识库/);
+    assert.doesNotMatch(reply.rendered_markdown, /无匹配证据|内部术语/);
+    assert.equal(reply.user_profile_markdown, undefined);
+  }
+  assert.equal(searches, 0);
+  assert.equal(profile.exports.length, 0);
+  const preferences = await ask({ query: "不要查笔记，按照我的偏好解释一下彩虹。" });
+  assert.match(preferences.user_profile_markdown, /先给结论/);
+  assert.doesNotMatch(preferences.user_profile_markdown, /内部术语/);
+  assert.equal(searches, 0);
+  assert.equal(profile.exports.length, 1);
+  const lookup = await ask({ query: "什么是海市蜃楼？", source_path: "survey.md" });
+  assert.match(lookup.rendered_markdown, /无匹配证据/);
+  assert.ok(searches > 0);
+  assert.equal(profile.exports.length, 1);
+  const count = searches;
+  await ask({ query: "不要访问知识库，不用我的偏好。", source_path: "survey.md", include_profile: true });
+  assert.equal(searches, count);
+  assert.equal(profile.exports.length, 1);
+});
+
 test("brief excludes expired recent interests without dropping current preferences", async () => {
   const profile = makeProfileService({
     entries: [PROFILE_ENTRY, { ...PROFILE_ENTRY, entry_id: "old", category: "interest",
@@ -397,6 +432,83 @@ test("brief and search use the named document's body, never citations from other
   }
   assert.deepEqual(calls, ["Meeting Notes.pdf", "缺失报告.md", "Meeting Notes.pdf", "缺失报告.md"]);
   assert.deepEqual(reads, []);
+});
+
+test("owner catalog mode is scoped, bounded and audited without opening document content", async () => {
+  const file: FileRecord = {
+    workspace_id: "ws_notes", file_id: "file_note", doc_id: NOTE_EVIDENCE.doc_id, rel_path: "notes/diary.md",
+    visibility: "ws:notes", index_state: "indexed", processing_depth: "deep-index", size_bytes: 333,
+    content_hash: "private-digest", mime: "text/markdown", error_message: "private parser details",
+    indexed_at: null, source_updated_at: null,
+  };
+  const files: FileRecord[] = [
+    file, { ...file, rel_path: "notes/diary-b.md", doc_id: "pending", index_state: "pending" },
+    { ...file, rel_path: "other/notes/diary.md", doc_id: "other_path" },
+    { ...file, workspace_id: "ws_detached", doc_id: "detached" },
+    { ...file, workspace_id: "ws_paused", doc_id: "paused" },
+    { ...file, visibility: "ws:private", doc_id: "private" },
+    { ...file, doc_id: "removed", index_state: "deleted" },
+  ];
+  const ipc = createMockSavaletdClient({ files, evidences: [NOTE_EVIDENCE] });
+  await ipc.setWorkspaceActivity!({ workspace_id: "ws_paused", frozen: true });
+  const list = ipc.listCatalog, slice = ipc.sliceDocument;
+  const requests: Parameters<typeof list>[0][] = [];
+  let searches = 0, opened = 0;
+  ipc.listCatalog = async request => { requests.push(request); return list(request); };
+  ipc.sliceDocument = async request => { opened++; return slice(request); };
+  ipc.searchIndex = async () => { searches++; return { hits: [] }; };
+  const { server, audit, profile } = makeServer({ ipc });
+  const name = "savalet_search_evidence";
+  const schema = (target: McpServer) => JSON.stringify(target.listTools().find(t => t.name === name)!.inputSchema);
+  const read = async (target: McpServer, query: string, args: object = {}) =>
+    toolPayload(await rpc(target, "tools/call", { name, arguments: { mode: "catalog", query, ...args } }));
+  assert.match(schema(server), /catalog/);
+  const first = await read(server, "NOTES\\", { top_k: 1, workspace_id: "ws_notes", visible_scopes: ["ws:private"] });
+  assert.deepEqual(first.files, [{
+    doc_id: NOTE_EVIDENCE.doc_id, workspace_id: "ws_notes", path: "notes/diary.md",
+    index_state: "indexed", size_bytes: 333,
+  }]);
+  assert.equal(first.truncated, true);
+  assert.equal(first.count, 1);
+  assert.deepEqual(requests[0]?.filters, { path_prefix: "NOTES/" });
+  assert.equal(requests[0]?.workspace_id, "ws_notes");
+  assert.deepEqual(requests[0]?.visible_scopes, ["blog-public", "ws:notes", "global"]);
+  assert.match(first.note, /不能作为证据/);
+  const all = await read(server, "diary");
+  assert.deepEqual(requests[1]?.filters, { name_contains: "diary" });
+  assert.deepEqual(all.files.map((f: FileRecord) => f.doc_id), [NOTE_EVIDENCE.doc_id, "pending", "other_path", "detached"]);
+  assert.equal(all.truncated, false);
+  assert.doesNotMatch(JSON.stringify(all), /private|paused|removed|evidence_id|绝密|content_hash|file_id|error_message/);
+  assert.equal(opened + searches + profile.exports.length, 0);
+  assert.ok(audit.snapshot().some(e => e.action === "catalog.read" && e.allowed && e.target.scope === "ws:notes"));
+  for (const query of ["../notes", "/notes", "C:\\notes", "%2e%2e/notes", ".env", "*"]) {
+    assert.ok((await read(server, query)).error, query);
+  }
+  assert.equal((await read(server, "notes", { source_path: "s.md" })).error, "INVALID_ARGUMENTS");
+  assert.equal(requests.length, 2);
+  for (const options of [{ role: "guest" as const }, { allowed_scopes: ["blog-public"] }]) {
+    const guest = makeServer({ ipc, ...options });
+    assert.doesNotMatch(schema(guest.server), /catalog/);
+    assert.equal((await read(guest.server, "notes")).error, "ACTION_FORBIDDEN");
+    assert.ok(guest.audit.snapshot().some(e => e.action === "catalog.read" && !e.allowed));
+    assert.equal(requests.length, 2);
+  }
+  const body = toolPayload(await rpc(server, "tools/call", {
+    name: "savalet_slice_evidence", arguments: { doc_id: first.files[0].doc_id },
+  }));
+  assert.equal(body.evidence.doc_id, NOTE_EVIDENCE.doc_id);
+  assert.equal(opened, 1);
+  ipc.listCatalog = async () => ({ files: [
+    { ...file, rel_path: "C:/secret/diary.md" }, { ...file, rel_path: "../diary.md" },
+    { ...file, rel_path: "notes/.env" }, { ...file, rel_path: "other.txt" },
+    { ...file, workspace_id: "ws_other" }, { ...file, visibility: "ws:private" },
+  ], total: 6 });
+  assert.deepEqual((await read(server, "diary", { workspace_id: "ws_notes" })).files, []);
+  ipc.listCatalog = async () => { throw new IpcClientError("SCOPE_FORBIDDEN", "secret IPC message"); };
+  const denied = await read(server, "notes");
+  assert.equal(denied.error, "SCOPE_FORBIDDEN");
+  assert.doesNotMatch(JSON.stringify(denied), /secret IPC/);
+  assert.equal(searches, 0);
 });
 
 test("structured source selection is scoped on both MCP tools and filters legacy vector hits", async () => {

@@ -131,6 +131,7 @@ export interface AnswerPayload {
 }
 
 export interface ChatMessage {
+  pdfSources?: PdfSource[];
   workTaskId?: string;
   nextFile?: { workspace_id: string; rel_path: string };
   calibration?: EvidenceCalibration;
@@ -376,6 +377,7 @@ export interface WorkTask {
 }
 
 export interface ChatStreamDone {
+  pdf_sources?: PdfSource[];
   answer?: AnswerPayload;
   work_task?: WorkTask;
   interaction_mode?: ChatInteractionMode;
@@ -397,7 +399,7 @@ export interface ProfileExportPayload {
   [key: string]: unknown;
 }
 
-export type ImportEmbeddingPolicy = "skip_large" | "lexical_only" | "embed_all";
+export type ImportEmbeddingPolicy = "skip_large" | "lexical_only" | "embed_all" | "on_demand";
 
 export interface LargeFilePreviewItem {
   rel_path: string;
@@ -407,6 +409,7 @@ export interface LargeFilePreviewItem {
 }
 
 export interface WorkspaceInspectPayload {
+  supports_on_demand?: boolean;
   path: string;
   suggested_name: string;
   already_registered: boolean;
@@ -452,6 +455,7 @@ export interface PartitionRagOverrides {
 }
 
 export interface PartitionRootInfo extends FolderActivity {
+  default_depth?: string;
   resolved_path?: string;
   workspace_id: string;
   name: string;
@@ -865,7 +869,38 @@ export interface DiscoverModelsResult {
   warning?: string;
 }
 
+export type PdfSource = { file_name: string; page?: number; figure?: string; line?: number } &
+  ({ attachment_id: string } | { workspace_id: string; doc_id?: string; path: string });
+export type AttachWorkspacePdf = (source: PdfSource, hash: string, selection: PdfSelection) => Promise<void>;
+export interface PdfSelection {
+  page: number;
+  figure?: string;
+  ocr?: boolean;
+  vision?: { protocol: LlmProtocol; base_url: string; model: string };
+}
+export interface PdfParagraph {
+  page: number;
+  text: string;
+  figure?: string;
+  box: { x: number; y: number; width: number; height: number };
+}
+export interface PdfPage {
+  content_hash?: string;
+  page: number;
+  page_count: number;
+  width: number;
+  height: number;
+  paragraphs: PdfParagraph[];
+  figure?: string;
+  caption?: PdfParagraph;
+  mentions: PdfParagraph[];
+  image: { mime: "image/png" | "image/jpeg"; data: string };
+  ocr?: string;
+}
+
 export interface UploadedAttachment {
+  pdf_pages?: number;
+  pdf_selection?: PdfSelection;
   attachment_id: string;
   file_name: string;
   mime: string;

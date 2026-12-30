@@ -7,6 +7,8 @@
 | 首次接入、API 与本机推荐、使用量 | [配置助手](setup-assistant.md) · [后台模型](background-models.md) · [Ollama 管理](ollama-management.md) | [推荐与撤销](../apps/server/src/setup-assistant.ts) · [交互](../apps/web-console/src/client/components/SetupAssistant.tsx) |
 | 知侍的语气、追问和检索选择 | [回答流程](init/architecture.md#dialogue) · [对话评测](../eval/runners/reports/dialogue-2026-12-15.md) | [角色和本轮指引](../packages/orchestrator/src/dialogue.ts) · [路由](../packages/router/src/index.ts) |
 | 个人兴趣、每日论文、反馈 | [发现与记忆](discovery.md) · D031 | [匹配与更新](../apps/server/src/discovery.ts) · [测试](../apps/server/src/discovery.test.ts) |
+| 何时查知识库、何时使用偏好 | [资料和偏好的选择](context-selection.md) · [按需读取](usage-and-deploy.md) | [判断逻辑](../packages/profile-user/src/task-context.ts) · [五组实测与局限](../eval/runners/reports/context-intervention-2026-12-30.md) · [配对评分](../eval/runners/score-paired-knowledge.md) |
+| PDF 原页、图注与视觉阅读 | [阅读与授权](pdf-reading.md) | [解析和定位](../apps/server/src/pdf-reader.ts) · [实操验收](../apps/web-console/tests/pdf-reader.py) |
 | 项目决定、经验与跨会话复用 | [使用示例与边界](discovery.md#experience) · [筛选与实测](../eval/runners/reports/transfer-2026-12-14.md) | [经验提炼](../packages/profile-user/src/lessons.ts) · [任务意图](../packages/profile-user/src/practice.ts) |
 | 画像来源、任务偏好、接入效果 | [日常学习](discovery.md#对话里怎样学到偏好) · [画像与作用域](init/architecture.md) · [个性化评测](../eval/README.md#personalization) | [共享筛选规则](../packages/profile-user/src/task-profile.ts) · [对照结果](../eval/runners/reports/personalization-2026-12-13.md) |
 | 从对话中学习、拒用与本轮偏好 | [草稿与证据](preference-learning.md) · [偏好匹配与冲突](preference-selection.md) | [学习回归](../packages/profile-user/src/preference-learning.test.ts) · [选择回归](../packages/profile-user/src/preference-selection.test.ts) |

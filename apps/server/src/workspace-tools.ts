@@ -4,7 +4,7 @@ import {
 import { createHash } from "node:crypto";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { setImmediate as yieldToServer } from "node:timers/promises";
-import { PARSED_DOCUMENT_PATH, type RequestContext, type SavaletdClient, type ToolResult } from "@savalet/contracts";
+import { IpcClientError, PARSED_DOCUMENT_PATH, type FileRecord, type RequestContext, type SavaletdClient, type ToolResult } from "@savalet/contracts";
 import { checkRelativePathSafety, effectiveVisibleScopes, redactText } from "@savalet/policy-core";
 import { documentFailure, hasDocumentText, readDocumentPage, tailPage, textPage, type RegisteredTool } from "@savalet/tool-runtime";
 import { workspaceRoot, type SavaletAppConfig } from "./config.ts";
@@ -238,6 +238,9 @@ export function createWorkspaceTools(
     ...(typeof path === "string" ? { rel_path: path } : {}),
   });
   const workspaceId = { type: "string", description: "要访问的工作区 ID" };
+  // Private to this tool runtime. Never persist the text or reuse authorization.
+  // A second page read can skip parsing, but must revalidate the file itself.
+  const parsedOriginals = new Map<string, { text: string; expires: number }>();
 
   const entries: RegisteredTool[] = [{
     name: "workspace.aggregate",
@@ -411,6 +414,15 @@ export function createWorkspaceTools(
         return deny("PATH_FORBIDDEN");
       }
       const stillAllowed = () => workspace(current.id) === current && effectiveVisibleScopes(ctx).includes(current.visibility);
+      const indexedPage = async (file: FileRecord) => {
+        const page = await readDocumentPage(ipc, {
+          scopes, workspaceId: current.id, docId: file.doc_id, start,
+          end: Math.min(start + MAX_LINES - 1, typeof end === "number" ? end : Infinity),
+          column, chars: limits?.max_content_chars ?? 4000, file,
+          ...(typeof tail === "number" ? { tail } : {}),
+        });
+        return stillAllowed() ? page : deny("SCOPE_FORBIDDEN");
+      };
       try {
         const root = workspaceRoot(current, cwd);
         const rich = PARSED_DOCUMENT_PATH.test(relPath);
@@ -443,6 +455,64 @@ export function createWorkspaceTools(
             return unavailable("内置解析器未能提取正文。磁盘字节与生成包一致，无法核对正文或排版。");
           }
           text = parsed.text;
+        } else if (ipc.readOriginal && /\.(?:pdf|html?)$/i.test(relPath) &&
+                   !current.visibility.startsWith("blog-public") && config.document_parser.provider !== "disabled" &&
+                   lstatSync(resolveDirectPath(root, relPath)).size <= (/\.pdf$/i.test(relPath) ? 16 : 1) * 1024 * 1024) {
+          const target = { workspace_id: current.id, visible_scopes: [current.visibility], path: relPath };
+          const original = await ipc.readOriginal(target).catch(error =>
+            error instanceof IpcClientError && error.code === "METHOD_NOT_FOUND" ? "unsupported" as const : undefined);
+          if (!stillAllowed()) return deny("SCOPE_FORBIDDEN");
+          if (original === "unsupported") {
+            // Only a known older daemon may fall back. Never substitute stale index data after revocation.
+            const list = await ipc.listCatalog({
+              workspace_id: current.id, visible_scopes: target.visible_scopes,
+              filters: { path_prefix: relPath }, offset: 0, limit: 20,
+            });
+            if (!stillAllowed()) return deny("SCOPE_FORBIDDEN");
+            const file = list.files.find(row => row.rel_path === relPath && row.workspace_id === current.id &&
+              row.visibility === current.visibility && row.index_state !== "deleted" && hasDocumentText(row));
+            if (!file) return result("failed", {
+              reason_code: "DOCUMENT_UNAVAILABLE", hint: "当前数据服务不支持读取原件。请更新并重启 Savalet。",
+            });
+            return await indexedPage(file);
+          }
+          if (!original?.bytes_base64 || original.file.rel_path !== relPath || original.file.visibility !== current.visibility ||
+              original.file.workspace_id !== current.id || original.file.index_state === "deleted") {
+            return documentFailure({ code: "DOCUMENT_UNAVAILABLE" });
+          }
+          const hash = original.file.content_hash;
+          const key = JSON.stringify([current.id, original.file.doc_id, hash]);
+          const cached = parsedOriginals.get(key);
+          if (cached && cached.expires > Date.now()) {
+            text = cached.text;
+          } else {
+            const bytes = Buffer.from(original.bytes_base64, "base64");
+            const pdf = /\.pdf$/i.test(relPath);
+            if (pdf) {
+              const { readNativePdf } = await import("./pdf-reader.ts");
+              text = (await readNativePdf(bytes, config.document_parser)).text;
+            } else {
+              const { parseDocumentBuffer } = await import("./doc-parser.ts");
+              text = (await parseDocumentBuffer(bytes, {
+                fileName: relPath, config: { ...config.document_parser, provider: "builtin" }, allowLocalOcr: false,
+              })).text;
+            }
+            const checked = await ipc.readOriginal({ ...target, verify_hash: hash }).catch(() => undefined);
+            if (!stillAllowed()) return deny("SCOPE_FORBIDDEN");
+            if (checked?.file.content_hash !== hash || checked.file.doc_id !== original.file.doc_id) {
+              return documentFailure({ code: "INDEX_STALE" });
+            }
+            if (text.trim() && text.length <= 512 * 1024) {
+              for (const [id, item] of parsedOriginals) if (item.expires <= Date.now()) parsedOriginals.delete(id);
+              if (parsedOriginals.size >= 3) parsedOriginals.delete(parsedOriginals.keys().next().value!);
+              parsedOriginals.set(key, { text, expires: Date.now() + 90_000 });
+            }
+          }
+          // An existing OCR layer may be the only readable source for a scanned document.
+          if (!text.trim()) {
+            if (!hasDocumentText(original.file)) return documentFailure({ code: "UNSUPPORTED_CONTENT" });
+            return await indexedPage(original.file);
+          }
         } else if (rich || lstatSync(resolveDirectPath(root, relPath)).size > MAX_FILE_BYTES) {
           const list = await ipc.listCatalog({
             workspace_id: current.id, visible_scopes: scopes, filters: { path_prefix: relPath }, offset: 0, limit: 20,
@@ -455,13 +525,7 @@ export function createWorkspaceTools(
             hint: rich ? "未找到此路径的正文记录，检查路径或刷新目录。" : "文本超过 512 KiB 且没有可读索引。",
           });
           if (hasDocumentText(file)) {
-            const page = await readDocumentPage(ipc, {
-              scopes, workspaceId: current.id, docId: file.doc_id, start,
-              end: Math.min(start + MAX_LINES - 1, typeof end === "number" ? end : Infinity),
-              column, chars: limits?.max_content_chars ?? 4000, file,
-              ...(typeof tail === "number" ? { tail } : {}),
-            });
-            return stillAllowed() ? page : deny("SCOPE_FORBIDDEN");
+            return await indexedPage(file);
           }
           // A catalog-only private work folder allows an explicit, ephemeral
           // local read. No indexing, cloud parser, or bypass of excluded files.

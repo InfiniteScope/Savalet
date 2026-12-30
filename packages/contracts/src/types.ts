@@ -531,6 +531,16 @@ export interface CatalogListResult {
   total: number;
 }
 
+export type CatalogOriginalParams = {
+  workspace_id: string;
+  visible_scopes: string[];
+  verify_hash?: string;
+} & ({ doc_id: string; path?: never } | { path: string; doc_id?: never });
+export interface CatalogOriginalResult {
+  file: FileRecord;
+  bytes_base64: string | null;
+}
+
 export interface CatalogSummaryParams {
   visible_scopes: string[];
   workspace_id?: string;
@@ -741,6 +751,8 @@ export interface SavaletdClient {
   embeddingStatus?(params: EmbeddingStatusParams): Promise<EmbeddingStatus>;
   setCatalogExcluded?(params: CatalogSetExcludedParams): Promise<CatalogSetExcludedResult>;
   listCatalog(params: CatalogListParams, signal?: AbortSignal): Promise<CatalogListResult>;
+  /** Only the live daemon can resolve and authorize original bytes. */
+  readOriginal?(params: CatalogOriginalParams, signal?: AbortSignal): Promise<CatalogOriginalResult>;
   catalogSummary?(params: CatalogSummaryParams): Promise<CatalogSummary>;
   listDir?(params: WorkspaceListDirParams): Promise<WorkspaceListDirResult>;
   recentChanges(params: ChangesRecentParams): Promise<ChangesRecentResult>;

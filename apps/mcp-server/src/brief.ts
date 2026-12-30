@@ -34,7 +34,7 @@ import {
   redactText,
   type AuditTrail,
 } from "@savalet/policy-core";
-import { classifyScenarioDomain, declinesTaskProfile, formatTaskBrief, forProfileTask, selectTaskContext, taskSupplementScopes, type UserProfileService } from "@savalet/profile-user";
+import { classifyScenarioDomain, decideTaskContext, declinesTaskProfile, formatTaskBrief, forProfileTask, isDomainScope, selectTaskContext, taskSupplementScopes, type UserProfileService } from "@savalet/profile-user";
 
 /**
  * 单次高密度上下文打包（D019）。
@@ -449,10 +449,11 @@ export async function loadProfileMarkdown(
       omit_markdown: true,
     });
     signal?.throwIfAborted();
-    const matched = allowTaskContext ? exported.matched_scenario : undefined;
+    const matched = allowTaskContext && exported.matched_scenario && isDomainScope(exported.matched_scenario)
+      ? exported.matched_scenario : undefined;
     if (matched) domain = matched;
-    const scopes = allowTaskContext ? exported.scope_filter ?? scopeFilter
-      : scopeFilter.filter(scope => !exported.scope_filter || exported.scope_filter.includes(scope));
+    const scopes = (exported.scope_filter ?? scopeFilter).filter(scope =>
+      (scopeFilter.includes(scope) || scope === matched) && policyFor(options, ctx, "profile.user.read", { scope }).allowed);
     const task = {
       user_id: ctx.viewer.user_id, query, scopes, domain, now: Date.parse(ctx.received_at),
       workspaceScope: workspaceId ? workspace : undefined,
@@ -531,20 +532,26 @@ export async function buildContextBrief(
   }
 
   const requestedDomain = typeof request.domain === "string" ? request.domain : undefined;
+  const context = decideTaskContext({
+    query, owner: ctx.viewer.role === "owner", selectedSource: !!source, project: !!workspaceId,
+    ...(!includeProfile || request.include_profile === true || requestedDomain?.trim() ? { includeProfile } : {}),
+  });
+  const search = context.knowledge !== "skip";
   const profileBudget = Math.min(MAX_PROFILE_CHARS, Math.floor(maxChars * 0.3));
   let profileClip: Awaited<ReturnType<typeof loadProfileMarkdown>>;
   let hits: Evidence[] = [];
   let approximate = false;
   try {
-    [hits, profileClip] = await Promise.all([searchContextEvidence(options.ipc, {
+    [hits, profileClip] = await Promise.all([search ? searchContextEvidence(options.ipc, {
       ...evidenceRetrievalParams(options.retrieval),
       ...(source ? { source_path: source } : {}),
       visible_scopes: scopes, ...(workspaceId ? { workspace_id: workspaceId } : {}), query, mode,
     }, maxEvidence, () => policyFor(options, ctx, "catalog.read").allowed,
     scope => policyFor(options, ctx, "knowledge.slice", { scope }).allowed,
-    () => { approximate = true; }, signal),
-    includeProfile
-      ? loadProfileMarkdown(options, ctx, scopes, query, profileBudget, { workspaceId, requestedDomain, allowImplicitWorkspace: true, signal })
+    () => { approximate = true; }, signal) : [],
+    context.profile === "match"
+      ? loadProfileMarkdown(options, ctx, scopes, query, profileBudget,
+          { workspaceId, requestedDomain, allowImplicitWorkspace: request.include_profile === true, signal })
       : undefined]);
   } catch (error) {
     signal?.throwIfAborted();
@@ -665,7 +672,7 @@ export async function buildContextBrief(
     });
   }
   if (hits.length === 0) {
-    const empty = "（无匹配证据）\n";
+    const empty = search ? "（无匹配证据）\n" : "（本轮未检索知识库）\n";
     if (rendered.length + empty.length > maxChars) {
       rendered = essential;
       truncated = true;

@@ -33,9 +33,20 @@ export function libraryList(groups: KnowledgeGroup[], partitions: KnowledgeParti
   return { filter, sections, ungrouped, count };
 }
 
-export function indexLabel(item: Pick<KnowledgePartitionInfo, "file_count" | "indexed_count">, en: boolean) {
-  const { file_count: files, indexed_count: ready } = item;
+export function indexLabel(item: Pick<KnowledgePartitionInfo, "file_count" | "indexed_count"> &
+  { roots?: KnowledgePartitionInfo["roots"]; default_depth?: string }, en: boolean) {
+  const roots = item.roots ?? [];
+  const deferred = roots.filter(root => root.default_depth === "catalog-only");
   const formatted = (n: number) => n.toLocaleString(en ? "en-US" : "zh-CN");
+  if (item.default_depth === "catalog-only" || (deferred.length && deferred.length === roots.length)) {
+    const count = formatted(item.file_count);
+    return en ? "Read on demand · " + count + (item.file_count === 1 ? " file" : " files") : "按需读取 · " + count + " 个文件";
+  }
+  const files = item.file_count - deferred.reduce((sum, root) => sum + root.file_count, 0);
+  const ready = item.indexed_count;
   const progress = ready < files ? formatted(ready) + "/" + formatted(files) : formatted(ready);
-  return files || ready ? (en ? progress + " indexed" : "已索引 " + progress) : (en ? "No files" : "暂无文件");
+  const status = files || ready || deferred.length ? (en ? progress + " indexed" : "已索引 " + progress) : (en ? "No files" : "暂无文件");
+  if (!deferred.length) return status;
+  const count = formatted(deferred.length);
+  return status + (en ? " · " + count + (deferred.length === 1 ? " folder" : " folders") + " on demand" : " · " + count + " 个目录按需读取");
 }
