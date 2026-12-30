@@ -4,7 +4,8 @@
   "type": "module",
   "license": "Apache-2.0",
   "scripts": {
+    "parser": "node build-markdown.mjs",
     "build:android": "pwsh -NoProfile -File ../../scripts/android/package.ps1",
-    "test": "node ../../scripts/run-check.mjs node --test tests/library.test.mjs"
+    "test": "node ../../scripts/run-check.mjs node --test tests/*.test.mjs"
   }
 }

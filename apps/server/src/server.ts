@@ -3,6 +3,7 @@ import { createCoreSessions, type WorkbenchSessions } from "./core-sessions.ts";
 import { createSessionQueue } from "./session-queue.ts";
 import { createMobilePairing, MobileError } from "./mobile/pairing.ts";
 import { relayConfig } from "./mobile/relay-config.ts";
+import { createMobileKnowledge } from "./mobile/knowledge.ts";
 import { listenHttp } from "@savalet/contracts/listen";
 import { spawn } from "node:child_process";
 import { checkMcp, type McpCheck } from "./mcp-doctor.ts";
@@ -1503,7 +1504,7 @@ export async function createSavaletServer(
         label.length > 512 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(label)) return;
       return {
         id: createHash("sha256").update(JSON.stringify(target)).digest("hex"),
-        label, gateway: createSingleTargetGateway(target),
+        label, get gateway() { return createSingleTargetGateway(target); },
       };
     } catch { return; }
   }, deployment.mode === "local" ? relayConfig(
@@ -1512,7 +1513,7 @@ export async function createSavaletServer(
     env.SAVALET_PACKAGED_ROOT && env.SAVALET_HOME
       ? join(env.SAVALET_HOME, "config", "mobile-relay.json")
       : env.SAVALET_MOBILE_RELAY_CONFIG,
-  ) : undefined);
+  ) : undefined, createMobileKnowledge(options.ipc, () => config.workspaces.filter(ws => !!originalScope(ws.id)), () => folderEpoch));
   const profileJobs = new Set<Promise<unknown>>();
 
   function trackProfileJob(job: Promise<unknown>): void {
@@ -4520,7 +4521,7 @@ export async function createSavaletServer(
       if (req.method === "GET") return sendJson(res, 200, mobile.status(url.searchParams.get("notes") === "1"));
       if (req.method !== "POST") return sendMethodNotAllowed(res, "GET, POST");
       if (!/^application\/json(?:;|$)/i.test(req.headers["content-type"] ?? "")) return sendFailure(res, 415, "INVALID_BODY");
-      const body = await readJsonBody(req, 2048);
+      const body = await readJsonBody(req, 8192);
       if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
       try {
         return sendJson(res, 200, await mobile.apply(body.value,

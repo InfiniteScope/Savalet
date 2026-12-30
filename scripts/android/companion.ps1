@@ -8,7 +8,8 @@ New-Item -Path $release -ItemType Directory -Force | Out-Null
 $path = Join-Path $release 'Savalet-Mobile-Peer-alpha.zip'
 $files = @('LICENSE', 'NOTICE', 'scripts/artifacts.mjs', 'scripts/pair-mobile.mjs',
            'apps/mobile-peer/server.ts', 'apps/mobile-peer/secure.ts', 'scripts/android/README.txt',
-           'apps/server/src/mobile/library.ts', 'apps/server/src/mobile/http.ts', 'apps/server/src/mobile/hosts.ts')
+           'apps/server/src/mobile/library.ts', 'apps/server/src/mobile/http.ts', 'apps/server/src/mobile/hosts.ts',
+           'apps/server/src/mobile/stream.ts')
 if ($WithApk) {
   $version = (Get-Content -LiteralPath "$root/apps/mobile/src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json).version
   if ($version -notmatch '^\d+\.\d+\.\d+-alpha\.\d+$') { throw 'Expected an Android alpha version' }

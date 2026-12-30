@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { applyPage, canSend, chatBody, confirmPeer, DEFAULT_RELAY, forget, invitation, matches, noteFrom,
+import { applyPage, authorizeWorkspaces, canSend, chatBody, confirmPeer, DEFAULT_RELAY, forget, invitation,
+  keepOffline, matches, MAX_OFFLINE_DOCUMENT, noteFrom,
   paired, prepare, saveReply } from "../public/library.js";
 
 function session() {
@@ -111,6 +112,31 @@ test("plain text only, Unicode-safe search and consistent limits", () => {
   assert.equal(matches(noteFrom("Ａlpha\n手写笔记📚"), " 笔记  aLPhA "), true);
   for (const text of [" ", "x".repeat(8193), "\0", "\ud800"]) assert.throws(() => noteFrom(text), /invalidNote/);
   assert.equal(noteFrom("x".repeat(8192)).text.length, 8192);
+});
+
+test("offline files and source locators follow live grants even during a notes sync", () => {
+  const { state, peer } = session();
+  Object.assign(peer, { chat: true, chatTarget: "demo" });
+  Object.assign(state, { chats: [], offline: [] });
+  const file = { workspaceId: "folder", docId: "id", path: "test.md", version: "one", title: "test",
+    readable: true, excerpt: "Never copied into the source index", partial: true };
+  authorizeWorkspaces(state, peer, ["folder"]);
+  keepOffline(state, peer, file, "test 文档");
+  assert.equal(state.offline[0].bytes, 11);
+  assert.equal(state.offline[0].excerpt, undefined);
+  assert.throws(() => keepOffline(state, peer, file, "overwrite"), /changed/);
+  assert.throws(() => keepOffline(state, peer, file, "é".repeat(MAX_OFFLINE_DOCUMENT), "one"), /docLarge/);
+  saveReply(state, peer, "thread", 0, "hello", "test", [file]);
+  const answer = state.chats[0].messages[1];
+  assert.equal(answer.sources[0].partial, true);
+  assert.equal(answer.sources[0].excerpt, undefined);
+  const pendingSync = state.peer;
+  authorizeWorkspaces(state, peer, []);
+  applyPage(state, pendingSync, [], {changes: [], cursor: 0, hasMore: false});
+  assert.deepEqual(state.peer.workspaces, []);
+  assert.deepEqual(state.offline, []);
+  assert.deepEqual(state.chats[0].messages[1].sources, []);
+  assert.throws(() => keepOffline(state, pendingSync, file, "later"), /knowledge_changed/);
 });
 
 test("explicit selection binds notes before the network call, retries stay scoped", () => {

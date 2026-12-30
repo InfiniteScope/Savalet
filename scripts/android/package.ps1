@@ -60,6 +60,12 @@ foreach ($dependency in @('com.journeyapps:zxing-android-embedded:4.3.0', 'com.g
     if (!$settings.Contains($line)) { throw 'Review the Tauri Android dependency block' }
   }
 }
+# Android's JVM test stubs do not implement JSONObject. Use a test-only JSON
+# implementation for parsing the same NDJSON frames as the Android client.
+$testJson = 'testImplementation("org.json:json:20250517")'
+if (!$settings.Contains($testJson)) {
+  $settings = $settings.Replace('dependencies {', "dependencies {`n    $testJson")
+}
 $settings.TrimEnd() | Set-Content -Encoding utf8NoBOM -LiteralPath $gradle
 $licenses = "$app/src/main/assets/licenses"
 New-Item -ItemType Directory -Force -Path $licenses | Out-Null

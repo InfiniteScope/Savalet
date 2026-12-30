@@ -764,4 +764,6 @@ SSE 中的提案带 `approval_id`、`call_id`、`tool_name`、`arguments: { agen
 
 自动或中继邀请采用 `sv3|地址列表|SHA256指纹|一次性码|中继会话号`，最多四个逗号分隔的 HTTPS 地址。仅直连时最后一项为空。自建中继另加一项 `|域名`。保留手选直连的三段邀请。桌面配对响应可带 `confirmRequired: true`，手机持久化后用设备 Bearer 凭据 POST `/api/mobile/confirm` 和空对象，允许幂等重试。成功的同步或对话也能证明旧客户端已收到授权。5 分钟未确认自动撤销。
 
-[手机 HTTPS 协议](../mobile-transport.md)使用独立处理器，无权访问管理、知识库或工具接口。手机凭据仅限对应设备与临时区。没有新增 Rust 数据面 IPC 方法。
+桌面状态含 `knowledgeWorkspaces`（临时标识与名称），设备含 `knowledgeIds`。批准时可传 `knowledgeIds`，默认空。设备确认后主人可提交 `{action:"knowledge",sessionId,id,knowledgeIds}` 替换该设备本次共享的目录，最多 64 个，空数组关闭；拒绝失效的目录标识。授权替换会中断该设备旧范围的读取和资料问答。
+
+[手机 HTTPS 协议](../mobile-transport.md)使用独立处理器，不能调用桌面管理、通用检索、工具或画像接口。资料请求只经设备授权适配器访问已选目录，复用现有 Rust 数据面 IPC。手机凭据仅用于本设备，不继承桌面主人权限。

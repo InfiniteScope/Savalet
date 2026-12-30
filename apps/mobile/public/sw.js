@@ -1,6 +1,7 @@
 // Bump the version with any shell change. Keep the old worker until its tabs close.
-const CACHE = "savalet-mobile-shell-10";
+const CACHE = "savalet-mobile-shell-12";
 const ASSETS = ["/", "/index.html", "/app.css", "/app.js", "/library.js", "/i18n.js",
+  "/knowledge.js", "/markdown.js", "/markdown-parser.js", "/markdown.css",
   "/manifest.webmanifest", "/icon-192.png", "/icon-512.png"];
 
 self.addEventListener("install", event => {

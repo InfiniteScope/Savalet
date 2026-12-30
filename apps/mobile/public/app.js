@@ -1,5 +1,7 @@
 import { t, locale } from "./i18n.js";
-import { applyPage, canSend, chatBody, chatThread, confirmPeer, DEFAULT_RELAY, forget, invitation, matches,
+import { renderMarkdown, copyButton } from "./markdown.js";
+import { knowledgePanel } from "./knowledge.js";
+import { applyPage, canSend, chatBody, chatThread, confirmPeer, DEFAULT_RELAY, forget, invitation, matches, readOffline,
   MAX_MESSAGE, MAX_TEXT, noteFrom, openLibrary, PAGE_SIZE, paired, prepare, recordTransport, saveReply, transact } from "./library.js";
 
 const $ = id => document.getElementById(id);
@@ -16,6 +18,19 @@ let db, state, busy = false, pendingReload = false, tab = "library", limit = 40;
 let mode, activeId, targetPeer, selected, shellStatus = "checking";
 let ordered;
 let chatPeer, threadId, sending, lastShown, unsaved, chatError = "";
+let attachment, lastThinking;
+const knowledge = knowledgePanel({
+  native, state: () => state, request, commit, render, icon, element,
+  getText: (peer, item) => readOffline(db, peer, item),
+  canAttach: () => !sending && !unsaved && !!state.peer?.chat && !!state.peer.capabilities?.stream,
+  connect: () => !native || state.peer ? navigate("sync") : openSheet("pair"),
+  attach: (scope, label) => {
+    if (sending || busy || unsaved) return;
+    attachment = { scope, label };
+    navigate("chat");
+    $("message").focus();
+  },
+});
 
 document.documentElement.lang = locale;
 for (const node of document.querySelectorAll("[data-t]")) {
@@ -34,7 +49,10 @@ function notify(message = "", error = false) {
 }
 
 function connection() {
-  $("connection").textContent = t(!navigator.onLine ? "offline" : shellStatus === "ready" ? "ready" : "local");
+  const local = native && state?.peer ? state.peer.confirmRequired ? "pendingConfirm" : "connected"
+    : shellStatus === "ready" ? "ready" : "local";
+  $("connection").textContent = t(!navigator.onLine ? "offline" : local);
+  $("connection").classList.toggle("offline", !navigator.onLine);
   $("offline-state").textContent = t(shellStatus);
 }
 window.addEventListener("online", connection);
@@ -74,6 +92,15 @@ function element(tag, text, className) {
   return node;
 }
 
+function icon(name) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  node.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS(node.namespaceURI, "use");
+  use.setAttribute("href", "#i-" + name);
+  node.append(use);
+  return node;
+}
+
 function row(note) {
   const item = element("li");
   const read = element("button", "", "preview");
@@ -84,7 +111,7 @@ function row(note) {
   read.dir = "auto";
   read.onclick = () => openSheet("reader", note.id);
   const mark = element("button", "", "icon");
-  mark.append(document.querySelector('[data-tab="favorites"] svg').cloneNode(true));
+  mark.append(icon("save"));
   mark.setAttribute("aria-label", t(note.starred ? "unmark" : "favorite") + " " + title.slice(0, 40));
   mark.setAttribute("aria-pressed", String(!!note.starred));
   mark.dataset.id = note.id;
@@ -139,7 +166,7 @@ function alignChat() {
     || chatPeer?.deviceId !== peer?.deviceId || chatPeer?.libraryId !== peer?.libraryId;
   if (!changed && (!threadId || state.chats.some(item => item.id === threadId))) return;
   chatPeer = peer;
-  sending = lastShown = unsaved = undefined;
+  sending = lastShown = unsaved = attachment = lastThinking = undefined;
   threadId = changed ? state.chats[0]?.id : undefined;
   $("message").value = chatError = "";
   $("history").replaceChildren();
@@ -150,13 +177,145 @@ function alignChat() {
 function updateComposer() {
   const message = $("message").value;
   $("chat-send").disabled = !!sending || !message.trim() || message.length > MAX_MESSAGE;
-  $("chat-send").textContent = t(unsaved ? "saveReply" : chatError ? "retry" : "ask");
+  const retry = unsaved || chatError;
+  const send = $("chat-send");
+  send.querySelector("span").textContent = retry ? t(unsaved ? "saveReply" : "retry") : "";
+  send.setAttribute("aria-label", retry ? send.textContent : t("ask"));
+  send.querySelector("svg").toggleAttribute("hidden", !!retry);
+  send.hidden = !!sending?.streaming;
+  $("chat-stop").hidden = !sending?.streaming;
+  $("chat-stop").disabled = !!sending?.stopping;
   $("message").readOnly = !!sending;
+  $("message").placeholder = t(sending ? "waiting" : "message");
+  $("message").rows = 1;
+  if (message) $("message").rows = Math.min(4, Math.max(1, Math.round(($("message").scrollHeight - 16) / 24)));
+  $("history").disabled = !!sending || !state.chats.length;
+  $("new-chat").disabled = $("delete-chat").disabled = !!sending || !threadId;
+  $("chat-attach").disabled = !!sending || !!unsaved;
+  $("chat-attach").hidden = !state.peer?.capabilities?.stream;
+  $("chat-source").hidden = !attachment;
+  $("chat-source").disabled = !!sending || !!unsaved;
+  $("chat-source").querySelector("span").textContent = attachment?.label ?? "";
+  $("chat-target").textContent = t(attachment ? "chatWithSource" : "chatTo", state.peer?.chatTarget);
   const status = $("chat-status");
   const long = message.length > MAX_MESSAGE;
-  status.hidden = !sending && !chatError && !long;
+  status.hidden = (!sending || !!sending.text && !sending.stopping) && !chatError && !long;
   status.classList.toggle("error", !!chatError || long);
-  status.textContent = sending ? t(unsaved ? "saving" : "waiting") : long ? t("invalidMessage") : chatError;
+  status.textContent = sending ? t(unsaved ? "saving" : sending.stopping ? "stopping" : sending.status ?? "waiting")
+    : long ? t("invalidMessage") : chatError;
+}
+
+function thought(text, expanded = false) {
+  const section = element("details", "", "thinking");
+  section.open = expanded;
+  section.hidden = !text;
+  section.append(element("summary", t("thinking")), element("div", text));
+  return section;
+}
+
+function bubble(message) {
+  const { role, content } = message;
+  const line = element("div", "", role);
+  if (role === "user") {
+    const user = element("div", content, "question");
+    user.dir = "auto";
+    line.append(user);
+    return line;
+  }
+  if (message === lastThinking?.message) line.append(thought(lastThinking.text));
+  const answer = element("div");
+  answer.dir = "auto";
+  renderMarkdown(answer, content);
+  line.append(answer);
+  if (message.sources?.length) {
+    const sources = element("div", "", "sources");
+    for (const [index, item] of message.sources.entries()) {
+      const source = element("button");
+      source.append(element("small", String(index + 1)), element("span", item.title));
+      if (item.partial) source.append(element("small", t("excerpt")));
+      source.append(icon("next"));
+      source.onclick = () => knowledge.openDocument(item);
+      sources.append(source);
+    }
+    line.append(sources);
+  }
+  const actions = element("div", "", "answer-actions");
+  const copy = copyButton(t("copy"), content, "link");
+  const quote = element("button", t("quote"), "link");
+  quote.onclick = () => {
+    if (sending || unsaved) return;
+    const box = $("message");
+    const quoted = (box.value ? box.value + "\n" : "") + content.replace(/^/gm, "> ") + "\n";
+    if (quoted.length > MAX_MESSAGE) { notify(t("longQuote"), true); return; }
+    box.value = quoted;
+    box.oninput();
+    box.focus();
+  };
+  actions.append(copy, quote);
+  line.append(actions);
+  return line;
+}
+
+function streamEvent(detail) {
+  const turn = sending;
+  if (!turn?.streaming || turn.stopping || turn.requestId !== detail?.requestId) return;
+  const event = detail.event;
+  if (typeof event?.text !== "string") return;
+  if (event.type === "text") turn.text += event.text;
+  else if (event.type === "thinking") turn.thinking += event.text;
+  else if (event.type === "status" && ["retrieving", "generating"].includes(event.text)) turn.status = event.text;
+  else return;
+  if (turn.frame) return;
+  // Coalesce bursts before parsing Markdown; the completed reply is authoritative.
+  turn.frame = setTimeout(() => {
+    turn.frame = undefined;
+    if (turn !== sending || !turn.streaming || tab !== "chat") return;
+    showProgress(turn);
+  }, turn.drawn || turn.thoughtLength ? 140 : 0);
+}
+if (native) {
+  window.addEventListener("savalet:mobile-stream", event => streamEvent(event.detail));
+  window.addEventListener("message", event => {
+    if (typeof event.data !== "string" || !sending?.streaming) return;
+    try {
+      const frame = JSON.parse(event.data);
+      if (frame?.channel === "savalet:mobile-stream") streamEvent(frame.detail);
+    } catch { /* Other WebView messages are unrelated. */ }
+  });
+}
+
+function showProgress(turn) {
+  const log = $("messages");
+  const pinned = log.scrollHeight - log.scrollTop - log.clientHeight < 64;
+  if (!log.contains(turn.live)) {
+    log.querySelector(".chat-empty")?.remove();
+    const section = turn.live = element("div", "", "live");
+    const reasoning = turn.reasoning = thought("", turn.expanded ?? true);
+    reasoning.ontoggle = () => { turn.expanded = reasoning.open; };
+    const delta = turn.delta = element("div", "", "stream");
+    turn.drawn = turn.thoughtLength = 0;
+    section.append(bubble({ role: "user", content: turn.message }), reasoning, delta);
+    log.append(section);
+  }
+  if (turn.thinking) {
+    const box = turn.reasoning.lastChild;
+    const follow = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+    turn.reasoning.hidden = false;
+    box.append(turn.thinking.slice(turn.thoughtLength ?? 0));
+    turn.thoughtLength = turn.thinking.length;
+    if (follow) box.scrollTop = box.scrollHeight;
+  }
+  if (turn.text && turn.drawn !== turn.text.length) {
+    if (turn.text.length < 12000) renderMarkdown(turn.delta, turn.text);
+    else if (!turn.drawn || turn.drawn < 12000) {
+      turn.delta.classList.remove("sv-md");
+      turn.delta.textContent = turn.text;
+    } else turn.delta.append(turn.text.slice(turn.drawn));
+    turn.drawn = turn.text.length;
+  }
+  if (pinned) log.scrollTop = log.scrollHeight;
+  $("chat-status").hidden = !!turn.text && !turn.stopping;
+  $("chat-status").textContent = t(turn.stopping ? "stopping" : turn.status ?? "waiting");
 }
 
 function renderChat() {
@@ -169,27 +328,23 @@ function renderChat() {
     $("chat-connect").textContent = t(!native || peer ? "sync" : "connect");
     return;
   }
-  $("chat-target").textContent = t("chatTo", peer.chatTarget);
   const thread = state.chats.find(item => item.id === threadId);
   const choices = state.chats.map(item =>
     new Option(Array.from(item.messages[0].content).slice(0, 36).join(""), item.id));
   $("history").replaceChildren(new Option(t("newChat"), ""), ...choices);
   $("history").value = threadId ?? "";
-  $("history").disabled = !!sending || !choices.length;
-  $("new-chat").disabled = $("delete-chat").disabled = !!sending || !thread;
   const log = $("messages");
   if (lastShown !== thread?.messages || !log.childElementCount) {
     lastShown = thread?.messages;
-    if (!thread) log.replaceChildren(element("p", t("chatEmpty"), "chat-empty"));
-    else log.replaceChildren(...thread.messages.map(({ role, content }) => {
-      const line = element("div", "", role);
-      line.append(element("small", role === "user" ? t("you") : "Savalet"), element("div", content));
-      line.lastChild.dir = "auto";
-      return line;
-    }));
+    if (!thread) {
+      const intro = element("div", "", "chat-empty");
+      intro.append(icon("chat"), element("h2", t("chatGreeting")), element("p", t("chatEmpty")));
+      log.replaceChildren(intro);
+    } else log.replaceChildren(...thread.messages.map(bubble));
     if (thread) log.lastElementChild.scrollIntoView({ block: "nearest" });
   }
   updateComposer();
+  if (sending) showProgress(sending);
 }
 
 function switchChat(next) {
@@ -199,7 +354,7 @@ function switchChat(next) {
   }
   notify();
   threadId = next;
-  unsaved = undefined;
+  unsaved = attachment = lastThinking = undefined;
   $("message").value = chatError = "";
   renderChat();
   $("message").focus();
@@ -207,6 +362,21 @@ function switchChat(next) {
 
 $("history").onchange = () => switchChat($("history").value || undefined);
 $("new-chat").onclick = () => switchChat();
+$("chat-attach").onclick = () => navigate("knowledge");
+$("chat-source").onclick = () => { attachment = undefined; updateComposer(); };
+$("chat-stop").onclick = async () => {
+  const turn = sending;
+  if (!turn?.streaming || turn.stopping) return;
+  turn.stopping = true;
+  updateComposer();
+  try { await request("cancel", {}, state.peer, turn.requestId); }
+  catch {
+    if (turn !== sending) return;
+    turn.stopping = false;
+    updateComposer();
+    notify(t("stopFailed"), true);
+  }
+};
 $("chat-connect").onclick = () => !native || state.peer ? navigate("sync") : openSheet("pair");
 $("delete-chat").onclick = () => openSheet("deleteChat", threadId);
 $("message").oninput = () => { unsaved = undefined; chatError = ""; updateComposer(); };
@@ -222,54 +392,88 @@ $("chat-form").onsubmit = async event => {
   const peer = state.peer;
   const id = unsaved?.id ?? threadId ?? crypto.randomUUID();
   const length = unsaved?.length ?? lastShown?.length ?? 0;
-  const turn = sending = { id };
+  const turn = sending = { id, message: $("message").value, text: "", thinking: "", requestId: crypto.randomUUID() };
   chatError = "";
+  $("message").value = "";
   notify();
   updateComposer();
+  showProgress(turn);
   try {
     // Check for revocation, deletion or a new turn in another tab, including
     // browsers without BroadcastChannel. A slow model need not block notes.
     const current = await transact(db, undefined, state);
     if (turn !== sending) return;
-    const body = chatBody(current, peer, id, length, $("message").value);
-    const reply = unsaved?.reply ?? await request("chat", body, peer);
+    const body = chatBody(current, peer, id, length, turn.message);
+    turn.streaming = !!peer.capabilities?.stream && native && !unsaved;
+    if (attachment && !unsaved) {
+      if (!turn.streaming || (attachment.scope.workspaceId && current.peer.workspaces &&
+        !current.peer.workspaces.includes(attachment.scope.workspaceId))) throw Error("knowledge_changed");
+      body.knowledge = attachment.scope;
+    }
+    updateComposer();
+    const reply = unsaved?.reply ?? (turn.streaming
+      ? await request("chat-stream", body, peer, turn.requestId) : await request("chat", body, peer));
     if (turn !== sending) return;
+    if (turn.stopping) throw Error("cancelled");
+    if (turn.streaming && reply?.type !== "done") throw Error(reply?.error || "stream_interrupted");
+    turn.streaming = false;
     unsaved = { id, length, reply };
+    updateComposer();
     await commit(latest => {
-      saveReply(latest, peer, id, length, body.message, reply?.text);
+      saveReply(latest, peer, id, length, body.message, reply?.text, reply?.sources);
       recordTransport(latest, reply);
     });
     if (turn !== sending) return;
-    unsaved = undefined;
+    unsaved = attachment = undefined;
+    lastThinking = turn.thinking ? { message: state.chats[0].messages.at(-1), text: turn.thinking } : undefined;
     threadId = id;
     $("message").value = "";
   } catch (error) {
     if (turn !== sending) return;
+    $("message").value = turn.message;
     if (error.message !== "storage") unsaved = undefined;
-    if (error.message === "expired") notify(t("expired"), true);
+    if (error.message === "cancelled") {
+      notify(t("stopped"));
+    } else if (error.message === "knowledge_disabled" || error.message === "knowledge_changed") {
+      chatError = t(error.message);
+      try { await knowledge.invalidate(error.message, attachment?.scope.workspaceId); }
+      catch { chatError = t("storage"); }
+    } else if (error.message === "expired") notify(t("expired"), true);
     else if (error.message === "changed" || error.message === "chat_disabled") {
       chatError = t(error.message);
       void refresh();
     } else chatError = t(unsaved ? "replyNotSaved" : error.message);
   } finally {
     if (turn === sending) {
+      turn.live?.remove();
+      if (turn.frame) clearTimeout(turn.frame);
       sending = undefined;
-      if (tab === "chat" || tab === "sync" || !state.peer) render();
+      if (tab !== "library" && tab !== "favorites" || !state.peer) render();
     }
   }
 };
 
 function render() {
+  connection();
   ordered = undefined;
   alignChat();
+  if (attachment?.scope.workspaceId && state.peer?.workspaces && !state.peer.workspaces.includes(attachment.scope.workspaceId))
+    attachment = undefined;
   $("title").textContent = t(tab);
-  for (const button of tabs) button.setAttribute("aria-current", button.dataset.tab === tab ? "page" : "false");
+  for (const button of tabs) {
+    const current = button.dataset.tab === tab || (tab === "favorites" && button.dataset.tab === "library");
+    button.setAttribute("aria-current", current ? "page" : "false");
+  }
   $("sync").hidden = tab !== "sync";
   $("chat").hidden = tab !== "chat";
-  $("shelf").hidden = tab === "sync" || tab === "chat";
+  $("knowledge").hidden = tab !== "knowledge";
+  $("favorite-filter").hidden = $("shelf").hidden = !["library", "favorites"].includes(tab);
+  $("favorite-filter").querySelector("span").textContent = t(tab === "favorites" ? "allNotes" : "favorites");
+  $("kb-refresh").hidden = tab !== "knowledge";
+  knowledge.show(tab === "knowledge");
   if (tab === "sync") renderSync();
   else if (tab === "chat") renderChat();
-  else renderList();
+  else if (!$("shelf").hidden) renderList();
 }
 
 function navigate(next) {
@@ -283,6 +487,7 @@ function navigate(next) {
 }
 
 for (const button of tabs) button.onclick = () => navigate(button.dataset.tab);
+$("favorite-filter").onclick = () => navigate(tab === "favorites" ? "library" : "favorites");
 $("query").oninput = () => { limit = 40; renderList(); };
 $("load-more").onclick = () => { limit += 40; renderList(); };
 $("empty-action").onclick = () => {
@@ -318,6 +523,7 @@ async function refresh() {
     }
     $("reload").hidden = true;
     render();
+    if (firstOpen && state.offline.length) void knowledge.verify();
   } catch {
     $("reload").hidden = false;
     notify(t("storage"), true);
@@ -331,8 +537,13 @@ function done() {
 }
 if (channel) channel.onmessage = refresh;
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") void refresh();
+  if (document.visibilityState === "visible") {
+    void refresh().then(() => {
+      if (state && (state.offline.length || tab === "knowledge")) void knowledge.verify();
+    });
+  }
 });
+window.addEventListener("online", () => { if (state?.offline.length) void knowledge.verify(); });
 window.addEventListener("focus", () => {
   if (!channel && db) void refresh();
 });
@@ -382,7 +593,7 @@ function dirty() {
     || (mode === "pair" && ($("code").value || $("name").value !== t("phone"))));
 }
 window.addEventListener("beforeunload", event => {
-  if (dirty() || $("message").value) { event.preventDefault(); event.returnValue = true; }
+  if (dirty() || $("message").value || sending) { event.preventDefault(); event.returnValue = true; }
 });
 function closeSheet() {
   sheet.close();
@@ -513,7 +724,7 @@ $("scan").onclick = () => perform("scanning", async () => {
   return t("verify");
 });
 
-async function request(action, body, peer) {
+async function request(action, body, peer, requestId) {
   const headers = { "Content-Type": "application/json" };
   if (peer) headers.Authorization = "Bearer " + peer.token;
   const controller = new AbortController();
@@ -522,7 +733,7 @@ async function request(action, body, peer) {
   try {
     if (native) {
       const reply = await window.__TAURI_INTERNALS__.invoke("mobile_request", {
-        action, body, handle: peer?.token ?? null,
+        action, body, handle: peer?.token ?? null, ...(requestId && { requestId }),
       });
       response = { status: reply.status, ok: reply.status === 200 };
       result = reply.data;
@@ -542,13 +753,14 @@ async function request(action, body, peer) {
     if (!peer) throw Error("invalidPair");
     await clearPair(peer);
     if (sheet.open && targetPeer?.token === peer.token) closeSheet();
+    if (action === "knowledge") notify(t("expired"), true);
     throw Error("expired");
   }
   if (!response.ok) {
     const reason = result?.error;
     if (reason === "invalid_invitation") throw Error("invalidInvitation");
     if (reason === "delivery_unknown") {
-      const message = { pair: "pairLost", confirm: "confirmLost", chat: "chatLost", revoke: "revokeLost" }[action];
+      const message = { pair: "pairLost", confirm: "confirmLost", chat: "chatLost", "chat-stream": "chatLost", revoke: "revokeLost" }[action];
       throw Error(message || (body.changes?.length ? "receipt" : "unavailable"));
     }
     if (reason === "unavailable" && native && !body.changes?.length) {
@@ -589,6 +801,7 @@ async function pair() {
       if (current.peer) throw Error("changed");
       current.peer = peer;
       current.chats = [];
+      current.offline = [];
     });
   } catch {
     // The one-time code may have been consumed despite the local failure.

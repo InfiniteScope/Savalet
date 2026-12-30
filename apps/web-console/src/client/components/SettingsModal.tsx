@@ -628,6 +628,7 @@ export function SettingsModal({
     const go = () => selectTab(tab, hit);
     if (tab !== resolvedTab) leavePanel(go);
     else if (hit?.tab === "plugins" && pluginPageFor(hit.id) !== pluginPage) leavePanel(go);
+    else if (hit?.tab === "interop" && hit.id !== interopView) leavePanel(go);
     else if (hit?.tab === "models" && hit.id !== modelSubTab) leavePanel(go, true);
     else go();
   }
@@ -1259,7 +1260,7 @@ export function SettingsModal({
                   onReviewSuggestions();
                 }) } : {})}
                 view={!local && (interopView === "local" || interopView === "mobile") ? "pack" : interopView}
-                onViewChange={setInteropView}
+                onViewChange={view => { if (view !== interopView) leavePanel(() => setInteropView(view)); }}
                 partitions={partitions}
                 mcpEndpoint={mcpEndpoint}
                 briefEndpoint={briefEndpoint}

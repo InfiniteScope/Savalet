@@ -195,7 +195,7 @@ test("phone pairs over pinned HTTPS and confirms after the local WSS relay recon
   controls[0]!.destroy();
   await online(2);
   assert.equal(peer.status().devices[0]?.confirmed, false);
-  assert.deepEqual(await post("confirm", {}, token), { ok: true });
+  assert.deepEqual(await post("confirm", {}, token), { ok: true, capabilities: { stream: true, knowledge: false } });
   assert.equal(peer.status().devices[0]?.confirmed, true);
   assert.equal(peer.status().devices[0]?.transport, "relay");
   assert.equal(service.stats.links, 2);

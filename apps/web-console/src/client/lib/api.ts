@@ -144,16 +144,19 @@ export interface MobilePairingState {
   expiresAt?: number;
   qr?: { size: number; path: string };
   pending?: { id: string; name: string };
+  knowledgeWorkspaces?: { id: string; name: string }[];
   devices: {
     id: string; name: string; access: "read" | "append"; chat: boolean; expiresAt: number;
     confirmed?: boolean; lastSeenAt?: number; transport?: "direct" | "relay";
+    knowledgeIds?: string[];
   }[];
 }
 
 export type MobileSessionAction =
   | { action: "stop" | "refresh" }
   | { action: "deny" | "revoke"; id: string }
-  | ({ action: "approve"; id: string; access: "read" | "append" } &
+  | { action: "knowledge"; id: string; knowledgeIds: string[] }
+  | ({ action: "approve"; id: string; access: "read" | "append"; knowledgeIds?: string[] } &
     ({ chat: true; chatTarget: string } | { chat: false }));
 
 export type MobilePairingAction =

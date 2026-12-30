@@ -12,19 +12,30 @@ async fn mobile_request(
     action: String,
     body: Value,
     handle: Option<String>,
+    request_id: Option<String>,
 ) -> Value {
+    let stream_id = request_id.as_deref().is_some_and(|id| {
+        (1..=96).contains(&id.len())
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    });
     let valid = match action.as_str() {
         "scan" => handle.is_none() && body.as_object().is_some_and(|map| map.is_empty()),
         "pair" => handle.is_none() && body.is_object(),
         "confirm" => handle.is_some() && body.as_object().is_some_and(|map| map.is_empty()),
-        "sync" | "chat" => handle.is_some() && body.is_object(),
+        "sync" | "chat" | "knowledge" => handle.is_some() && body.is_object(),
+        "chat-stream" => stream_id && handle.is_some() && body.is_object(),
+        "cancel" => {
+            stream_id && handle.is_some() && body.as_object().is_some_and(|map| map.is_empty())
+        }
         "revoke" | "forget" => handle.is_some(),
         _ => false,
     };
     if !valid {
         return json!({"status": 400, "data": {"error": "invalid_request"}});
     }
-    let args = json!({"action": action, "body": body, "handle": handle});
+    let args = json!({"action": action, "body": body, "handle": handle, "requestId": request_id});
     app.state::<Peer>()
         .0
         .run_mobile_plugin_async("request", args)

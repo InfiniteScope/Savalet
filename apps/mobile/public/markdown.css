@@ -1,0 +1,56 @@
+.sv-md {
+  min-width: 0;
+  max-width: 100%;
+  line-height: 1.76;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.sv-md :is(h2,h3,h4,h5,h6) {
+  margin: 1.3em 0 .45em;
+  color: inherit;
+  font-weight: 660;
+  font-size: 1em;
+  letter-spacing: -.01em;
+  line-height: 1.45;
+}
+.sv-md h2 { font-size: 1.3em; }
+.sv-md h3 { font-size: 1.14em; }
+.sv-md p, .sv-md li, .sv-md blockquote { white-space: pre-wrap; }
+.sv-md p { color: inherit; font: inherit; margin: .7em 0; }
+.sv-md blockquote {
+  margin: 1em 0;
+  border-inline-start: 3px solid var(--accent);
+  padding: .08em .9em;
+  color: var(--muted);
+}
+.sv-md ul, .sv-md ol { padding-inline-start: 1.45em; margin: .6em 0; }
+.sv-md ul { list-style: disc; }
+.sv-md ol { list-style: decimal; }
+.sv-md li + li { margin-top: .34em; }
+.sv-md li::marker { color: var(--accent); font-weight: 600; }
+.sv-md hr { border: 0; border-top: 1px solid var(--line); margin: 1.2em 0; }
+.sv-md code { background: var(--wash); padding: .12em .32em; border-radius: .3em; font: .89em/1.56 ui-monospace, Consolas, monospace; }
+.sv-md .md-code, .sv-md .md-scroll {
+  min-width: 0; max-width: 100%; overflow: hidden; margin: 1em 0;
+  border: 1px solid var(--line); border-radius: 12px; background: var(--surface);
+}
+.sv-md .md-scroll, .sv-md pre { overflow-x: auto; overscroll-behavior-inline: contain; }
+.sv-md pre { padding: .9em 1em; margin: 0; white-space: pre; line-height: 1.55; tab-size: 2; }
+.sv-md pre code { background: none; padding: 0; }
+.sv-md .md-toolbar { display:flex; align-items:center; justify-content:space-between; background:var(--wash); font-size: .82em; font-weight:550; color:var(--muted); padding-inline-start:1.15em; }
+.sv-md button.md-copy, .sv-md button.md-link {
+  font: inherit; border: 0; border-radius: 0; box-shadow: none; background: none; color:var(--accent); min-width: 0; width: auto; padding: 0; min-height: 0;
+}
+.sv-md button.md-copy { padding: .68em 1em; }
+.sv-md button.md-link { display:inline; text-decoration:underline; text-underline-offset:.2em; white-space: normal; text-align: start; overflow-wrap:anywhere; }
+.sv-md table { border-spacing: 0; width:100%; border-collapse:collapse; font-size:.91em; }
+.sv-md th { background:var(--wash); font-weight:600; }
+.sv-md :is(th,td) { min-width:6em; padding:.6em .85em; border-bottom:1px solid var(--line); vertical-align:top; text-align:left; }
+.sv-md tbody tr:last-child td { border-bottom:0; }
+.sv-md .md-center { text-align:center; }
+.sv-md .md-right { text-align:right; }
+.sv-md > :first-child { margin-top:0; }
+.sv-md > :last-child { margin-bottom:0; }
+.md-clipboard { position:fixed; left:-9999px; width:1px; height:1px; opacity:0; }

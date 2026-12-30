@@ -16,7 +16,8 @@ import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.Semaphore
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -74,6 +75,7 @@ private class Vault(context: Context) {
             return false
         }
         check(prefs.edit().clear().commit())
+        phonePath.forget(handle)
         // A temporarily inaccessible key by itself cannot recover the deleted record.
         try { store.deleteEntry(KEY_ALIAS) } catch (_: Exception) { /* no ciphertext remains */ }
         return true
@@ -93,13 +95,22 @@ class PeerPlugin(activity: Activity) : Plugin(activity) {
     // Recreating an Activity must not allow a late response to overwrite a
     // newer pairing. No thread is created until the user asks to synchronise.
     companion object {
-        private val io = Executors.newSingleThreadExecutor()
-        private val busy = AtomicBoolean()
+        private val io = Executors.newCachedThreadPool()
+        private val vaultLock = Any()
+        private val mutations = Semaphore(1)
+        private val reads = Semaphore(2)
+        private val active = AtomicReference<Pair<MainActivity, PeerStream>?>()
+
+        internal fun detach(host: MainActivity) {
+            active.get()?.takeIf { it.first === host }?.second?.cancel()
+        }
     }
 
     @Command
     fun request(invoke: Invoke) {
-        if (invoke.getArgs().optString("action") == "scan") {
+        val input = invoke.getArgs()
+        val action = input.optString("action")
+        if (action == "scan") {
             host.runOnUiThread {
                 host.scanner.start { invitation, reason ->
                     invoke.resolve(when {
@@ -113,43 +124,63 @@ class PeerPlugin(activity: Activity) : Plugin(activity) {
             }
             return
         }
-        if (!busy.compareAndSet(false, true)) {
-            invoke.resolve(error(409, "pair_busy"))
+        val handle = input.optString("handle")
+        val id = input.optString("requestId")
+        if (action == "cancel") {
+            active.get()?.second?.takeIf { it.matches(handle, id) }?.cancel()
+            invoke.resolve(result(200, JSONObject().put("ok", true)))
             return
         }
+        // The relay allows four independent requests. Keep one slot free for
+        // chat even while a knowledge page and a permission check are loading.
+        val lane = when (action) {
+            "knowledge" -> reads
+            "chat-stream" -> null
+            else -> mutations
+        }
+        val session = if (lane == null) host to PeerStream(handle, id, host::sendFrame) else null
+        if (session != null && !active.compareAndSet(null, session) || lane != null && !lane.tryAcquire()) {
+            invoke.resolve(if (lane == mutations) error(409, "pair_busy") else error(429, "busy"))
+            return
+        }
+        val stream = session?.second
         io.execute {
             val reply = try {
-                dispatch(invoke.getArgs())
+                dispatch(input, stream)
+            } catch (_: StreamCancelled) {
+                error(499, "cancelled")
             } catch (_: IllegalArgumentException) {
                 error(400, "invalid_request")
             } catch (_: DeliveryUnknown) {
-                error(504, "delivery_unknown")
+                error(504, if (stream == null) "delivery_unknown" else "stream_interrupted")
             } catch (_: RelayUnavailable) {
                 error(503, "relay_unavailable")
             } catch (cause: Exception) {
                 if (certificateFailure(cause)) error(495, "certificate_mismatch")
                 else error(503, "unavailable")
             } finally {
-                busy.set(false)
+                lane?.release()
+                if (session != null) active.compareAndSet(session, null)
             }
-            invoke.resolve(reply)
+            invoke.resolve(if (stream?.cancelled?.get() == true) error(499, "cancelled") else reply)
         }
     }
 
-    private fun dispatch(input: JSONObject): JSObject {
+    private fun dispatch(input: JSONObject, stream: PeerStream?): JSObject {
         val action = input.getString("action")
         val body = input.getJSONObject("body")
-        require(action in setOf("pair", "confirm", "sync", "chat", "forget", "revoke"))
+        require(action in setOf("pair", "confirm", "sync", "chat", "chat-stream", "knowledge", "forget", "revoke"))
         val pairing = action == "pair"
         val handle = if (pairing) null else input.getString("handle").also { require(tokenFormat.matches(it)) }
         val target = if (handle == null) body else try {
             if (action == "forget") {
-                if (!vault.forget(handle)) return error(409, "changed")
+                if (!synchronized(vaultLock) { vault.forget(handle) }) return error(409, "changed")
+                active.get()?.second?.cancel()
                 return result(200, JSONObject().put("ok", true))
             }
             // Only a verified peer can report revocation. Key loss, a locked
             // store or a local I/O failure must preserve offline notes.
-            val stored = vault.load() ?: return error(503, "vault_unavailable")
+            val stored = synchronized(vaultLock) { vault.load() } ?: return error(503, "vault_unavailable")
             if (stored.getString("handle") != handle) return error(409, "changed")
             stored
         } catch (_: Exception) {
@@ -172,7 +203,7 @@ class PeerPlugin(activity: Activity) : Plugin(activity) {
                 require(invitationCode.matches(code) && name.length in 1..64)
                 JSONObject().put("code", code).put("deviceName", name)
             }
-            "chat" -> body
+            "chat", "chat-stream", "knowledge" -> body
             "sync" -> {
                 if (target.getString("access") == "read" && body.getJSONArray("changes").length() != 0)
                     return error(403, "read_only")
@@ -181,40 +212,53 @@ class PeerPlugin(activity: Activity) : Plugin(activity) {
             else -> JSONObject()
         }
         val token = if (pairing) null else target.getString("token")
-        val response = post(route, action, token, payload.toString().toByteArray())
+        val localHandle = handle ?: Base64.encodeToString(ByteArray(32).also { SecureRandom().nextBytes(it) }, ENCODING)
+        val response = post(route, localHandle, action, token, payload.toString().toByteArray(), stream)
         val status = response.status
         val data = try { JSONObject(response.text) } catch (_: Exception) { throw DeliveryUnknown() }
-        fun success(value: JSONObject) = result(200, value.put("transport", response.transport))
-        if (status != 200) {
-            if (handle != null && status == 401) vault.forget(handle)
-            return error(status, data.optString("error").takeIf { it.matches(Regex("[a-z_]{1,48}")) } ?: "unavailable")
+        fun success(value: JSONObject): JSObject {
+            if (pairing || action == "confirm") {
+                data.optJSONObject("capabilities")?.let { caps ->
+                    value.put("capabilities", JSONObject().put("stream", caps.opt("stream") == true)
+                        .put("knowledge", caps.opt("knowledge") == true))
+                }
+            }
+            return result(200, value.put("transport", response.transport))
+        }
+        if (status != 200 || (stream != null && data.optString("type") == "error")) {
+            if (handle != null && status == 401) synchronized(vaultLock) { vault.forget(handle) }
+            return error(if (status == 200) 502 else status,
+                data.optString("error").takeIf { it.matches(Regex("[a-z_]{1,48}")) } ?: "unavailable")
         }
         if (handle == null) {
             val bearer = data.getString("token")
             val access = data.getString("access")
             check(bearer.matches(tokenFormat) && access in setOf("read", "append"))
             check(data.getString("scope") == "mobile-demo")
-            val newHandle = Base64.encodeToString(ByteArray(32).also { SecureRandom().nextBytes(it) }, ENCODING)
             val public = JSONObject().put("deviceId", data.getString("deviceId"))
                 .put("libraryId", data.getString("libraryId")).put("scope", "mobile-demo")
-                .put("access", access).put("token", newHandle)
+                .put("access", access).put("token", localHandle)
             if (data.optBoolean("confirmRequired")) public.put("confirmRequired", true)
             if (data.has("chat")) public.put("chat", data.optBoolean("chat"))
             if (data.optBoolean("chat")) public.put("chatTarget", data.optString("chatTarget"))
             try {
-                vault.save(JSONObject().put("handle", newHandle).put("token", bearer)
+                val record = JSONObject().put("handle", localHandle).put("token", bearer)
                     .put("origin", origin).put("pin", pin).put("access", access)
                     .put("origins", JSONArray(origins))
-                    .put("relayId", route.relayId).put("relayHost", route.relayHost))
+                    .put("relayId", route.relayId).put("relayHost", route.relayHost)
+                synchronized(vaultLock) { vault.save(record) }
+                active.get()?.second?.cancel()
             } catch (_: Exception) {
                 return error(507, "vault_save_failed")
             }
             return success(public)
         }
-        if (action == "chat") return success(data)
+        if (action in setOf("chat", "chat-stream", "knowledge")) return success(data)
         if (action == "confirm" || action == "revoke") {
             check(data.getBoolean("ok"))
-            if (action == "revoke") vault.forget(handle)
+            if (action == "revoke" && synchronized(vaultLock) { vault.forget(handle) }) {
+                active.get()?.second?.cancel()
+            }
             return success(JSONObject().put("ok", true))
         }
         return success(JSONObject().put("cursor", data.getLong("cursor"))

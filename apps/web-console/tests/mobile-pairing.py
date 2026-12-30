@@ -7,6 +7,7 @@ import ssl
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from http.client import HTTPSConnection
 from pathlib import Path
 
@@ -15,9 +16,33 @@ from playwright.sync_api import expect, sync_playwright
 isolated_server = runpy.run_path(str(Path(__file__).with_name("interaction-smoke.py")))["isolated_server"]
 
 
+@contextmanager
+def knowledge_fixture():
+    with tempfile.TemporaryDirectory(prefix="savalet-ui-") as home:
+        folders, files, evidence = [], [], []
+        for name in ["Studio", "Archive"]:
+            path = Path(home, name)
+            path.mkdir()
+            workspace = "ws_" + name.lower()
+            visibility = "ws:" + name.lower()
+            doc = "d_" + name.lower()
+            version = "1" * 64
+            folders.append(dict(id=workspace, visibility=visibility, name=name, path=str(path), allow_owner_write=False))
+            files.append(dict(workspace_id=workspace, visibility=visibility, rel_path="sample.md", doc_id=doc,
+                              mime="text/markdown", file_id="f_" + doc, content_hash=version, size_bytes=256,
+                              processing_depth="deep-index", index_state="indexed", indexed_at=None, source_updated_at=None))
+            evidence.append(dict(evidence_id="ev_" + doc, doc_id=doc, source_id=workspace, source_type="note",
+                                 title="sample.md", text=name + " sample", content_version=version, visibility=visibility,
+                                 locator=dict(workspace_id=workspace, path="sample.md", start_line=1, end_line=1)))
+        fixture = dict(workspaces=folders, ipc=dict(files=files, evidences=evidence))
+        Path(home, "atlas-fixture.json").write_text(json.dumps(fixture), encoding="utf8")
+        with isolated_server(home) as origin:
+            yield origin
+
+
 def check_loopback(browser):
     """Real desktop owner and HTTPS service. Replace only the network picker and clipboard."""
-    with tempfile.TemporaryDirectory(prefix="savalet-ui-") as home, isolated_server(home) as origin, \
+    with knowledge_fixture() as origin, \
             browser.new_context(viewport={"width": 1360, "height": 900}, service_workers="block") as ctx:
         path = origin + "/api/admin/mobile-pairing"
         errors = []
@@ -89,6 +114,14 @@ def check_loopback(browser):
             request = executor.submit(peer, "pair", dict(code=code, deviceName="Test phone"))
             expect(panel).to_contain_text("Test phone")
             panel.get_by_role("checkbox").first.check()
+            library = panel.locator(".sv-phone-library")
+            expect(library.locator("summary")).to_contain_text("Off")
+            library.locator("summary").press("Enter")
+            studio = library.get_by_role("checkbox", name="Studio")
+            archive = library.get_by_role("checkbox", name="Archive")
+            expect(studio).not_to_be_checked()
+            expect(archive).not_to_be_checked()
+            studio.check()
             button("Approve pairing").click()
             status, grant = request.result()
             assert status == 200 and grant["access"] == "append" and not grant["chat"]
@@ -98,7 +131,23 @@ def check_loopback(browser):
         assert peer("sync", dict(cursor=0, changes=[note]), token)[0] == 200
         expect(panel).to_contain_text("Confirmed by phone")
         expect(panel).to_contain_text("Last contact")
-        panel.locator("summary").click()
+        expect(library.locator("summary")).to_contain_text("1 selected")
+        status, scope = peer("knowledge", dict(op="list"), token)
+        assert status == 200 and [ws["name"] for ws in scope["workspaces"]] == ["Studio"], scope
+        handle = scope["workspaces"][0]["id"]
+        read = dict(op="read", workspaceId=handle, docId="d_studio")
+        assert peer("knowledge", read, token)[1]["text"] == "Studio sample"
+        library.locator("summary").click()
+        expect(studio).to_be_checked()
+        expect(archive).not_to_be_checked()
+        button("Clear selection").click()
+        expect(library).to_contain_text("Unsaved")
+        assert peer("knowledge", read, token)[0] == 200
+        button("Save access").click()
+        expect(library).to_contain_text("Access saved")
+        assert peer("knowledge", read, token)[0] == 403
+        assert peer("sync", dict(cursor=0, changes=[]), token)[0] == 200
+        panel.locator("details.sv-phone-device > summary").click()
         expect(panel.locator("article")).to_contain_text(note["text"])
         for action in ["Revoke", "Stop sharing"]:
             button(action).click()
@@ -108,7 +157,7 @@ def check_loopback(browser):
                 assert peer("sync", dict(cursor=0, changes=[]), token)[0] == 401
         expect(button("Start sharing")).to_be_visible()
         assert not errors, errors
-        print("PASS loopback pairing, note, revoke, stop", flush=True)
+        print("PASS loopback pairing, scoped library, read, clear access, note, revoke, stop", flush=True)
 
 
 def check(browser, lang, theme, width):
@@ -271,7 +320,9 @@ def check(browser, lang, theme, width):
         show()
         phone_tab.click()
         expect(qr).to_be_visible()
-        state.update(pending=dict(id="first", name="Example phone A"))
+        folders = [dict(id=str(i), name="Book " + str(i)) for i in range(8)]
+        folders.append(dict(id="long", name="A" * 160))
+        state.update(pending=dict(id="first", name="Example phone A"), knowledgeWorkspaces=folders)
         deny = button("拒绝", "Deny")
         expect(deny).to_be_visible()
         expect(qr).to_have_count(0)
@@ -298,8 +349,18 @@ def check(browser, lang, theme, width):
         expect(panel).to_contain_text("Example phone C")
         append.check()
         chat.check()
-        send(approve, dict(action="approve", id="third", access="append", chat=True, chatTarget=target))
-        state["devices"] = [dict(**state.pop("pending"), expiresAt=expires, access="append", chat=True)]
+        library = panel.locator(".sv-phone-library")
+        library.locator("summary").click()
+        verify()
+        query = library.get_by_role("searchbox")
+        query.fill("not found")
+        expect(library).to_contain_text(t("没有匹配", "No matching"))
+        query.fill("Book 1")
+        book = library.get_by_role("checkbox", name="Book 1")
+        book.press("Space")
+        expect(library).to_contain_text(t("所选模型", "selected chat model"))
+        send(approve, dict(action="approve", id="third", access="append", chat=True, chatTarget=target, knowledgeIds=["1"]))
+        state["devices"] = [dict(**state.pop("pending"), expiresAt=expires, access="append", chat=True, knowledgeIds=["1"])]
         state.pop("invitation")
         state.pop("qr")
         ack()
@@ -310,7 +371,32 @@ def check(browser, lang, theme, width):
         expect(panel).to_contain_text(t("手机已确认", "Confirmed by phone"))
         expect(panel).to_contain_text(t("上次通信", "Last contact"))
         assert not note_reads
-        panel.locator("summary").click()
+        library.locator("summary").click()
+        expect(book).to_be_checked()
+        book.uncheck()
+        page.locator(".v2-interop-mode-card").nth(1).click()
+        expect(dialog).to_contain_text(t("未保存", "unsaved changes"))
+        page.keyboard.press("Escape")
+        expect(dialog).to_have_count(0)
+        expect(book).not_to_be_checked()
+        button("取消", "Cancel").click()
+        expect(book).to_be_checked()
+        book.uncheck()
+        save = button("保存授权", "Save access")
+        send(save, dict(action="knowledge", id="third", knowledgeIds=[]))
+        expect(save).to_be_disabled()
+        ack("MOBILE_KNOWLEDGE_CHANGED")
+        expect(panel.get_by_role("alert")).to_contain_text(t("目录范围已变化", "folder selection changed"))
+        button("重新获取状态", "Reload status").click()
+        library.locator("summary").click()
+        expect(book).to_be_checked()
+        book.uncheck()
+        send(save, dict(action="knowledge", id="third", knowledgeIds=[]))
+        state["devices"][0].update(knowledgeIds=[])
+        ack()
+        expect(library).to_contain_text(t("已保存本次共享授权", "Access saved"))
+        expect(library.locator("summary")).to_contain_text(t("关闭", "Off"))
+        panel.locator("details.sv-phone-device > summary").click()
         expect(panel.locator("article")).to_contain_text(notes[0]["text"])
         expect(panel.locator("article img")).to_have_count(0)
         button("复制笔记", "Copy note").click()

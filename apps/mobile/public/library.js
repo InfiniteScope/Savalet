@@ -4,6 +4,8 @@ export const PAGE_SIZE = 20;
 export const MAX_TEXT = 8192;
 export const MAX_MESSAGE = 4000;
 export const DEFAULT_RELAY = "savalet.infinitescope.site";
+export const MAX_OFFLINE_DOCUMENT = 1024 * 1024;
+export const MAX_OFFLINE_TOTAL = 12 * MAX_OFFLINE_DOCUMENT;
 const validId = value => typeof value === "string" && /^[\w-]{1,80}$/.test(value);
 
 export function noteFrom(text) {
@@ -30,8 +32,13 @@ export function paired(result, deviceName) {
   const chat = result.chat === true && typeof target === "string" && target.trim().length > 0
     && target.length <= 512 && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(target);
   return { libraryId: result.libraryId, deviceId: result.deviceId, token: result.token, deviceName,
+    capabilities: capabilities(result.capabilities),
     confirmRequired: result.confirmRequired === true, transport: result.transport,
     access: result.access ?? "append", cursor: 0, chat, chatTarget: chat ? target.trim() : "" };
+}
+
+function capabilities(value) {
+  return { stream: value?.stream === true, knowledge: value?.knowledge === true };
 }
 
 export function confirmPeer(state, expected, result) {
@@ -39,6 +46,7 @@ export function confirmPeer(state, expected, result) {
     || state.peer.libraryId !== expected.libraryId) throw Error("changed");
   if (result?.ok !== true) throw Error("protocol");
   state.peer = { ...state.peer, confirmRequired: false };
+  if (result.capabilities) state.peer.capabilities = capabilities(result.capabilities);
   recordTransport(state, result);
 }
 
@@ -70,11 +78,15 @@ export function chatBody(state, expected, id, length, text) {
   return { message, history };
 }
 
-export function saveReply(state, expected, id, length, message, reply) {
+export function saveReply(state, expected, id, length, message, reply, sources) {
   const thread = chatThread(state, expected, id, length);
   if (typeof reply !== "string" || !reply.trim()) throw Error("protocol");
-  const messages = [...(thread?.messages ?? []), { role: "user", content: message },
-    { role: "assistant", content: reply.trim() }];
+  const assistant = { role: "assistant", content: reply.trim() };
+  // Only keep a source locator, never evidence excerpts, generated reasoning or raw provider frames.
+  if (Array.isArray(sources) && sources.length) assistant.sources = sources.filter(validDocument)
+    .filter(item => !state.peer.workspaces || state.peer.workspaces.includes(item.workspaceId))
+    .map(item => item.partial === true ? { ...documentMeta(item), partial: true } : documentMeta(item));
+  const messages = [...(thread?.messages ?? []), { role: "user", content: message }, assistant];
   const next = { id, deviceId: expected.deviceId, libraryId: expected.libraryId, target: expected.chatTarget, messages };
   state.chats = [next, ...state.chats.filter(item => item.id !== id)];
 }
@@ -137,6 +149,75 @@ export function forget(state) {
   for (const [id, note] of state.notes) if (!note.local) state.notes.delete(id);
   state.peer = null;
   state.chats = [];
+  state.offline = [];
+}
+
+export const docKey = item => JSON.stringify([item.workspaceId, item.docId]);
+export function validDocument(item) {
+  return item && [item.workspaceId, item.docId, item.title, item.version].every(value =>
+    typeof value === "string" && !!value && value.length <= 4096) &&
+    typeof item.path === "string" && typeof item.readable === "boolean";
+}
+function documentMeta({ workspaceId, docId, title, path, version, readable }) {
+  return { workspaceId, docId, title, path, version, readable };
+}
+
+export function checkGrant(peer, expected, workspaceId) {
+  if (!peer || peer.confirmRequired || peer.token !== expected?.token || peer.deviceId !== expected.deviceId
+    || peer.libraryId !== expected.libraryId) throw Error("changed");
+  if (workspaceId && peer.workspaces && !peer.workspaces.includes(workspaceId)) throw Error("knowledge_changed");
+}
+
+export function authorizeWorkspaces(state, expected, ids) {
+  checkGrant(state.peer, expected);
+  const allowed = new Set(ids);
+  state.peer = { ...state.peer, workspaces: [...allowed] };
+  state.offline = state.offline.filter(item => allowed.has(item.workspaceId));
+  state.chats = state.chats.map(thread => {
+    let changed = false;
+    const messages = thread.messages.map(message => {
+      if (!message.sources?.some(item => !allowed.has(item.workspaceId))) return message;
+      changed = true;
+      return { ...message, sources: message.sources.filter(item => allowed.has(item.workspaceId)) };
+    });
+    return changed ? { ...thread, messages } : thread;
+  });
+}
+
+// Keep only a small directory in memory. Text is read on demand and updated in
+// the same transaction as the directory, so a failed refresh preserves old text.
+export function keepOffline(state, expected, item, text, previousVersion) {
+  if (!validDocument(item) || !item.readable || typeof text !== "string" || !text.trim()) throw Error("protocol");
+  checkGrant(state.peer, expected, item.workspaceId);
+  const key = docKey(item);
+  const bytes = new TextEncoder().encode(text).length;
+  const old = state.offline.find(file => docKey(file) === key);
+  if (old?.version !== previousVersion) throw Error("changed");
+  const rest = state.offline.filter(file => docKey(file) !== key);
+  if (bytes > MAX_OFFLINE_DOCUMENT) throw Error("docLarge");
+  if (rest.reduce((total, file) => total + file.bytes, bytes) > MAX_OFFLINE_TOTAL) throw Error("offlineFull");
+  state.offline = [{ ...documentMeta(item), savedAt: new Date().toISOString(), bytes }, ...rest];
+  state.pendingText = { key, text };
+}
+
+export async function readOffline(db, expected, item) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction("settings");
+    const store = tx.objectStore("settings");
+    const peer = store.get("peer");
+    const index = store.get("offline");
+    const key = docKey(item);
+    const record = store.get("doc:" + key);
+    tx.onabort = () => reject(Error("storage"));
+    tx.oncomplete = () => {
+      try {
+        checkGrant(peer.result, expected, item.workspaceId);
+        if (!index.result?.some(entry => docKey(entry) === key && entry.version === item.version)
+          || typeof record.result !== "string") throw Error("changed");
+        resolve(record.result);
+      } catch (error) { reject(error); }
+    };
+  });
 }
 
 export function prepare(state, expected, ids) {
@@ -175,7 +256,8 @@ export function applyPage(state, expected, sent, page) {
       state.notes.set(id, { id, text, createdAt, libraryId: expected.libraryId });
     }
   }
-  state.peer = { ...expected, cursor: page.cursor, hasMore: page.hasMore, lastSync: new Date().toISOString() };
+  // A grant refresh can finish while a sync page is in flight.
+  state.peer = { ...state.peer, cursor: page.cursor, hasMore: page.hasMore, lastSync: new Date().toISOString() };
   recordTransport(state, page);
 }
 
@@ -209,26 +291,36 @@ export function transact(db, update, cache) {
     tx.onabort = () => reject(Error("storage"));
     peer.onsuccess = () => {
       if (revision.result && revision.result === cache?.revision) {
-        run(cache.notes, cache.chats);
+        run(cache.notes, cache.chats, cache.offline);
       } else {
         const records = notes.getAll();
         const chatIds = settings.get("chatIds");
+        const offline = settings.get("offline");
         const chats = settings.getAll(IDBKeyRange.bound("chat:", "chat;", false, true));
         chats.onsuccess = () => {
           const byId = new Map(chats.result.map(item => [item.id, item]));
           const history = (chatIds.result ?? []).map(id => byId.get(id)).filter(Boolean);
-          run(new Map(records.result.map(note => [note.id, note])), history);
+          run(new Map(records.result.map(note => [note.id, note])), history, offline.result ?? []);
         };
       }
     };
-    function run(previous, chats) {
-      state = { peer: peer.result ?? null, notes: new Map(previous), revision: revision.result, chats };
+    function run(previous, chats, offline) {
+      state = { peer: peer.result ?? null, notes: new Map(previous), revision: revision.result, chats, offline };
       if (!update) return;
       try {
         update(state);
         state.revision = crypto.randomUUID();
         settings.put(state.revision, "revision");
         if (state.peer !== peer.result) settings.put(state.peer, "peer");
+        if (state.offline !== offline) {
+          const kept = new Set(state.offline.map(docKey));
+          for (const item of offline) if (!kept.has(docKey(item))) settings.delete("doc:" + docKey(item));
+          settings.put(state.offline, "offline");
+          if (state.pendingText) {
+            settings.put(state.pendingText.text, "doc:" + state.pendingText.key);
+            delete state.pendingText;
+          }
+        }
         if (state.chats !== chats) {
           // Updating one conversation must not rewrite all previous transcripts.
           const previousById = new Map(chats.map(item => [item.id, item]));

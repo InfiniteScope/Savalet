@@ -3,12 +3,14 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { MobileLibrary } from "./library.ts";
 import type { Access } from "./library.ts";
 import { PeerError } from "./library.ts";
+import { phoneStream, type SendChunk } from "./stream.ts";
 
 const MAX_BODY = 1024 * 1024;
 const assets = new Map([
   ["/index.html", "text/html; charset=utf-8"],
   ["/app.css", "text/css; charset=utf-8"],
-  ...["app", "library", "i18n", "sw"].map(name => [`/${name}.js`, "text/javascript; charset=utf-8"] as const),
+  ["/markdown.css", "text/css; charset=utf-8"],
+  ...["app", "library", "i18n", "sw", "knowledge", "markdown", "markdown-parser"].map(name => [`/${name}.js`, "text/javascript; charset=utf-8"] as const),
   ["/icon.svg", "image/svg+xml"], ["/icon-192.png", "image/png"], ["/icon-512.png", "image/png"],
   ["/manifest.webmanifest", "application/manifest+json"],
 ]);
@@ -38,13 +40,15 @@ async function jsonBody(req: IncomingMessage) {
   }
 }
 
-export type Grant = { access: Access; targetId?: string; chatTarget?: string };
+export type Grant = { access: Access; targetId?: string; chatTarget?: string; knowledgeIds?: string[] };
 export type Approval = (device: string, response: ServerResponse) => Promise<Access | Grant>;
 type DeviceHooks = {
   paired: (id: string, grant: Grant) => void;
   confirmed: (id: string) => void;
   revoked: (id: string) => void;
-  chat: (id: string, body: unknown, response: ServerResponse) => Promise<{ text: string }>;
+  chat: (id: string, body: unknown, response: ServerResponse, send?: SendChunk) => Promise<{ text: string }>;
+  knowledge: (id: string, body: unknown, response: ServerResponse) => Promise<unknown>;
+  capabilities: (id: string) => { stream: boolean; knowledge: boolean };
 };
 
 export function mobileHandler(library: MobileLibrary, origin: () => string, approve?: Approval, hooks?: DeviceHooks) {
@@ -55,6 +59,7 @@ export function mobileHandler(library: MobileLibrary, origin: () => string, appr
     res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
     const url = req.url === "/" ? "/index.html" : req.url ?? "";
+    let stream: ReturnType<typeof phoneStream> | undefined;
     try {
       const expected = new URL(origin());
       // Match the externally configured origin exactly. Never infer it from forwarding headers.
@@ -68,9 +73,10 @@ export function mobileHandler(library: MobileLibrary, origin: () => string, appr
         res.writeHead(200, { "Content-Type": type }).end(data);
         return;
       }
-      const chat = approve && hooks && url === "/api/mobile/chat";
+      const chat = approve && hooks && (url === "/api/mobile/chat" || url === "/api/mobile/chat-stream");
+      const knowledge = approve && hooks && url === "/api/mobile/knowledge";
       const confirm = approve && hooks && url === "/api/mobile/confirm";
-      if (req.method !== "POST" || !(routes.has(url) || chat || confirm)) throw new PeerError(404, "not_found");
+      if (req.method !== "POST" || !(routes.has(url) || chat || confirm || knowledge)) throw new PeerError(404, "not_found");
       if (site !== undefined && site !== "same-origin") throw new PeerError(403, "forbidden");
       const auth = req.headers.authorization;
       if (url !== "/api/mobile/pair") library.authenticate(auth);
@@ -84,15 +90,22 @@ export function mobileHandler(library: MobileLibrary, origin: () => string, appr
         const grant = typeof permission === "string" ? { access: permission } : permission;
         const paired = library.pair(body, grant.access);
         hooks?.paired(paired.deviceId, grant);
-        result = !hooks ? paired : { ...paired, confirmRequired: true, chat: !!grant.targetId, chatTarget: grant.chatTarget };
+        result = !hooks ? paired : { ...paired, confirmRequired: true, chat: !!grant.targetId,
+          chatTarget: grant.chatTarget, capabilities: hooks.capabilities(paired.deviceId) };
       } else if (confirm) {
         if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length)
           throw new PeerError(400, "invalid_request");
+        const id = library.authenticate(auth);
+        hooks.confirmed(id);
+        result = { ok: true, capabilities: hooks.capabilities(id) };
+      } else if (knowledge) {
+        result = await hooks.knowledge(library.authenticate(auth), body, res);
         hooks.confirmed(library.authenticate(auth));
-        result = { ok: true };
       } else if (chat) {
-        result = await hooks.chat(library.authenticate(auth), body, res);
+        if (url.endsWith("-stream")) stream = phoneStream(res);
+        result = await hooks.chat(library.authenticate(auth), body, res, stream?.send);
         hooks.confirmed(library.authenticate(auth));
+        if (stream) return stream.done(result);
       } else if (url === "/api/mobile/sync") {
         result = library.sync(body, auth);
         hooks?.confirmed(library.authenticate(auth));
@@ -103,8 +116,9 @@ export function mobileHandler(library: MobileLibrary, origin: () => string, appr
       }
       res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(result));
     } catch (error) {
-      if (res.destroyed || res.headersSent) return;
+      if (res.destroyed || res.writableEnded) return;
       const failure = error instanceof PeerError ? error : new PeerError(503, "unavailable");
+      if (stream?.fail(failure) || res.headersSent) return;
       if (!req.complete) res.setHeader("Connection", "close");
       res.writeHead(failure.status, { "Content-Type": "application/json" }).end(JSON.stringify({ error: failure.message }));
     }

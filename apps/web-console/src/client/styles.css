@@ -12358,6 +12358,13 @@ select:disabled { opacity: .6; cursor: not-allowed; }
 }
 .sv-phone label { display: flex; align-items: center; gap: 8px; cursor: pointer; }
 .sv-phone input { accent-color: var(--accent-teal); margin: 0; }
+.sv-phone-library, .sv-phone-folders { display: grid; gap: 8px; min-width: 0; }
+.sv-phone-library .sv-phone-block { padding-block-start: 8px; align-items: flex-start; }
+.sv-phone-library .text-input { width: 100%; max-width: 380px; }
+.sv-phone-library summary { color: var(--accent-teal); }
+.sv-phone-folders { max-height: 170px; width: 100%; overflow-y: auto; padding: 4px; }
+.sv-phone-folders input { flex-shrink: 0; }
+.sv-phone bdi { overflow-wrap: anywhere; }
 .sv-phone-qr {
   display: block;
   max-width: 100%;

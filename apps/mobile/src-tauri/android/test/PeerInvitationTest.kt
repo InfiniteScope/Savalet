@@ -111,4 +111,56 @@ class PeerInvitationTest {
         assertEquals(403, tryRoutes(route) { calls++; 403 })
         assertEquals(3, calls)
     }
+
+    @Test fun recentPathsAreScopedAndRepeatedReadsCannotPostponeDirectDiscovery() {
+        var clock = 0L
+        val hint = RouteHint { clock }
+        val direct = Attempt(route.origins[1], false)
+        hint.remember("phone", route, direct)
+        fun first(owner: String = "phone", peer: PeerRoute = route) = tryRoutes(peer, owner, hint) { it }
+        assertEquals(route.origins[1], first().origin)
+        assertEquals(route.origins[0], first("new phone").origin)
+        assertEquals(route.origins[0], first(peer = route.copy(pin = "0".repeat(64))).origin)
+        assertEquals(route.origins[0], first(peer = route.copy(relayId = "y".repeat(24))).origin)
+        clock = 29_000_000_000L
+        hint.remember("phone", route, direct)
+        assertEquals(route.origins[1], first().origin)
+        clock = 30_000_000_000L
+        hint.remember("phone", route, direct)
+        assertEquals(route.origins[0], first().origin)
+        hint.remember("phone", route, direct)
+        hint.forget("phone")
+        assertEquals(route.origins[0], first().origin)
+    }
+
+    @Test fun cellularPagesSkipDeadLanProbesAndFallBackOnlyBeforeHandshake() {
+        val hint = RouteHint()
+        val multi = route.copy(origins = (1..4).map { "https://192.168.1.$it:8787" })
+        var calls = 0
+        fun read() = tryRoutes(multi, "phone", hint) {
+            calls++
+            if (!it.relay) throw IOException("No LAN")
+            hint.remember("phone", multi, it)
+        }
+        read()
+        assertEquals(5, calls)
+        read()
+        assertEquals(6, calls)
+        assertThrows(DeliveryUnknown::class.java) {
+            tryRoutes(multi, "phone", hint) { path ->
+                calls++
+                assertTrue(path.relay)
+                path.sent.set(true)
+                throw IOException("response lost")
+            }
+        }
+        assertEquals(7, calls)
+        val fallback = tryRoutes(multi, "phone", hint) {
+            calls++
+            if (it.relay) throw IOException("No relay")
+            it.origin
+        }
+        assertEquals(multi.origins.first(), fallback)
+        assertEquals(9, calls)
+    }
 }

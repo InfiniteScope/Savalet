@@ -60,10 +60,10 @@ def run(browser, origin, code, command, screenshots):
 
     def photo(page, name):
         if screenshots:
-            page.screenshot(path=TESTS / ("mobile-alpha-" + name + ".png"))
+            page.screenshot(path=TESTS / ("mobile-alpha-" + name + ".png"), animations="disabled")
 
     a = phone("zh-CN", "light", 390)
-    expect(a.locator("#title")).to_have_text("资料")
+    expect(a.locator("#title")).to_have_text("笔记")
     photo(a, "first")
     a.context.set_offline(True)
     a.reload()
@@ -109,10 +109,10 @@ def run(browser, origin, code, command, screenshots):
         throw new DOMException("quota", "QuotaExceededError");
       };
     }""")
-    a.locator('[aria-pressed="true"]').click()
+    a.locator('#notes [aria-pressed="true"]').click()
     expect(a.locator("#notice")).to_contain_text("存储失败")
-    expect(a.locator('[aria-pressed="true"]')).to_have_count(1)
-    a.locator('[aria-pressed="true"]').click()
+    expect(a.locator('#notes [aria-pressed="true"]')).to_have_count(1)
+    a.locator('#notes [aria-pressed="true"]').click()
     expect(a.locator("#notice")).to_have_text("已取消收藏")
     a.tap('[data-tab="sync"]')
     a.tap("#connect")
@@ -275,7 +275,7 @@ def notification_failures(browser, origin, code, command):
             page.tap("#confirm")
             expect(page.locator("#notice")).to_have_text("Saved on this device")
             expect(page.locator("#sheet")).to_be_hidden()
-            page.locator("[aria-pressed=false]").click()
+            page.locator("#notes [aria-pressed=false]").click()
             expect(page.locator("#notice")).to_have_text("Bookmarked on this device")
             page.reload()
             expect(page.locator("#notes li")).to_have_count(1)
@@ -414,6 +414,11 @@ def native_chat(browser, origin, screenshots):
             page.screenshot(path=TESTS / "mobile-alpha-scan.png")
         page.tap("#confirm")
         expect(page.locator("#chat-target")).to_contain_text("Demo · local.test")
+        expect(page.locator("#connection")).to_have_text("已配对")
+        page.tap('[data-tab="knowledge"]')
+        expect(page.locator("#kb-help")).to_contain_text("更新电脑端")
+        assert not page.evaluate("calls.some(c=>c.action==='knowledge')")
+        page.tap('[data-tab="chat"]')
         expect(page.locator("#chat-send")).to_be_disabled()
         page.fill("#message", "x" * 4001)
         expect(page.locator("#chat-status")).to_contain_text("4000")
@@ -592,6 +597,7 @@ def native_routes(browser, origin, screenshots):
         expect(page.locator("#notice")).to_contain_text("未收到确认回执")
         expect(page.locator("#paired")).to_be_hidden()
         expect(page.locator("#pair-status")).to_have_text("等待确认配对")
+        expect(page.locator("#connection")).to_have_text("等待确认配对")
         assert page.evaluate("calls.at(-2).body") == {
             "origin": hosts[0], "origins": hosts, "deviceName": "我的手机", "pin": pin, "code": code,
             "relayId": relay, "relayHost": "tunnel.example.org.test"}
@@ -638,6 +644,180 @@ def native_routes(browser, origin, screenshots):
         context.close()
 
 
+def native_library(browser, origin, screenshots):
+    """The browser runs production scripts. Only the Android invoke/event boundary is simulated."""
+    context = browser.new_context(locale="en-US", viewport={"width": 320, "height": 690},
+                                  is_mobile=True, has_touch=True, color_scheme="dark")
+    errors = []
+    try:
+        context.add_init_script(r"""
+        window.calls = [];
+        const article = {workspaceId:"space", docId:"paper", title:"Listening to a quiet room",
+          path:"Research/Acoustics/Listening.md", readable:true, version:"v1"};
+        window.__TAURI_INTERNALS__ = {invoke: async (_, args) => {
+          const {action, body, requestId} = args;
+          const ok = data => ({status:200, data});
+          const error = (status, error) => ({status, data:{error}});
+          calls.push(args);
+          if (action === "pair") return ok({token:"x".repeat(43), libraryId:"demo", deviceId:"phone",
+            scope:"mobile-demo", access:"read", chat:true, chatTarget:"Test model", confirmRequired:true});
+          if (action === "confirm") return ok({ok:true, capabilities:{stream:true, knowledge:false}});
+          if (action === "knowledge") {
+            if (window.denied) return error(403, "knowledge_disabled");
+            if (window.unreachable) return error(503, "unavailable");
+            if (body.op === "list") return ok({workspaces:[{id:"space",name:"Acoustics"}]});
+            if (body.op === "files") return body.cursor
+              ? ok({items:[{...article,docId:"indexing",title:"Exhibit",readable:false}]})
+              : ok({items:[article], next:"page2"});
+            if (body.op === "search") return ok({items:[{...article,excerpt:"Soft surfaces absorb sound."}]});
+            if (body.op === "read") {
+              if (body.ifVersion && !window.bump) return ok({unchanged:true});
+              if (window.bump && body.cursor) return error(409, "document_changed");
+              return ok({item:window.bump ? {...article,version:"v2"} : article,
+                text:body.cursor ? "\n\n> Give listeners a pause." : "# Acoustics\n\n**First** paragraph.",
+                next:body.cursor ? null : "p2"});
+            }
+          }
+          if (action === "chat-stream") {
+            const frame = (type, text, id=requestId) => ({channel:"savalet:mobile-stream",
+              detail:{requestId:id,event:{type,text}}});
+            const post = frame => window.dispatchEvent(new MessageEvent("message",{data:JSON.stringify(frame)}));
+            post(frame("text","Wrong request","another"));
+            post(frame("thinking","Reading the passage."));
+            window.dispatchEvent(new CustomEvent("savalet:mobile-stream",{
+              detail:frame("text","# Quiet rooms\n\n**Sound** travels.").detail}));
+            return new Promise(resolve=>{
+              window.complete = () => resolve(ok({type:"done", sources:[{...article,partial:true,excerpt:"Private note"}],
+                text:"# Quiet rooms\n\n**Sound** travels.\n\n| Space | dB |\n| --- | --- |\n| Library | 40 |\n\n" +
+                  "> Try a rug.\n\n- Windows\n- Floor\n\n~~~js\nconst text = '<script>42</script>';\n~~~\n\n" +
+                  "[Reference](https://example.org) <img src=x>"}));
+              window.stopStream = () => resolve(error(499,"cancelled"));
+            });
+          }
+          if (action === "cancel") { window.stopStream(); return ok({ok:true}); }
+          throw Error("unexpected call");
+        }};""")
+        page = context.new_page()
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.set_default_timeout(5000)
+        page.goto(origin)
+        page.tap('[data-tab="knowledge"]')
+        page.tap("#kb-connect")
+        page.fill("#code", "https://127.0.0.1:8789|" + "a"*64 + "|" + "b"*24)
+        page.evaluate("window.denied=true")
+        page.tap("#confirm")
+        expect(page.locator("#kb-status")).to_contain_text("Library access is off")
+        expect(page.locator("#connection")).to_have_text("Paired")
+        page.evaluate("window.denied=false")
+        page.tap("#kb-refresh")
+        expect(page.locator("#kb-items")).to_contain_text("Acoustics")
+        page.tap(".file-row")
+        expect(page.locator("#kb-more")).to_be_visible()
+        page.tap("#kb-more")
+        expect(page.locator(".file-row")).to_have_count(2)
+        page.locator(".file-row").last.tap()
+        expect(page.locator("#doc-save")).to_be_disabled()
+        page.keyboard.press("Escape")
+        page.fill("#kb-query", "absorb")
+        page.keyboard.press("Enter")
+        expect(page.locator(".excerpt")).to_contain_text("Soft surfaces")
+        assert page.evaluate("calls.at(-1).body") == {"op": "search", "q": "absorb", "workspaceId": "space"}
+        check_layout(page)
+        if screenshots:
+            page.screenshot(path=TESTS / "mobile-alpha-search.png", animations="disabled")
+        page.tap(".file-row")
+        expect(page.locator("#doc-content strong")).to_have_text("First")
+        page.tap("#doc-more")
+        expect(page.locator("#doc-content blockquote")).to_contain_text("listeners")
+        page.tap("#doc-save")
+        expect(page.locator("#doc-status")).to_have_text("Saved offline")
+        assert page.evaluate("calls.at(-1).body.download") is True
+        page.tap("#doc-save")
+        expect(page.locator("#doc-status")).to_have_text("Already up to date")
+        assert page.evaluate("calls.at(-1).body.ifVersion") == "v1"
+        page.evaluate("window.bump=true")
+        page.tap("#doc-save")
+        expect(page.locator("#doc-status")).to_contain_text("file changed")
+        check_layout(page)
+        assert page.evaluate("doc.scrollWidth <= innerWidth")
+        if screenshots:
+            page.screenshot(path=TESTS / "mobile-alpha-reader.png", animations="disabled")
+        page.reload()
+        page.evaluate("window.unreachable=true")
+        context.set_offline(True)
+        page.tap('[data-tab="knowledge"]')
+        expect(page.locator("#connection")).to_have_text("Offline")
+        page.tap("#kb-local")
+        page.tap(".file-row")
+        expect(page.locator("#doc-content blockquote")).to_contain_text("listeners")
+        assert not page.evaluate("calls.some(c=>c.body.op==='read')")
+        page.evaluate("window.unreachable=false")
+        context.set_offline(False)
+        page.tap("#doc-ask")
+        expect(page.locator("#chat-source")).to_contain_text("Listening")
+        page.fill("#message", "What is the main point?")
+        page.tap("#chat-send")
+        expect(page.locator(".live strong")).to_have_text("Sound")
+        expect(page.locator(".live")).not_to_contain_text("Wrong request")
+        expect(page.locator(".thinking div")).to_be_visible()
+        assert page.evaluate("calls.find(c=>c.action==='chat-stream').body.knowledge") == {
+            "docId": "paper", "workspaceId": "space", "version": "v1"}
+        page.set_viewport_size({"width": 320, "height": 382})
+        expect(page.locator("#chat-stop")).to_be_in_viewport()
+        check_layout(page)
+        page.set_viewport_size({"width": 390, "height": 815})
+        if screenshots:
+            page.screenshot(path=TESTS / "mobile-alpha-stream.png", animations="disabled")
+        page.tap(".live summary")
+        page.evaluate("""() => window.dispatchEvent(new CustomEvent("savalet:mobile-stream", {
+            detail:{requestId:calls.find(c=>c.action==="chat-stream").requestId,
+              event:{type:"thinking",text:" More context."}}}))""")
+        expect(page.locator(".thinking div")).to_contain_text("More context.")
+        expect(page.locator(".thinking div")).to_be_hidden()
+        page.evaluate("window.complete()")
+        expect(page.locator(".assistant table")).to_contain_text("Library")
+        expect(page.locator(".assistant .thinking div")).to_be_hidden()
+        expect(page.locator(".assistant li")).to_have_count(2)
+        expect(page.locator(".assistant blockquote")).to_contain_text("rug")
+        expect(page.locator(".assistant button.md-link")).to_contain_text("Reference")
+        expect(page.locator(".assistant pre code")).to_contain_text("<script>42</script>")
+        expect(page.locator(".assistant script, .assistant img, .assistant a")).to_have_count(0)
+        expect(page.locator(".sources")).to_contain_text("Excerpt")
+        expect(page.locator("#chat-source")).to_be_hidden()
+        page.emulate_media(color_scheme="light")
+        if screenshots:
+            page.screenshot(path=TESTS / "mobile-alpha-markdown.png", animations="disabled")
+        page.tap(".sources button")
+        expect(page.locator("#doc-content strong")).to_have_text("First")
+        page.tap("#doc-close")
+        page.fill("#message", "Stop this message")
+        page.tap("#chat-send")
+        expect(page.locator(".live strong")).to_have_text("Sound")
+        page.tap("#chat-stop")
+        expect(page.locator("#message")).to_have_value("Stop this message")
+        expect(page.locator(".assistant")).to_have_count(1)
+        args = page.evaluate("calls.filter(c=>c.action==='chat-stream'||c.action==='cancel').slice(-2)")
+        assert args[0]["requestId"] == args[1]["requestId"]
+        assert "knowledge" not in args[0]["body"] and "sources" not in str(args[0]["body"]["history"])
+        page.fill("#message", "")
+        page.reload()
+        page.tap('[data-tab="chat"]')
+        expect(page.locator(".assistant table")).to_be_visible()
+        expect(page.locator(".thinking")).to_have_count(0)
+        page.tap('[data-tab="knowledge"]')
+        expect(page.locator("#kb-local")).to_contain_text("1")
+        page.evaluate("window.denied=true")
+        page.tap("#kb-refresh")
+        expect(page.locator("#kb-local")).to_contain_text("0")
+        page.tap('[data-tab="chat"]')
+        expect(page.locator(".sources")).to_have_count(0)
+        assert not errors, errors
+        print("Passed: simulated native library grants, search, reading, offline paging and rollback, "
+              "live Markdown and reasoning, cancellation, scoped sources and grant removal.")
+    finally:
+        context.close()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--channel", default="msedge")
@@ -658,5 +838,6 @@ if __name__ == "__main__":
                     native_failures(engine, isolated[0])
                     native_chat(engine, isolated[0], flags.screenshots)
                     native_routes(engine, isolated[0], flags.screenshots)
+                    native_library(engine, isolated[0], flags.screenshots)
             finally:
                 engine.close()

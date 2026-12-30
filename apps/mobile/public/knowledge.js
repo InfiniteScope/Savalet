@@ -1,0 +1,394 @@
+import { t, locale } from "./i18n.js";
+import { renderMarkdown } from "./markdown.js";
+import { authorizeWorkspaces, checkGrant, docKey, keepOffline, matches, MAX_OFFLINE_DOCUMENT,
+  recordTransport, validDocument } from "./library.js";
+
+const $ = id => document.getElementById(id);
+const when = new Intl.DateTimeFormat(locale, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+const kb = bytes => Math.ceil(bytes / 1024);
+const locationOf = ({ workspaceId, docId }) => ({ workspaceId, docId });
+const validCursor = next => next == null || typeof next === "string";
+const accessIssue = code => code === "knowledge_disabled" || code === "knowledge_changed";
+
+export function knowledgePanel({ state, native, request, commit, getText, render, element, icon, attach, canAttach, connect }) {
+  let token, workspaces, scope, current, rows = [], cursor, q = "", active = false, offline = false;
+  let pageSequence = 0, listSequence = 0, loading = false, status = "", failure = false;
+  const dialog = $("doc");
+  // An older desktop may allow chat without implementing the library endpoint.
+  // In this protocol, "knowledge" is the initial grant and can change later.
+  const ready = () => native && !state().peer?.confirmRequired &&
+    !!(state().peer?.capabilities?.stream || state().peer?.capabilities?.knowledge);
+  const saved = item => state().offline.find(entry => docKey(entry) === docKey(item));
+  const authorized = item => !state().peer?.workspaces || state().peer.workspaces.includes(item.workspaceId);
+
+  function closeDocument() {
+    current = null;
+    dialog.close();
+    $("doc-content").classList.remove("sv-md");
+    for (const id of ["doc-content", "doc-title", "doc-path", "doc-info", "doc-status"]) $(id).replaceChildren();
+  }
+
+  function paint(view, text) {
+    const content = $("doc-content");
+    if (/\.(md|markdown)$/i.test(view.item.path)) renderMarkdown(content, text);
+    else content.textContent = text;
+    view.text = text;
+  }
+
+  function reset() {
+    token = state().peer?.token;
+    closeDocument();
+    workspaces = scope = cursor = undefined;
+    rows = [];
+    offline = loading = active = failure = false;
+    q = status = $("kb-query").value = "";
+    listSequence++;
+    pageSequence++;
+    $("kb-items").replaceChildren();
+    $("kb-back").querySelector("span").textContent = "";
+  }
+
+  async function updateAccess(peer, spaces, response) {
+    const ids = spaces.map(item => item.id);
+    checkGrant(state().peer, peer);
+    if (JSON.stringify(ids) !== JSON.stringify(state().peer.workspaces) ||
+      (response?.transport && state().peer.transport !== response.transport)) {
+      await commit(latest => {
+        authorizeWorkspaces(latest, peer, ids);
+        recordTransport(latest, response);
+      });
+    }
+    workspaces = spaces;
+    rows = rows.filter(authorized);
+    if (scope && !ids.includes(scope.id)) {
+      scope = cursor = undefined;
+      q = $("kb-query").value = "";
+      rows = [];
+      pageSequence++;
+      loading = false;
+    }
+    if (current && !authorized(current.item)) closeDocument();
+  }
+
+  async function invalidate(code, workspaceId) {
+    if (!accessIssue(code) || !ready()) return;
+    const retained = code === "knowledge_changed" && workspaceId
+      ? (workspaces ?? state().peer.workspaces?.map(id => ({ id, name: "" })) ?? []).filter(item => item.id !== workspaceId)
+      : [];
+    listSequence++;
+    pageSequence++;
+    loading = false;
+    await updateAccess(state().peer, retained);
+    status = t(code);
+    failure = true;
+    render();
+  }
+
+  async function call(body) {
+    const peer = state().peer;
+    if (!ready() || peer.token !== token) throw Error("changed");
+    checkGrant(peer, peer, body.workspaceId);
+    try {
+      const result = await request("knowledge", body, peer);
+      checkGrant(state().peer, peer, body.workspaceId);
+      return result;
+    } catch (error) {
+      if (error.message === "expired") render();
+      else if (state().peer?.token === peer.token) await invalidate(error.message, body.workspaceId);
+      throw error;
+    }
+  }
+
+  function action(item, folder = false) {
+    const li = element("li");
+    const button = element("button", "", "file-row");
+    const text = element("span");
+    text.append(element("strong", folder ? item.name : item.title));
+    if (!folder) {
+      const location = item.path !== item.title ? item.path : "";
+      const hint = !item.readable ? t("notIndexed") : offline ? t("savedDate", when.format(new Date(item.savedAt)))
+        : saved(item) ? t("kept") : "";
+      if (hint || location) text.append(element("small", [hint, location].filter(Boolean).join(" · ")));
+      if (item.excerpt) text.append(element("span", item.excerpt, "excerpt"));
+    }
+    button.append(icon(folder ? "folder" : "doc"), text, icon("next"));
+    button.onclick = () => {
+      if (folder) {
+        scope = item;
+        $("kb-query").value = "";
+        void load();
+      } else void openDocument(item, offline);
+    };
+    li.append(button);
+    return li;
+  }
+
+  function draw() {
+    if (!active) return;
+    const peer = state().peer;
+    $("kb-locked").hidden = ready();
+    $("kb-ready").hidden = $("kb-refresh").hidden = !ready();
+    if (!ready()) {
+      $("kb-help").textContent = t(!native ? "webOnly" : !peer ? "pairForLibrary"
+        : peer.confirmRequired ? "confirmHelp" : "updateComputer");
+      $("kb-connect").textContent = t(!native || peer ? "sync" : "connect");
+      return;
+    }
+    $("kb-online").setAttribute("aria-pressed", String(!offline));
+    $("kb-query").placeholder = t(offline ? "searchLocal" : "searchFiles");
+    $("kb-query").setAttribute("aria-label", $("kb-query").placeholder);
+    $("kb-local").setAttribute("aria-pressed", String(offline));
+    $("kb-local").textContent = t("localCopies", state().offline.length);
+    const folders = !scope && !q && !offline;
+    const files = offline ? state().offline.filter(item => !q || matches({ text: item.title + "\n" + item.path }, q))
+      : folders ? workspaces ?? [] : rows;
+    $("kb-label").textContent = scope ? "" : t(offline ? "localCount" : folders ? "spaces" : "results", files.length);
+    $("kb-back").hidden = !scope;
+    $("kb-back").querySelector("span").textContent = scope?.name ?? "";
+    $("kb-ask").hidden = offline || !peer.chat || !peer.capabilities?.stream || !workspaces?.length;
+    $("kb-ask").disabled = !canAttach();
+    $("kb-ask").textContent = t(scope ? "askHere" : "askAll");
+    $("kb-items").replaceChildren(...files.map(item => action(item, folders)));
+    $("kb-more").hidden = !cursor || offline;
+    $("kb-more").disabled = loading;
+    $("kb-refresh").disabled = loading;
+    $("kb-status").hidden = !status && !loading;
+    $("kb-status").classList.toggle("error", failure);
+    $("kb-status").textContent = loading ? t("fetching") : status;
+    const empty = offline ? "nothingSaved" : folders ? "noSpaces" : "emptyFolder";
+    $("kb-foot").textContent = (!files.length && !loading && !status) ? t(q ? "noResults" : empty)
+      : offline ? t("offlineSpace", kb(state().offline.reduce((sum, file) => sum + file.bytes, 0)))
+      : folders && files.length ? t("permissionHint") : "";
+  }
+
+  async function verify(show = false) {
+    if (!ready()) return;
+    // A background permission check must not strand an explicit refresh in its loading state.
+    show ||= active && !offline && loading;
+    const seq = ++listSequence;
+    const peer = state().peer;
+    const page = show ? ++pageSequence : pageSequence;
+    if (show) {
+      loading = true;
+      failure = false;
+      status = "";
+      draw();
+    }
+    try {
+      const result = await call({ op: "list" });
+      if (seq !== listSequence) return;
+      if (!Array.isArray(result.workspaces) || !result.workspaces.every(item =>
+        typeof item?.id === "string" && item.id && typeof item.name === "string" && item.name)) throw Error("protocol");
+      await updateAccess(peer, result.workspaces, result);
+      if (seq !== listSequence) return;
+      if (show && page === pageSequence) {
+        loading = false;
+        if (!offline && (scope || q)) return load();
+      }
+      render();
+    } catch (error) {
+      if (seq !== listSequence) return;
+      if (show && page === pageSequence) {
+        if (!navigator.onLine && state().offline.length) offline = true;
+        status = t(error.message);
+        failure = true;
+        loading = false;
+        draw();
+      }
+    }
+  }
+
+  async function load(more = false) {
+    if (more && (!cursor || loading)) return;
+    const seq = ++pageSequence;
+    if (!more) {
+      rows = [];
+      cursor = undefined;
+      q = $("kb-query").value.trim();
+    }
+    status = "";
+    failure = loading = false;
+    if (offline || (!q && !scope)) return draw();
+    const body = q ? { op: "search", q } : { op: "files" };
+    if (scope) body.workspaceId = scope.id;
+    if (cursor) body.cursor = cursor;
+    loading = true;
+    draw();
+    try {
+      const result = await call(body);
+      if (seq !== pageSequence) return;
+      if (!Array.isArray(result.items) || !result.items.every(item => validDocument(item)
+        && (!scope || item.workspaceId === scope.id) && authorized(item))
+        || !validCursor(result.next) || (cursor && result.next === cursor)) throw Error("protocol");
+      rows = rows.concat(result.items);
+      cursor = result.next;
+    } catch (error) {
+      if (seq !== pageSequence) return;
+      status = t(error.message);
+      failure = true;
+    } finally {
+      if (seq === pageSequence) { loading = false; draw(); }
+    }
+  }
+
+  function reader(message = "", error = false) {
+    if (!current) return;
+    const { item, busy, loaded, next } = current;
+    const copy = saved(item);
+    $("doc-title").textContent = item.title;
+    $("doc-path").textContent = item.path === item.title ? "" : item.path;
+    $("doc-more").hidden = !next && loaded || !item.readable;
+    $("doc-more").textContent = t(loaded ? "continueReading" : "retry");
+    $("doc-more").disabled = !!busy;
+    $("doc-save").disabled = !!busy || !loaded;
+    $("doc-save").textContent = t(copy ? "updateOffline" : "saveOffline");
+    $("doc-remove").hidden = !copy;
+    $("doc-remove").disabled = !!busy;
+    $("doc-ask").hidden = !state().peer?.chat || !state().peer?.capabilities?.stream;
+    $("doc-ask").disabled = !!busy || !loaded || !canAttach();
+    $("doc-status").hidden = !message;
+    $("doc-status").classList.toggle("error", error);
+    $("doc-status").textContent = message;
+    $("doc-info").textContent = copy ? t("copySize", kb(copy.bytes), when.format(new Date(copy.savedAt))) : t("offlineLimit");
+  }
+
+  function pageResult(item, page, version) {
+    if (!validDocument(page?.item) || docKey(page.item) !== docKey(item) || !page.item.readable
+      || typeof page.text !== "string" || !validCursor(page.next)) throw Error("protocol");
+    if (version && page.item.version !== version) throw Error("document_changed");
+  }
+
+  async function work(task, label) {
+    const view = current;
+    if (!view || view.busy) return;
+    view.busy = true;
+    reader(t(label));
+    try {
+      const message = await task(view);
+      if (view === current) {
+        view.busy = false;
+        reader(message);
+      }
+    } catch (error) {
+      if (view === current) {
+        view.busy = false;
+        reader(t(error.message), true);
+      }
+    }
+  }
+
+  function moreText() {
+    return work(async view => {
+      const { item, next } = view;
+      if (view.local) {
+        const text = await getText(view.peer, item);
+        if (view !== current) return;
+        paint(view, text);
+      } else {
+        const page = await call({ op: "read", ...locationOf(item), version: item.version, ...(next && { cursor: next }) });
+        if (view !== current) return;
+        pageResult(item, page, item.version);
+        if (next && next === page.next) throw Error("protocol");
+        paint(view, (view.text ?? "") + page.text);
+        view.next = page.next;
+      }
+      view.loaded = true;
+    }, "fetching");
+  }
+
+  async function openDocument(item, local = false) {
+    if (!ready() || !authorized(item) || dialog.open) return;
+    current = { peer: state().peer, item, local };
+    $("doc-content").replaceChildren();
+    dialog.showModal();
+    $("doc-body").scrollTop = 0;
+    if (!item.readable) return reader(t("notIndexed"), true);
+    await moreText();
+  }
+
+  $("doc-save").onclick = () => work(async view => {
+    const original = saved(view.item);
+    const base = { op: "read", ...locationOf(view.item), download: true };
+    const first = await call({ ...base, ...(original ? { ifVersion: original.version } : { version: view.item.version }) });
+    if (view !== current) return;
+    if (first.unchanged === true && original) return t("upToDate");
+    pageResult(view.item, first, !original && view.item.version);
+    const parts = [];
+    const encoder = new TextEncoder();
+    const seen = new Set();
+    let page = first, size = 0;
+    for (;;) {
+      size += encoder.encode(page.text).length;
+      if (size > MAX_OFFLINE_DOCUMENT) throw Error("docLarge");
+      parts.push(page.text);
+      if (!page.next) break;
+      if (seen.has(page.next) || !page.text) throw Error("protocol");
+      seen.add(page.next);
+      page = await call({ ...base, version: first.item.version, cursor: page.next });
+      if (view !== current) return;
+      pageResult(first.item, page, first.item.version);
+    }
+    const text = parts.join("");
+    await commit(latest => keepOffline(latest, view.peer, first.item, text, original?.version));
+    rows = rows.map(item => docKey(item) === docKey(first.item) && item.version !== first.item.version
+      ? first.item : item);
+    draw();
+    if (view !== current) return;
+    view.item = first.item;
+    view.next = undefined;
+    paint(view, text);
+    return t(original ? "offlineUpdated" : "kept");
+  }, "savingCopy");
+
+  $("doc-remove").onclick = () => {
+    if (!current || current.busy || !window.confirm(t("confirmRemove"))) return;
+    void work(async view => {
+      await commit(latest => {
+        checkGrant(latest.peer, view.peer);
+        latest.offline = latest.offline.filter(item => docKey(item) !== docKey(view.item));
+      });
+      if (view === current) closeDocument();
+      draw();
+    }, "saving");
+  };
+  $("doc-close").onclick = closeDocument;
+  dialog.oncancel = event => { event.preventDefault(); closeDocument(); };
+  $("doc-more").onclick = moreText;
+  $("doc-ask").onclick = () => {
+    if (!current || !canAttach()) return;
+    const { item } = current;
+    closeDocument();
+    attach({ ...locationOf(item), version: item.version }, item.title);
+  };
+  $("kb-ask").onclick = () => attach(scope ? { workspaceId: scope.id } : {}, scope?.name ?? t("allSpaces"));
+  $("kb-refresh").onclick = () => verify(true);
+  $("kb-connect").onclick = connect;
+  $("kb-more").onclick = () => load(true);
+  $("kb-online").onclick = () => {
+    offline = false;
+    scope = cursor = undefined;
+    rows = [];
+    pageSequence++;
+    $("kb-query").value = q = "";
+    void verify(true);
+  };
+  $("kb-local").onclick = () => { offline = true; scope = undefined; $("kb-query").value = ""; void load(); };
+  $("kb-back").onclick = () => { scope = undefined; $("kb-query").value = ""; void load(); };
+  $("kb-search").onsubmit = event => {
+    event.preventDefault();
+    $("kb-query").blur();
+    void load();
+  };
+  $("kb-query").oninput = () => { if (!$("kb-query").value) void load(); };
+
+  function show(onScreen) {
+    if (token !== state().peer?.token) reset();
+    if (current && (!authorized(current.item) || current.local && !saved(current.item))) closeDocument();
+    const opened = onScreen && !active;
+    active = onScreen;
+    if (!active) return;
+    if (opened && ready() && !offline) void verify(true);
+    draw();
+  }
+  return { show, verify, invalidate, openDocument };
+}

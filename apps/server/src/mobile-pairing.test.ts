@@ -14,6 +14,8 @@ import { createSavaletServer, normalizeAppConfig } from "./index.ts";
 import { rankedHosts } from "./mobile/hosts.ts";
 import { PAIR_TTL } from "./mobile/library.ts";
 import { createMobilePairing } from "./mobile/pairing.ts";
+import { deviceAccess } from "./mobile/device-access.ts";
+import { evidence } from "./mobile/chat-context.ts";
 
 // The initial handshake carries no HTTP data. Trust the leaf for this one
 // endpoint only after checking it against the independently supplied pin.
@@ -32,12 +34,13 @@ async function phone(invite: string) {
         headers: { "Content-Type": "application/json", ...(token && { Authorization: "Bearer " + token }) } }, res => {
         let raw = "";
         res.setEncoding("utf8").on("data", chunk => raw += chunk);
-        res.on("end", () => resolve({ status: res.statusCode!, data: JSON.parse(raw) }));
+        res.on("end", () => resolve({ status: res.statusCode!, data: res.headers["content-type"]?.startsWith("application/x-ndjson")
+          ? { events: raw.trim().split("\n").map(line => JSON.parse(line)) } : JSON.parse(raw) }));
       });
       req.on("error", reject);
       req.end(JSON.stringify(body));
     });
-  return { send, pair: () => send("pair", { code, deviceName: "Mobile test" }) };
+  return { send, origin, leaf, pair: () => send("pair", { code, deviceName: "Mobile test" }) };
 }
 
 async function pending(read: () => Promise<any>, wait = delay) {
@@ -119,7 +122,9 @@ test("only the phone can acknowledge a saved grant, retries are safe and revocat
   assert.equal((await device.send("chat", { message: "hi", history: [] }, token)).status, 403);
   assert.equal(peer.status().devices[0]?.confirmed, false);
   for (let attempt = 0; attempt < 2; attempt++) {
-    assert.deepEqual(await device.send("confirm", {}, token), { status: 200, data: { ok: true } });
+    assert.deepEqual(await device.send("confirm", {}, token), {
+      status: 200, data: { ok: true, capabilities: { stream: true, knowledge: false } },
+    });
     const [row] = peer.status().devices;
     assert.equal(row?.confirmed, true);
     assert.equal(row?.transport, "direct");
@@ -161,6 +166,14 @@ test("desktop authorizes an isolated multi-turn phone chat over pinned HTTPS and
     let raw = "";
     for await (const chunk of req) raw += chunk;
     received.push(JSON.parse(raw));
+    if (received.at(-1).stream) {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      for (const delta of [{ reasoning_content: "provider summary" }, { content: "## Title" }, { content: "\n\nBody" }]) {
+        res.write("data: " + JSON.stringify({ choices: [{ delta }] }) + "\n\n");
+      }
+      res.end("data: [DONE]\n\n");
+      return;
+    }
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: "Mock answer" }, finish_reason: "stop" }] }));
   });
@@ -222,10 +235,202 @@ test("desktop authorizes an isolated multi-turn phone chat over pinned HTTPS and
   assert.equal(received[0].tools, undefined);
   assert.equal(JSON.stringify(received).includes(note.text), false);
   assert.deepEqual(received[0].messages.slice(-3), [...history, { role: "user", content: "three" }]);
+  assert.equal((await device.send("knowledge", { op: "list" }, token)).status, 403);
+  const streaming = await device.send("chat-stream", ask, token);
+  assert.equal(received[1].stream, true);
+  assert.equal(received[1].tools, undefined);
+  const events = streaming.data.events;
+  assert.equal(events.find((event: any) => event.type === "thinking")?.text, "provider summary");
+  assert.equal(events.filter((event: any) => event.type === "text").map((event: any) => event.text).join(""), "## Title\n\nBody");
+  assert.deepEqual(events.at(-1), { type: "done", text: "## Title\n\nBody" });
+  assert.equal(JSON.stringify(streaming).includes(env.SAVALET_LLM_API_KEY), false);
   await admin({ action: "revoke", id: deviceId });
   assert.equal((await device.send("chat", ask, token)).status, 401);
   assert.equal((await admin({ action: "stop" })).running, false);
   await assert.rejects(device.send("chat", ask, token));
+});
+
+test("removing one folder cancels stale requests but keeps the other grant live", async () => {
+  let ids = ["one", "two"];
+  const access = deviceAccess({
+    workspaces: () => ids.map(id => ({ id, name: id })),
+    async query() { return { items: [] }; },
+  });
+  access.set("device", ids);
+  const stale = access.scope("device");
+  ids = ["two"];
+  assert.deepEqual(access.ids("device"), ["two"]);
+  assert.equal(stale.signal.aborted, true);
+  assert.throws(stale.current, /knowledge_changed/);
+  ids = ["one", "two"];
+  assert.deepEqual(access.ids("device"), ["two"]);
+  access.scope("device").current();
+});
+
+test("long document questions include distant hits only within the selected revision", async () => {
+  const choice = { workspaceId: "key", docId: "article", version: "v1" };
+  const item = { ...choice, title: "Example", path: "Folder/Example", readable: true };
+  let version = "v1";
+  const access = deviceAccess({
+    workspaces: () => [{ id: "key", name: "Notes" }],
+    async query(_ids, body: any) {
+      if (body.op === "read") return { item, text: "intro".repeat(3500) };
+      assert.deepEqual(body, { op: "search", ...choice, q: "appendix" });
+      return { items: [{ ...item, version, excerpt: "appendix details" }] };
+    },
+  });
+  access.set("d", ["key"]);
+  const run = () => evidence(access.scope("d"), choice, "appendix", new AbortController().signal);
+  const result = await run();
+  assert.match(result.text, /appendix details/);
+  assert.equal(result.sources[0]?.partial, true);
+  version = "v2";
+  await assert.rejects(run(), /document_changed/);
+});
+
+test("knowledge stays separate per phone, per turn and per version", { timeout: 10000 }, async t => {
+  const waiting = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const prompts: string[] = [];
+  const queries: unknown[] = [];
+  const item = { workspaceId: "key", docId: "book", title: "Book", path: "Book.md", readable: true, version: "v1" };
+  const peer = createMobilePairing(() => ({
+    id: "m", label: "Demo", gateway: { async generate(input) {
+      prompts.push(JSON.stringify(input));
+      return { text: "See [1]" };
+    } },
+  }), undefined, {
+    workspaces: () => [{ id: "key", name: "Publications" }],
+    async query(ids, body: any) {
+      assert.deepEqual(ids, ["key"]);
+      queries.push(body);
+      if (body.q === "pause") {
+        waiting.resolve();
+        await resume.promise;
+      }
+      if (body.op === "list") return { workspaces: this.workspaces() };
+      if (body.op === "read") return { item, text: "Synthetic original" };
+      return { items: [{ ...item, excerpt: "Fresh evidence" }] };
+    },
+  });
+  t.after(() => peer.stop());
+  const state = await peer.apply({ action: "start", host: "127.0.0.1" });
+  async function pair(invitation: string) {
+    const client = await phone(invitation);
+    const response = client.pair();
+    const id = await pending(async () => peer.status());
+    const params = { action: "approve", id, access: "read", chat: true, chatTarget: "Demo" };
+    await assert.rejects(peer.apply({ ...params, knowledgeIds: ["unregistered"] }), /KNOWLEDGE_CHANGED/);
+    await peer.apply(params);
+    const { token, deviceId, capabilities } = (await response).data;
+    assert.equal(capabilities.knowledge, false);
+    await client.send("confirm", {}, token);
+    return { id: deviceId, run: (action: string, body: object) => client.send(action, body, token) };
+  }
+  const a = await pair(state.invitation!);
+  const b = await pair((await peer.apply({ action: "refresh" })).invitation!);
+  await peer.apply({ action: "knowledge", id: a.id, knowledgeIds: ["key"] });
+  assert.equal((await a.run("knowledge", { op: "list" })).status, 200);
+  assert.equal((await b.run("knowledge", { op: "list" })).status, 403);
+  const ask = { history: [], message: "compare\nresults" };
+  const choice = { workspaceId: "key", docId: "book", version: "v1" };
+  const chat = (knowledge: object) => a.run("chat-stream", { ...ask, knowledge });
+  assert.equal((await chat({ ...choice, text: "spoof" })).status, 400);
+  assert.equal((await b.run("chat-stream", { ...ask, knowledge: choice })).status, 403);
+  assert.equal((await chat({ ...choice, version: "v0" })).data.events.at(-1).error, "document_changed");
+  assert.equal(prompts.length, 0);
+  assert.equal((await chat(choice)).data.events.at(-1).sources[0].docId, "book");
+  assert.match(prompts[0]!, /Synthetic original/);
+  assert.equal((await chat({})).data.events.at(-1).sources.length, 1);
+  assert.match(prompts[1]!, /Fresh evidence/);
+  const count = queries.length;
+  const general = await a.run("chat-stream", ask);
+  assert.equal(general.data.events.at(-1).sources, undefined);
+  assert.equal(queries.length, count);
+  assert.doesNotMatch(prompts[2]!, /Synthetic original|Fresh evidence/);
+  const interrupted = a.run("chat-stream", { history: [], message: "pause", knowledge: {} });
+  await waiting.promise;
+  await peer.apply({ action: "knowledge", id: a.id, knowledgeIds: [] });
+  resume.resolve();
+  const failed = (await interrupted).data.events;
+  assert.equal(failed.at(-1).error, "knowledge_changed");
+  assert.doesNotMatch(JSON.stringify(failed), /Fresh evidence/);
+  assert.equal(prompts.length, 3);
+  assert.equal((await chat(choice)).status, 403);
+  assert.equal((await a.run("sync", { cursor: 0, changes: [] })).status, 200);
+});
+
+test("revoking knowledge during generation drops even pending frames without breaking regular chat", { timeout: 8000 }, async t => {
+  const queued = Promise.withResolvers<void>();
+  let resolveLater = true;
+  const peer = createMobilePairing(() => ({ id: "m", label: "Demo", gateway: {
+    async generate(_input, _budget, options) {
+      if (!resolveLater) return { text: "Hello" };
+      options!.onDelta!({ kind: "text", delta: "held" });
+      queued.resolve();
+      await new Promise<void>(resolve => options!.signal!.addEventListener("abort", () => resolve(), { once: true }));
+      // Simulate a provider which unwinds late, beyond the coalescing interval.
+      await delay(60);
+      return { text: "late" };
+    },
+  } }), undefined, {
+    workspaces: () => [{ id: "key", name: "Books" }],
+    async query() {
+      return { items: [{ workspaceId: "key", docId: "doc", path: "p", title: "p",
+        readable: true, version: "1", excerpt: "local" }] };
+    },
+  });
+  t.after(() => peer.stop());
+  const state = await peer.apply({ action: "start", host: "127.0.0.1" });
+  const client = await phone(state.invitation!);
+  const response = client.pair();
+  const id = await pending(async () => peer.status());
+  await peer.apply({ action: "approve", id, access: "read", chat: true, chatTarget: "Demo", knowledgeIds: ["key"] });
+  const { token, deviceId } = (await response).data;
+  await client.send("confirm", {}, token);
+  const prompt = { message: "Hello", history: [] };
+  const turn = client.send("chat-stream", { ...prompt, knowledge: {} }, token);
+  await queued.promise;
+  await peer.apply({ action: "knowledge", id: deviceId, knowledgeIds: [] });
+  const events = (await turn).data.events;
+  assert.equal(events.at(-1).error, "knowledge_changed");
+  assert.doesNotMatch(JSON.stringify(events), /held|late/);
+  resolveLater = false;
+  assert.equal((await client.send("chat-stream", prompt, token)).data.events.at(-1).text, "Hello");
+});
+
+test("phone reads text before completion and disconnect cancels the model", { timeout: 8000 }, async t => {
+  const cancelled = Promise.withResolvers<void>();
+  const peer = createMobilePairing(() => ({ id: "m", label: "Demo", gateway: {
+    async generate(_input, _budget, options) {
+      options!.onDelta!({ kind: "text", delta: "partial" });
+      await new Promise<void>(resolve => options!.signal!.addEventListener("abort", () => resolve(), { once: true }));
+      cancelled.resolve();
+      throw Error("aborted");
+    },
+  } }));
+  t.after(() => peer.stop());
+  const state = await peer.apply({ action: "start", host: "127.0.0.1" });
+  const client = await phone(state.invitation!);
+  const grant = client.pair();
+  const id = await pending(async () => peer.status());
+  await peer.apply({ action: "approve", id, access: "read", chat: true, chatTarget: "Demo" });
+  const { token } = (await grant).data;
+  const req = request(client.origin + "/api/mobile/chat-stream", {
+    method: "POST", ca: client.leaf.toString(), agent: false,
+    headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+  });
+  const response = once(req, "response");
+  req.end(JSON.stringify({ message: "hello", history: [] }));
+  const [res] = await response;
+  let text = "";
+  for await (const part of res) {
+    text += part;
+    if (text.includes("partial")) break;
+  }
+  assert.ok(text.includes("partial") && !text.includes("thinking"));
+  res.destroy();
+  await cancelled.promise;
 });
 
 test("stale approvals, denied phones, note-only grants and model switches fail closed", async t => {

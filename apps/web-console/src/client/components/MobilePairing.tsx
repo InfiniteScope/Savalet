@@ -18,6 +18,8 @@ function pairingError(code: string, en: boolean) {
       return en ? "This request changed or expired. Check the latest status before trying again." : "请求已变化或过期，请重新查看配对状态。";
     case "MOBILE_CHAT_UNAVAILABLE":
       return en ? "The chat model changed or is unavailable. Review it before approving." : "对话模型已变更或不可用，请重新核对后批准。";
+    case "MOBILE_KNOWLEDGE_CHANGED":
+      return en ? "The folder selection changed. Reload and review this phone’s permissions." : "目录范围已变化，请重新获取状态并核对此手机的授权。";
     case "MOBILE_DISABLED":
       return en ? "Phone pairing is unavailable here. Open Savalet on the host computer." : "此处无法配对，请在本机打开 Savalet。";
     default:
@@ -31,6 +33,7 @@ function usePairing() {
   const [state, setState] = useState<MobilePairingState>();
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
+  const [saved, setSaved] = useState<{ id: string; scope: string }>();
   const poll = useRef<number | undefined>(undefined);
   const request = useRef<AbortController | undefined>(undefined);
   const writing = useRef(false);
@@ -42,11 +45,15 @@ function usePairing() {
     const controller = new AbortController();
     request.current = controller;
     const timeout = window.setTimeout(() => controller.abort(), 10000);
-    if (!silent) setBusy(true);
+    if (!silent) {
+      setBusy(true);
+      setSaved(undefined);
+    }
     try {
       const result = await mobilePairing(controller.signal, action);
       if (request.current !== controller) return;
       setState(result);
+      if (action?.action === "knowledge") setSaved({ id: action.id, scope: JSON.stringify(action.knowledgeIds) });
       setError("");
       if (result.running) poll.current = window.setTimeout(() => void update(undefined, true), 2000);
     } catch (cause) {
@@ -69,7 +76,7 @@ function usePairing() {
       request.current = undefined;
     };
   }, [run]);
-  return { state, busy, error, run };
+  return { state, busy, error, saved, run };
 }
 
 type ChoiceProps = { en: boolean; busy: boolean; run: (action: MobileSessionAction) => void };
@@ -98,8 +105,8 @@ function StartSharing({ en, state, busy, run }: {
       <span id="phone-relay-privacy" className="v2-setting-desc">
         {available ? <>
           <bdi>{state.relayHost}</bdi>
-          {en ? " is a fallback when a direct connection fails. The relay sees IP addresses, timing, traffic volume and a random session ID. It cannot read notes or chats."
-            : " 仅在直连失败后转发手机通信。中继可见 IP 地址、通信时间、流量和随机会话标识，无法读取笔记和对话。"}
+          {en ? " is a fallback when a direct connection fails. The relay sees IP addresses, timing, traffic volume and a random session ID. It cannot read notes, chats or library content."
+            : " 仅在直连失败后转发手机通信。中继可见 IP 地址、通信时间、流量和随机会话标识，无法读取笔记、对话和知识库内容。"}
         </> : <>
           {en ? "No relay configured. Direct pairing still works on the same network. " : "暂未配置中继，同一网络下仍可直连。"}
           <a href="https://github.com/InfiniteScope/Savalet/blob/main/docs/mobile-relay.md" target="_blank" rel="noopener noreferrer">
@@ -149,11 +156,68 @@ function RelayStatus({ en, state }: { en: boolean; state: MobilePairingState }) 
   </div>;
 }
 
-function PendingPhone({ en, busy, run, phone, target }: ChoiceProps & {
-  phone: NonNullable<MobilePairingState["pending"]>; target: string | null;
+type Folders = NonNullable<MobilePairingState["knowledgeWorkspaces"]>;
+
+function FolderChoices({ en, busy, folders, chat, values, onChange, onSave, initial = [], saved }: {
+  en: boolean; busy: boolean; folders: Folders; chat: boolean; values: string[]; onChange: (ids: string[]) => void;
+  onSave?: (ids: string[]) => void; initial?: string[]; saved?: boolean;
+}) {
+  const [filter, setFilter] = useState("");
+  const dirty = initial.length !== values.length || values.some(id => !initial.includes(id));
+  const matches = folders.filter(f => f.name.toLowerCase().includes(filter.trim().toLowerCase()));
+  return <div className="sv-phone-library" data-settings-draft={dirty ? busy ? "saving" : "phone" : undefined}>
+    <details>
+      <summary>{en ? "Read-only library" : "只读知识库"} · {values.length
+        ? en ? values.length + " selected" : "已选 " + values.length + " 个目录"
+        : en ? "Off" : "关闭"}{onSave && dirty && (en ? " · Unsaved" : " · 未保存")}</summary>
+      <div className="sv-phone-block">
+        <span className="v2-setting-desc">{folders.length
+          ? en ? "This phone can browse selected folders and search or save indexed text. Frozen folders are unavailable. Offline copies may remain until the phone checks access again."
+            : "此手机可浏览所选目录，检索和保存已索引正文。冻结目录不可读。撤销后，手机下次核对权限时才会清理离线副本。"
+          : en ? "No folders available. Add a folder to your library first." : "暂无可用目录，请先在知识库添加目录。"}</span>
+        {folders.length > 6 && <input className="text-input" type="search" value={filter} onChange={e => setFilter(e.target.value)}
+          placeholder={en ? "Find a folder" : "搜索目录"} aria-label={en ? "Find a folder" : "搜索目录"} />}
+        {!!folders.length && <div className="sv-phone-folders">
+          {matches.length ? matches.map(folder => {
+            const checked = values.includes(folder.id);
+            return <label key={folder.id}>
+              <input type="checkbox" checked={checked} disabled={busy || (!checked && values.length >= 64)}
+                onChange={() => onChange(checked ? values.filter(id => id !== folder.id) : [...values, folder.id])} />
+              <bdi>{folder.name}</bdi>
+            </label>;
+          }) : <span className="v2-setting-desc">{en ? "No matching folders" : "没有匹配的目录"}</span>}
+        </div>}
+        {values.length >= 64 && <span className="v2-setting-desc">{en ? "Up to 64 folders" : "最多选择 64 个目录"}</span>}
+        {!!values.length && <button type="button" className="v2-btn-pill compact" disabled={busy} onClick={() => onChange([])}>
+          {en ? "Clear selection" : "清空选择"}</button>}
+      </div>
+    </details>
+    {chat && !!values.length && <span className="v2-setting-desc">{en
+      ? "When you attach library material to a question on the phone, it may be sent to your selected chat model."
+      : "同时允许对话时，在手机上主动选择的资料可能随问题发送给所选模型。"}</span>}
+    {saved && !dirty && <span className="v2-setting-desc" role="status">{en ? "Access saved for this session" : "已保存本次共享授权"}</span>}
+    {onSave && dirty && <div className="sv-phone-row">
+      <button type="button" className="v2-btn-pill primary" disabled={busy} onClick={() => onSave(values)}>
+        {en ? "Save access" : "保存授权"}</button>
+      <button type="button" className="v2-btn-pill" disabled={busy} onClick={() => onChange(initial)}>{en ? "Cancel" : "取消"}</button>
+    </div>}
+  </div>;
+}
+
+function PhoneLibrary({ en, busy, run, folders, device, saved }: ChoiceProps & {
+  folders: Folders; device: MobilePairingState["devices"][number]; saved: boolean;
+}) {
+  const [selection, setSelection] = useState(device.knowledgeIds ?? []);
+  return <FolderChoices en={en} busy={busy} folders={folders} chat={device.chat} initial={device.knowledgeIds} saved={saved}
+    values={selection} onChange={setSelection} onSave={knowledgeIds => run({ action: "knowledge", id: device.id, knowledgeIds })} />;
+}
+
+function PendingPhone({ en, busy, run, phone, target, folders }: ChoiceProps & {
+  phone: NonNullable<MobilePairingState["pending"]>; target: string | null; folders?: Folders;
 }) {
   const [append, setAppend] = useState(false);
   const [chat, setChat] = useState(false);
+  const [knowledgeIds, setKnowledgeIds] = useState<string[]>([]);
   return <div className="sv-phone-block sv-phone-request">
     <strong role="status">{en ? "Pair with " : "是否与 "}<bdi>{phone.name}</bdi>{en ? "?" : " 配对？"}</strong>
     <span className="v2-setting-desc">{en
@@ -166,9 +230,11 @@ function PendingPhone({ en, busy, run, phone, target }: ChoiceProps & {
     <span className="v2-setting-desc">{target
       ? (en ? "Messages go to " : "手机消息将发送给 ") + target + (en ? ". Charges may apply. Pair again if the model changes." : "，可能产生费用。更换模型后需重新配对。")
       : en ? "Set a default chat model on this computer to enable chat." : "请先在电脑上设置默认对话模型。"}</span>
+    {folders && <FolderChoices en={en} busy={busy} folders={folders} chat={chat} values={knowledgeIds} onChange={setKnowledgeIds} />}
     <div className="sv-phone-row">
       <button type="button" className="v2-btn-pill primary" disabled={busy} onClick={() => run({
         action: "approve", id: phone.id, access: append ? "append" : "read",
+        ...(knowledgeIds.length ? { knowledgeIds } : {}),
         ...(chat && target ? { chat: true, chatTarget: target } : { chat: false }),
       })}>{en ? "Approve pairing" : "批准配对"}</button>
       <button type="button" className="v2-btn-pill" disabled={busy} onClick={() => run({ action: "deny", id: phone.id })}>
@@ -234,9 +300,11 @@ function InvitePhone({ en, busy, run, state, onCopy }: ChoiceProps & {
 }
 
 export function MobilePairing({ en, onCopy }: { en: boolean; onCopy: CopyKey }) {
-  const { state, busy, error, run } = usePairing();
+  const { state, busy, error, saved, run } = usePairing();
   const [confirmation, setConfirm] = useState<{ sessionId: string; device?: { id: string; name: string } }>();
   const sessionId = state?.sessionId;
+  const folders = state?.knowledgeWorkspaces;
+  const scopeKey = JSON.stringify([sessionId, folders]);
   const confirm = sessionId && confirmation?.sessionId === sessionId ? confirmation : undefined;
   const perform = (action: MobileSessionAction) => {
     if (sessionId) void run({ ...action, sessionId });
@@ -244,8 +312,8 @@ export function MobilePairing({ en, onCopy }: { en: boolean; onCopy: CopyKey }) 
   const stop = en ? "Stop sharing" : "停止共享";
   const revoke = en ? "Revoke" : "撤销授权";
   const warning = en
-    ? "Only notes in the temporary shared space sync. Closing settings keeps it running. Stopping sharing or quitting Savalet clears this space and requires pairing again."
-    : "仅同步临时共享区的笔记。关闭设置后继续共享。停止共享或退出 Savalet 将清空临时区，之后需重新配对。";
+    ? "Notes sync to a temporary space. Allow read-only folders separately for each phone. Closing settings keeps sharing active. Stopping sharing or quitting Savalet clears temporary notes and ends access. Pair again to reconnect."
+    : "笔记同步到临时区，知识库按手机单独授权只读。关闭设置后继续共享。停止共享或退出 Savalet 将清空临时笔记并结束授权，之后需重新配对。";
   return <section className="sv-phone" aria-label={en ? "Phone pairing" : "手机配对"}>
     {error && <div className="sv-phone-row">
       <span role="alert" className="answer-error">{pairingError(error, en)}</span>
@@ -262,8 +330,8 @@ export function MobilePairing({ en, onCopy }: { en: boolean; onCopy: CopyKey }) 
         </div>
         <RelayStatus en={en} state={state} />
         {state.pending
-          ? <PendingPhone key={JSON.stringify([sessionId, state.pending.id, state.chatTarget])}
-              en={en} busy={busy} run={perform} phone={state.pending} target={state.chatTarget} />
+          ? <PendingPhone key={JSON.stringify([scopeKey, state.pending.id, state.chatTarget])}
+              en={en} busy={busy} run={perform} phone={state.pending} target={state.chatTarget} folders={folders} />
           : state.relayState !== "expired" && <InvitePhone key={sessionId + "-" + state.expiresAt} en={en} busy={busy} run={perform} state={state} onCopy={onCopy} />}
         {state.devices.map(device => <div key={device.id} className="sv-phone-row sv-phone-device">
           <div className="sv-phone-block">
@@ -283,6 +351,9 @@ export function MobilePairing({ en, onCopy }: { en: boolean; onCopy: CopyKey }) 
               {device.chat && (en ? " · Chat enabled" : " · 允许对话")}
               {en ? " · Expires " : " · 到期时间 "}{new Date(device.expiresAt).toLocaleString(en ? "en" : "zh-CN")}
             </span>
+            {device.confirmed && folders && <PhoneLibrary key={JSON.stringify([scopeKey, device.knowledgeIds, device.chat])}
+              en={en} busy={busy} run={perform} device={device} folders={folders}
+              saved={saved?.id === device.id && saved.scope === JSON.stringify(device.knowledgeIds)} />}
           </div>
           <button type="button" className="v2-btn-pill" disabled={busy}
             onClick={() => sessionId && setConfirm({ sessionId, device })}>{revoke}</button>
