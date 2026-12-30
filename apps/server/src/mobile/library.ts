@@ -3,8 +3,8 @@ import { DatabaseSync } from "node:sqlite";
 
 const PAGE = 20;
 const CAPACITY = 4096;
-const PAIR_TTL = 5 * 60_000;
-const DEVICE_TTL = 7 * 24 * 60 * 60_000;
+export const PAIR_TTL = 5 * 60_000;
+export const DEVICE_TTL = 7 * 24 * 60 * 60_000;
 const digest = (value: string) => createHash("sha256").update(value).digest();
 export type Note = { id: string; text: string; createdAt: string };
 export type Access = "read" | "append";

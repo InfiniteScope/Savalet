@@ -1,20 +1,11 @@
 import { execFileSync } from "node:child_process";
 import { randomInt, X509Certificate } from "node:crypto";
-import { isIPv4 } from "node:net";
-import { networkInterfaces } from "node:os";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import type { Approval } from "./http.ts";
-import { PeerError, type Access } from "./library.ts";
-
-// A native sync listener is explicitly enabled on one local adapter only.
-// Never expose the browser app, owner daemon or a wildcard listener here.
-export function checkHost(host: string) {
-  if (!isIPv4(host) || !/^(?:127\.0\.0\.1$|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(host)
-    || !Object.values(networkInterfaces()).some(list => list?.some(n => n.address === host)))
-    throw new Error("Use 127.0.0.1 or the private IPv4 address of one local network adapter.");
-  return host;
-}
+import type { Approval } from "../server/src/mobile/http.ts";
+import { PeerError, type Access } from "../server/src/mobile/library.ts";
+import { checkHost } from "../server/src/mobile/hosts.ts";
+export { checkHost };
 
 function openssl() {
   if (process.platform === "win32") {

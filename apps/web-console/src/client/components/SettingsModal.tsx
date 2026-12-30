@@ -1258,7 +1258,7 @@ export function SettingsModal({
                   closeSettings();
                   onReviewSuggestions();
                 }) } : {})}
-                view={!local && interopView === "local" ? "pack" : interopView}
+                view={!local && (interopView === "local" || interopView === "mobile") ? "pack" : interopView}
                 onViewChange={setInteropView}
                 partitions={partitions}
                 mcpEndpoint={mcpEndpoint}

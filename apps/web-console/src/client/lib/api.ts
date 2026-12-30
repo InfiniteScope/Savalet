@@ -131,6 +131,60 @@ export class ApiError extends Error {
   }
 }
 
+export interface MobilePairingState {
+  running: boolean;
+  hosts: string[];
+  chatTarget: string | null;
+  sessionId?: string;
+  origin?: string;
+  invitation?: string;
+  expiresAt?: number;
+  qr?: { size: number; path: string };
+  pending?: { id: string; name: string };
+  devices: { id: string; name: string; access: "read" | "append"; chat: boolean; expiresAt: number }[];
+}
+
+export type MobileSessionAction =
+  | { action: "stop" | "refresh" }
+  | { action: "deny" | "revoke"; id: string }
+  | ({ action: "approve"; id: string; access: "read" | "append" } &
+    ({ chat: true; chatTarget: string } | { chat: false }));
+
+export type MobilePairingAction =
+  | { action: "start"; host: string }
+  | ({ sessionId: string } & MobileSessionAction);
+
+export async function mobilePairing(signal: AbortSignal, action?: MobilePairingAction) {
+  const path = "/api/admin/mobile-pairing";
+  if (action) return requestJson<MobilePairingState>(path, {
+    signal, cache: "no-store", method: "POST", body: JSON.stringify(action),
+  });
+  const read = () => requestJson<MobilePairingState>(path, { signal, cache: "no-store" });
+  try {
+    return await read();
+  } catch (error) {
+    // Loopback auto-login can report an existing owner without issuing the
+    // session cookie required for pairing. Only bootstrap a read in this case.
+    if (!(error instanceof ApiError) || error.code !== "AUTH_REQUIRED") throw error;
+    const session = await requestJson<AuthSessionState>("/api/auth/session", { signal, cache: "no-store" });
+    if (session.deployment_mode !== "local" || !session.authenticated || session.auth_method !== "local_auto") throw error;
+    await requestJson("/api/auth/local-bootstrap", { signal, cache: "no-store" });
+    return read();
+  }
+}
+
+export interface SharedMobileNote {
+  id: string;
+  text: string;
+  createdAt: string;
+}
+
+export function mobileNotes(signal: AbortSignal) {
+  return requestJson<MobilePairingState & { notes?: SharedMobileNote[] }>("/api/admin/mobile-pairing?notes=1", {
+    signal, cache: "no-store",
+  });
+}
+
 export function discoveryRequest(action?: DiscoveryAction): Promise<DiscoveryState> {
   return requestJson("/api/admin/discovery", action
     ? { method: "POST", body: JSON.stringify(action) } : {});

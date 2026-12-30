@@ -13,6 +13,7 @@ import { allFrozen, folderScopeKey } from "../lib/folder-activity.ts";
 import { changedMcp, connectionNextStep, mcpCheckText, type McpCheck } from "../lib/mcp-doctor.ts";
 import { SettingLabel } from "./SettingHelp.tsx";
 import { AgentLearning } from "./AgentLearning.tsx";
+import { MobilePairing } from "./MobilePairing.tsx";
 import { DataTransferPanel } from "./DataTransferPanel.tsx";
 import { ConfirmAction } from "./ActionMenu.tsx";
 import { sessionBusy, sessionBusyMessage } from "../lib/work-status.ts";
@@ -129,10 +130,12 @@ async function copyPlainText(text: string): Promise<boolean> {
     textarea.setAttribute("readonly", "true");
     textarea.className = "v2-sr-copy-buffer";
     document.body.appendChild(textarea);
-    textarea.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(textarea);
-    return ok;
+    try {
+      textarea.select();
+      return document.execCommand("copy");
+    } finally {
+      textarea.remove();
+    }
   } catch {
     return false;
   }
@@ -947,12 +950,13 @@ type ClientKey =
   | "deepseek-harness";
 
 type InteropModeKey = "cli-skill" | "stdio" | "http";
-export type InteropView = "local" | "manual" | "pack";
+export type InteropView = "local" | "manual" | "pack" | "mobile";
 
 const interopViews = (en: boolean) => [
   { id: "local", title: en ? "Local clients" : "本机接入", desc: en ? "Connect or preview changes" : "选择客户端，一键接入或预览变更" },
   { id: "pack", title: en ? "Export brief" : "导出简报", desc: en ? "Choose what to copy or download" : "自选偏好与资料，复制或下载" },
   { id: "manual", title: en ? "Manual setup" : "手动配置", desc: en ? "Commands and MCP examples" : "查看命令与 MCP 配置示例" },
+  { id: "mobile", title: en ? "Pair a phone" : "手机配对", desc: en ? "Scan a QR code or use a key" : "扫码或通过密钥连接" },
 ] as const;
 
 const interopModes = (en: boolean) => [
@@ -1378,7 +1382,7 @@ export function InteropSettingsPanel({
   return (
     <div className="v2-settings-pane v2-interop">
       <div className="v2-interop-mode-grid" role="group" aria-label={en ? "External connections" : "外部接入模式"} data-setting={view}>
-        {interopViews(en).map(item => item.id === "local" && !local ? null : (
+        {interopViews(en).map(item => !local && (item.id === "local" || item.id === "mobile") ? null : (
           <button
             key={item.id}
             type="button"
@@ -1392,7 +1396,8 @@ export function InteropSettingsPanel({
           </button>
         ))}
       </div>
-      {view !== "pack" && local && (
+      {view === "mobile" && local && <MobilePairing en={en} onCopy={copyPlainText} />}
+      {(view === "local" || view === "manual") && local && (
         <div className="v2-agent-prompt">
           <details>
             <summary>{en ? "Ask an agent to set up the connection" : "让常用的 Agent 帮你接入"}</summary>

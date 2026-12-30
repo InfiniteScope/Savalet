@@ -1,6 +1,6 @@
 import { t, locale } from "./i18n.js";
-import { applyPage, canSend, forget, invitation, matches, MAX_TEXT, noteFrom, openLibrary,
-  PAGE_SIZE, paired, prepare, transact } from "./library.js";
+import { applyPage, canSend, chatBody, chatThread, forget, invitation, matches, MAX_MESSAGE, MAX_TEXT,
+  noteFrom, openLibrary, PAGE_SIZE, paired, prepare, saveReply, transact } from "./library.js";
 
 const $ = id => document.getElementById(id);
 const native = typeof window.__TAURI_INTERNALS__?.invoke === "function";
@@ -15,6 +15,7 @@ const tabs = document.querySelectorAll("[data-tab]");
 let db, state, busy = false, pendingReload = false, tab = "library", limit = 40;
 let mode, activeId, targetPeer, selected, shellStatus = "checking";
 let ordered;
+let chatPeer, threadId, sending, lastShown, unsaved, chatError = "";
 
 document.documentElement.lang = locale;
 for (const node of document.querySelectorAll("[data-t]")) {
@@ -115,19 +116,145 @@ function renderSync() {
   $("sync-time").textContent = !peer ? "" : peer.lastSync ? t("syncTime", stamp(peer.lastSync)) : t("never");
   $("connect").hidden = !!peer;
   $("paired").hidden = !peer;
+  $("chat-access").textContent = peer?.chat ? t("chatTo", peer.chatTarget) : t("noChat");
   $("receive").textContent = t(peer?.hasMore ? "resume" : "receive");
   const count = list().filter(note => canSend(note, peer)).length;
   $("choose").textContent = peer?.access === "read" ? t("readOnly") : t("choose", count);
   $("choose").disabled = count === 0;
 }
 
+function alignChat() {
+  const peer = state.peer;
+  const changed = chatPeer?.token !== peer?.token || chatPeer?.chatTarget !== peer?.chatTarget
+    || chatPeer?.deviceId !== peer?.deviceId || chatPeer?.libraryId !== peer?.libraryId;
+  if (!changed && (!threadId || state.chats.some(item => item.id === threadId))) return;
+  chatPeer = peer;
+  sending = lastShown = unsaved = undefined;
+  threadId = changed ? state.chats[0]?.id : undefined;
+  $("message").value = chatError = "";
+  $("history").replaceChildren();
+  $("messages").replaceChildren();
+  $("chat-target").textContent = $("chat-status").textContent = "";
+}
+
+function updateComposer() {
+  const message = $("message").value;
+  $("chat-send").disabled = !!sending || !message.trim() || message.length > MAX_MESSAGE;
+  $("chat-send").textContent = t(unsaved ? "saveReply" : chatError ? "retry" : "ask");
+  $("message").readOnly = !!sending;
+  const status = $("chat-status");
+  const long = message.length > MAX_MESSAGE;
+  status.hidden = !sending && !chatError && !long;
+  status.classList.toggle("error", !!chatError || long);
+  status.textContent = sending ? t(unsaved ? "saving" : "waiting") : long ? t("invalidMessage") : chatError;
+}
+
+function renderChat() {
+  const peer = state.peer;
+  $("chat-locked").hidden = !!peer?.chat;
+  $("chat-ready").hidden = !peer?.chat;
+  if (!peer?.chat) {
+    $("chat-help").textContent = t(!native ? "browserChat" : peer ? "chat_disabled" : "needPair");
+    $("chat-connect").textContent = t(!native || peer ? "sync" : "connect");
+    return;
+  }
+  $("chat-target").textContent = t("chatTo", peer.chatTarget);
+  const thread = state.chats.find(item => item.id === threadId);
+  const choices = state.chats.map(item =>
+    new Option(Array.from(item.messages[0].content).slice(0, 36).join(""), item.id));
+  $("history").replaceChildren(new Option(t("newChat"), ""), ...choices);
+  $("history").value = threadId ?? "";
+  $("history").disabled = !!sending || !choices.length;
+  $("new-chat").disabled = $("delete-chat").disabled = !!sending || !thread;
+  const log = $("messages");
+  if (lastShown !== thread?.messages || !log.childElementCount) {
+    lastShown = thread?.messages;
+    if (!thread) log.replaceChildren(element("p", t("chatEmpty"), "chat-empty"));
+    else log.replaceChildren(...thread.messages.map(({ role, content }) => {
+      const line = element("div", "", role);
+      line.append(element("small", role === "user" ? t("you") : "Savalet"), element("div", content));
+      line.lastChild.dir = "auto";
+      return line;
+    }));
+    if (thread) log.lastElementChild.scrollIntoView({ block: "nearest" });
+  }
+  updateComposer();
+}
+
+function switchChat(next) {
+  if (busy || sending || ($("message").value && !window.confirm(t("discard")))) {
+    $("history").value = threadId ?? "";
+    return;
+  }
+  notify();
+  threadId = next;
+  unsaved = undefined;
+  $("message").value = chatError = "";
+  renderChat();
+  $("message").focus();
+}
+
+$("history").onchange = () => switchChat($("history").value || undefined);
+$("new-chat").onclick = () => switchChat();
+$("chat-connect").onclick = () => !native || state.peer ? navigate("sync") : openSheet("pair");
+$("delete-chat").onclick = () => openSheet("deleteChat", threadId);
+$("message").oninput = () => { unsaved = undefined; chatError = ""; updateComposer(); };
+$("message").onkeydown = event => {
+  if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+    event.preventDefault();
+    $("chat-form").requestSubmit();
+  }
+};
+$("chat-form").onsubmit = async event => {
+  event.preventDefault();
+  if (sending || busy || tab !== "chat" || !state.peer?.chat || !$("message").value.trim()) return;
+  const peer = state.peer;
+  const id = unsaved?.id ?? threadId ?? crypto.randomUUID();
+  const length = unsaved?.length ?? lastShown?.length ?? 0;
+  const turn = sending = { id };
+  chatError = "";
+  notify();
+  updateComposer();
+  try {
+    // Check for revocation, deletion or a new turn in another tab, including
+    // browsers without BroadcastChannel. A slow model need not block notes.
+    const current = await transact(db, undefined, state);
+    if (turn !== sending) return;
+    const body = chatBody(current, peer, id, length, $("message").value);
+    const reply = unsaved?.reply ?? await request("chat", body, peer);
+    if (turn !== sending) return;
+    unsaved = { id, length, reply };
+    await commit(latest => saveReply(latest, peer, id, length, body.message, reply?.text));
+    if (turn !== sending) return;
+    unsaved = undefined;
+    threadId = id;
+    $("message").value = "";
+  } catch (error) {
+    if (turn !== sending) return;
+    if (error.message !== "storage") unsaved = undefined;
+    if (error.message === "expired") notify(t("expired"), true);
+    else if (error.message === "changed" || error.message === "chat_disabled") {
+      chatError = t(error.message);
+      void refresh();
+    } else chatError = t(unsaved ? "replyNotSaved" : error.message);
+  } finally {
+    if (turn === sending) {
+      sending = undefined;
+      if (tab === "chat" || !state.peer) render();
+    }
+  }
+};
+
 function render() {
   ordered = undefined;
+  alignChat();
   $("title").textContent = t(tab);
   for (const button of tabs) button.setAttribute("aria-current", button.dataset.tab === tab ? "page" : "false");
   $("sync").hidden = tab !== "sync";
-  $("shelf").hidden = tab === "sync";
+  $("chat").hidden = tab !== "chat";
+  $("shelf").hidden = tab === "sync" || tab === "chat";
   if (tab === "sync") renderSync();
+  else if (tab === "chat") renderChat();
   else renderList();
 }
 
@@ -166,9 +293,10 @@ async function refresh() {
   busy = true;
   try {
     db ??= await openLibrary();
-    state = await transact(db);
+    state = await transact(db, undefined, state);
     if (sheet.open && ((mode === "reader" && !state.notes.has(activeId))
-      || (targetPeer && targetPeer.token !== state.peer?.token) || (mode === "pair" && state.peer))) {
+      || (targetPeer && targetPeer.token !== state.peer?.token) || (mode === "pair" && state.peer)
+      || (mode === "deleteChat" && !state.chats.some(item => item.id === activeId)))) {
       closeSheet();
       notify(t("changed"), true);
     }
@@ -238,7 +366,7 @@ function dirty() {
     || (mode === "pair" && ($("code").value || $("name").value !== t("phone"))));
 }
 window.addEventListener("beforeunload", event => {
-  if (dirty()) { event.preventDefault(); event.returnValue = true; }
+  if (dirty() || $("message").value) { event.preventDefault(); event.returnValue = true; }
 });
 function closeSheet() {
   sheet.close();
@@ -294,18 +422,22 @@ function openSheet(next, id) {
   const title = { compose: "add", reader: "read", pair: "connect", send: "select" }[mode] ?? mode;
   $("sheet-title").textContent = t(title);
   for (const key of ["compose", "reader", "pair", "send"]) $(key).hidden = key !== mode;
-  const protectedAction = ["send", "forget", "disconnect"].includes(mode);
+  const protectedAction = ["send", "forget", "disconnect", "deleteChat"].includes(mode);
   targetPeer = protectedAction ? state.peer : null;
   $("target").textContent = protectedAction ? (targetPeer.origin ?? location.origin) + " · " + targetPeer.libraryId.slice(0, 8)
     : mode === "pair" && !native ? location.origin : "";
   $("warning").textContent = mode === "pair" && native ? t("nativeWarning")
     : protectedAction || mode === "pair" ? t(mode + "Warning") : "";
-  $("confirm").classList.toggle("destructive", ["forget", "disconnect"].includes(mode));
+  $("confirm").classList.toggle("destructive", ["forget", "disconnect", "deleteChat"].includes(mode));
   $("confirm").disabled = false;
   $("confirm").textContent = t(mode === "compose" ? "save" : title);
   $("cancel").textContent = t(mode === "reader" ? "close" : "cancel");
   if (mode === "compose") updateLength();
-  if (mode === "pair") $("name").value = t("phone");
+  if (mode === "pair") {
+    $("name").value = t("phone");
+    $("scan").hidden = !native;
+    $("confirm").disabled = true;
+  }
   if (mode === "reader") {
     const note = state.notes.get(id);
     $("meta").textContent = source(note) + " · " + stamp(note.createdAt);
@@ -317,7 +449,7 @@ function openSheet(next, id) {
   $("sheet-body").scrollTop = 0;
   notify();
   if (mode === "compose") $("text").focus();
-  if (mode === "pair") $("code").focus();
+  if (mode === "pair") $(native ? "scan" : "code").focus();
 }
 
 $("add").onclick = () => openSheet("compose");
@@ -326,18 +458,30 @@ $("choose").onclick = () => openSheet("send");
 $("disconnect").onclick = () => openSheet("disconnect");
 $("forget").onclick = () => openSheet("forget");
 $("code").oninput = () => {
+  $("confirm").disabled = !$("code").value.trim();
   if (!native) return;
   try {
     const { origin, pin } = invitation($("code").value);
     $("target").textContent = origin + " · " + pin.slice(0, 8) + "…" + pin.slice(-8);
   } catch { $("target").textContent = ""; }
 };
+$("scan").onclick = () => perform("scanning", async () => {
+  $("code").value = "";
+  $("code").oninput();
+  const result = await request("scan", {});
+  if (typeof result?.invitation !== "string") throw Error("invalidInvitation");
+  invitation(result.invitation);
+  $("code").value = result.invitation.trim();
+  $("code").oninput();
+  $("target").scrollIntoView({ block: "nearest" });
+  return t("verify");
+});
 
 async function request(action, body, peer) {
   const headers = { "Content-Type": "application/json" };
   if (peer) headers.Authorization = "Bearer " + peer.token;
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 12000);
+  const timeout = setTimeout(() => controller.abort(), action === "chat" ? 90000 : 12000);
   let response, result;
   try {
     if (native) {
@@ -361,10 +505,10 @@ async function request(action, body, peer) {
   if (response.status === 401) {
     if (!peer) throw Error("invalidPair");
     await clearPair(peer);
-    if (sheet.open) closeSheet();
+    if (sheet.open && targetPeer?.token === peer.token) closeSheet();
     throw Error("expired");
   }
-  if (!response.ok) throw Error(result?.error || "protocol");
+  if (!response.ok) throw Error(result?.error === "invalid_invitation" ? "invalidInvitation" : result?.error || "protocol");
   return result;
 }
 
@@ -390,6 +534,7 @@ async function pair() {
     await commit(current => {
       if (current.peer) throw Error("changed");
       current.peer = peer;
+      current.chats = [];
     });
   } catch {
     // The one-time code may have been consumed despite the local failure.
@@ -445,6 +590,15 @@ $("confirm").onclick = () => {
   });
   if (mode === "pair") return perform("working", pair);
   if (mode === "send") return perform("receiving", () => sync(targetPeer, [...selected]));
+  if (mode === "deleteChat") return perform("saving", async () => {
+    await commit(current => {
+      chatThread(current, targetPeer, activeId, lastShown.length);
+      current.chats = current.chats.filter(item => item.id !== activeId);
+    });
+    closeSheet();
+    return t("chatDeleted");
+  });
+  if (mode !== "disconnect" && mode !== "forget") return;
   return perform("working", async () => {
     const revoke = mode === "disconnect";
     if (revoke && (await request("revoke", {}, targetPeer))?.ok !== true) throw Error("protocol");

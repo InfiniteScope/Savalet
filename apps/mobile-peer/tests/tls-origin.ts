@@ -5,8 +5,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { artifactDirectory } from "../../../scripts/artifacts.mjs";
-import { mobileHandler } from "../http.ts";
-import { openLibrary } from "../library.ts";
+import { mobileHandler } from "../../server/src/mobile/http.ts";
+import { openLibrary } from "../../server/src/mobile/library.ts";
 
 if (dirname(tmpdir()) !== artifactDirectory("tests")) throw new Error("Run through scripts/run-check.mjs");
 const input = createInterface({ input: process.stdin });

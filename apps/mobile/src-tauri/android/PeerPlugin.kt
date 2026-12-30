@@ -91,6 +91,7 @@ private fun error(code: Int, name: String) = result(code, JSONObject().put("erro
 
 @TauriPlugin
 class PeerPlugin(activity: Activity) : Plugin(activity) {
+    private val host = activity as MainActivity
     private val vault = Vault(activity.applicationContext)
 
     // Recreating an Activity must not allow a late response to overwrite a
@@ -102,6 +103,20 @@ class PeerPlugin(activity: Activity) : Plugin(activity) {
 
     @Command
     fun request(invoke: Invoke) {
+        if (invoke.getArgs().optString("action") == "scan") {
+            host.runOnUiThread {
+                host.scanner.start { invitation, reason ->
+                    invoke.resolve(when {
+                        invitation != null -> result(200, JSONObject().put("invitation", invitation))
+                        reason == "cancelled" -> error(499, reason)
+                        reason == "pair_busy" -> error(409, reason)
+                        reason == "invalid_invitation" -> error(400, reason)
+                        else -> error(503, "camera_unavailable")
+                    })
+                }
+            }
+            return
+        }
         if (!busy.compareAndSet(false, true)) {
             invoke.resolve(error(409, "pair_busy"))
             return
@@ -124,7 +139,7 @@ class PeerPlugin(activity: Activity) : Plugin(activity) {
     private fun dispatch(input: JSONObject): JSObject {
         val action = input.getString("action")
         val body = input.getJSONObject("body")
-        require(action in setOf("pair", "sync", "forget", "revoke"))
+        require(action in setOf("pair", "sync", "chat", "forget", "revoke"))
         val pairing = action == "pair"
         val handle = if (pairing) null else input.getString("handle").also { require(tokenFormat.matches(it)) }
         val target = if (handle == null) body else try {
@@ -146,9 +161,10 @@ class PeerPlugin(activity: Activity) : Plugin(activity) {
             "pair" -> {
                 val code = body.getString("code")
                 val name = body.getString("deviceName")
-                require(code.matches(Regex("[A-Za-z0-9_-]{24}")) && name.length in 1..64)
+                require(invitationCode.matches(code) && name.length in 1..64)
                 JSONObject().put("code", code).put("deviceName", name)
             }
+            "chat" -> body
             "sync" -> {
                 if (target.getString("access") == "read" && body.getJSONArray("changes").length() != 0)
                     return error(403, "read_only")
@@ -171,6 +187,8 @@ class PeerPlugin(activity: Activity) : Plugin(activity) {
             val public = JSONObject().put("deviceId", data.getString("deviceId"))
                 .put("libraryId", data.getString("libraryId")).put("scope", "mobile-demo")
                 .put("access", access).put("token", newHandle)
+            if (data.has("chat")) public.put("chat", data.optBoolean("chat"))
+            if (data.optBoolean("chat")) public.put("chatTarget", data.optString("chatTarget"))
             try {
                 vault.save(JSONObject().put("handle", newHandle).put("token", bearer)
                     .put("origin", origin).put("pin", pin).put("access", access))
@@ -179,6 +197,7 @@ class PeerPlugin(activity: Activity) : Plugin(activity) {
             }
             return result(200, public)
         }
+        if (action == "chat") return result(200, data)
         if (action == "revoke") {
             check(data.getBoolean("ok"))
             vault.forget(handle)
@@ -198,7 +217,11 @@ private fun post(origin: String, pin: String, action: String, token: String?, bo
         conn.sslSocketFactory = peerFactory(pin, host)
         conn.instanceFollowRedirects = false
         conn.connectTimeout = 8000
-        conn.readTimeout = if (action == "pair") 60000 else 15000
+        conn.readTimeout = when (action) {
+            "pair" -> 60000
+            "chat" -> 105000
+            else -> 15000
+        }
         conn.useCaches = false
         conn.requestMethod = "POST"
         conn.setRequestProperty("Content-Type", "application/json")

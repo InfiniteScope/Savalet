@@ -1,6 +1,7 @@
 import { createCoreClient } from "@savalet/contracts";
 import { createCoreSessions, type WorkbenchSessions } from "./core-sessions.ts";
 import { createSessionQueue } from "./session-queue.ts";
+import { createMobilePairing, MobileError } from "./mobile/pairing.ts";
 import { listenHttp } from "@savalet/contracts/listen";
 import { spawn } from "node:child_process";
 import { checkMcp, type McpCheck } from "./mcp-doctor.ts";
@@ -1485,6 +1486,26 @@ export async function createSavaletServer(
   }> | null = null;
   let lastAutoProfileSyncAt = 0;
   let serverClosed = false;
+  const mobile = createMobilePairing(() => {
+    // Resolve exactly one recipient per send. Never delegate to automatic
+    // failover, desktop sessions or the tool-enabled owner request pipeline.
+    const selected = modelRegistry.resolveLlmTarget("main");
+    const fallback = !selected && !modelRegistry.getRoutingSummary().configured ? configuredLlm(config, env) : null;
+    const target = selected ?? (fallback && {
+      protocol: "openai" as const, model: fallback.mainModel, baseUrl: fallback.baseUrl, apiKey: fallback.apiKey,
+    });
+    if (!target) return;
+    try {
+      const url = new URL(target.baseUrl);
+      const label = target.model + " · " + url.host;
+      if (!["http:", "https:"].includes(url.protocol) || url.username || url.password ||
+        label.length > 512 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(label)) return;
+      return {
+        id: createHash("sha256").update(JSON.stringify(target)).digest("hex"),
+        label, gateway: createSingleTargetGateway(target),
+      };
+    } catch { return; }
+  });
   const profileJobs = new Set<Promise<unknown>>();
 
   function trackProfileJob(job: Promise<unknown>): void {
@@ -4267,6 +4288,7 @@ export async function createSavaletServer(
         if (payload) {
           // Keep the cookie retryable if durable revocation failed.
           if (!revokedSessions.revoke(payload)) throw new SessionStateUnavailable();
+          mobile.stop();
           localAutoSessions.delete(payload.sid);
         }
       }
@@ -4480,6 +4502,26 @@ export async function createSavaletServer(
     url: URL,
   ): Promise<void> {
     if (!requireOwner(req, res)) return;
+    if (url.pathname === "/api/admin/mobile-pairing") {
+      res.setHeader("Cache-Control", "no-store");
+      const auth = authenticateOwner(req, false);
+      if (!auth.authenticated) return sendFailure(res, 403, "AUTH_REQUIRED");
+      if (deployment.mode !== "local" || !isLocalExtensionRequest(req) ||
+          (auth.method !== "bearer_token" && !isSameOriginDesktopRequest(req))) {
+        return sendFailure(res, 403, "MOBILE_DISABLED");
+      }
+      if (req.method === "GET") return sendJson(res, 200, mobile.status(url.searchParams.get("notes") === "1"));
+      if (req.method !== "POST") return sendMethodNotAllowed(res, "GET, POST");
+      if (!/^application\/json(?:;|$)/i.test(req.headers["content-type"] ?? "")) return sendFailure(res, 415, "INVALID_BODY");
+      const body = await readJsonBody(req, 2048);
+      if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
+      try {
+        return sendJson(res, 200, await mobile.apply(body.value,
+          () => !serverClosed && !res.destroyed && authenticateOwner(req, false).authenticated));
+      } catch (error) {
+        return error instanceof MobileError ? sendFailure(res, 409, error.message) : sendFailure(res, 503, "MOBILE_START_FAILED");
+      }
+    }
     if (url.pathname === "/api/admin/setup") {
       if (!authenticateOwner(req, false).authenticated) return sendFailure(res, 403, "AUTH_REQUIRED");
       if (!setupAssistant || !isLocalExtensionRequest(req)) return sendFailure(res, 403, "LOCAL_ONLY");
@@ -9258,6 +9300,7 @@ export async function createSavaletServer(
     close(): Promise<void> {
       if (closing) return closing;
       serverClosed = true;
+      mobile.stop();
       attachmentStore.clear();
       const stoppedCatalog = toolVectors.close();
       const stoppedAgents = agentBridge.close();

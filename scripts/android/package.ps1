@@ -1,7 +1,7 @@
 # Windows, PowerShell 7. Use a fresh process. Signing belongs to this user's
 # local alpha channel only. No release secrets are read from the desktop.
 [CmdletBinding()]
-param()
+param([switch] $CompileOnly)
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 $build = Join-Path $root 'artifacts/build/android'
@@ -21,8 +21,8 @@ New-Item -ItemType Directory -Force -Path $env:TEMP, $secret, $release, $env:AND
 $store = "$secret/alpha.p12"
 $pw = "$secret/alpha.dpapi"
 $previous = @(Get-ChildItem -LiteralPath $release -Filter 'Savalet-Mobile-*.apk' -File -Force)
-if ((Test-Path -LiteralPath $pw) -ne (Test-Path -LiteralPath $store) -or
-    ($previous.Count -and !(Test-Path -LiteralPath $store))) {
+if (!$CompileOnly -and ((Test-Path -LiteralPath $pw) -ne (Test-Path -LiteralPath $store) -or
+    ($previous.Count -and !(Test-Path -LiteralPath $store)))) {
   throw 'Missing test signing identity. Restore both signing files before continuing.'
 }
 foreach ($path in @($cli, "$env:JAVA_HOME/bin/keytool.exe", "$env:NDK_HOME/source.properties",
@@ -50,9 +50,24 @@ $xml.TrimEnd() | Set-Content -Encoding utf8NoBOM -LiteralPath $manifest
 $gradle = "$app/build.gradle.kts"
 $settings = (Get-Content -Raw -LiteralPath $gradle).Replace('Sdk = 37','Sdk = 36')
 if (!$settings.Contains('targetSdk = 36')) { throw 'Review the Tauri Android target SDK' }
+# The AAR declares CAMERA and optional camera hardware. Decoding stays on the
+# device and has no Play Services dependency. Pin the core decoder explicitly.
+foreach ($dependency in @('com.journeyapps:zxing-android-embedded:4.3.0', 'com.google.zxing:core:3.5.4')) {
+  $line = 'implementation("' + $dependency + '")'
+  if (!$settings.Contains($line)) {
+    $settings = $settings.Replace('dependencies {', "dependencies {`n    $line")
+    if (!$settings.Contains($line)) { throw 'Review the Tauri Android dependency block' }
+  }
+}
 $settings.TrimEnd() | Set-Content -Encoding utf8NoBOM -LiteralPath $gradle
+$licenses = "$app/src/main/assets/licenses"
+New-Item -ItemType Directory -Force -Path $licenses | Out-Null
+Copy-Item -LiteralPath "$root/LICENSE", "src-tauri/android/ZXing-NOTICE.txt" -Destination $licenses -Force
 $src = "$app/src/main/java/site/infinitescope/savalet/alpha"
 Copy-Item -Path 'src-tauri/android/*.kt' -Destination $src -Force
+$tests = $src.Replace('/main/', '/test/')
+New-Item -ItemType Directory -Force -Path $tests | Out-Null
+Copy-Item -Path 'src-tauri/android/test/*.kt' -Destination $tests -Force
 node $cli icon -o "$build/icons" "$root/assets/brand/savalet-icon-light.svg"
 if ($LASTEXITCODE) { throw 'Cannot generate Android icons' }
 Copy-Item -Path "$build/icons/android/*" -Destination "$app/src/main/res/" -Recurse -Force
@@ -61,7 +76,16 @@ node $cli android build --target aarch64 x86_64 --apk
 if ($LASTEXITCODE) { throw 'Android build failed' }
 $unsigned = "$app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk"
 if (!(Test-Path -LiteralPath $unsigned)) { throw 'Missing unsigned APK' }
-$version = (Get-Content -Raw 'src-tauri/tauri.conf.json' | ConvertFrom-Json).version
+Push-Location -LiteralPath $generated
+try {
+  # Pure JVM checks use the same Kotlin validators and offline QR decoder
+  # without launching an emulator or starting a second Tauri toolchain.
+  & .\gradlew.bat :app:testUniversalDebugUnitTest -x :app:rustBuildUniversalDebug
+  if ($LASTEXITCODE) { throw 'Android native pairing tests failed' }
+} finally { Pop-Location }
+if ($CompileOnly) { return }
+$config = Get-Content -Raw 'src-tauri/tauri.conf.json' | ConvertFrom-Json
+$version = $config.version
 $dest = "$release/Savalet-Mobile-$version.apk"
 try {
   if (!(Test-Path -LiteralPath $pw)) {
@@ -113,10 +137,13 @@ try {
   }
 } finally { $archive.Dispose() }
 $meta = & "$tools/aapt.exe" dump badging "$build/signed.apk"
-if ($LASTEXITCODE -or !($meta -match "package: name='site.infinitescope.savalet.alpha'") -or
+$expected = "package: name='$($config.identifier)' versionCode='$($config.bundle.android.versionCode)' versionName='$version'"
+if ($LASTEXITCODE -or !($meta -match ([regex]::Escape($expected))) -or
+    !($meta -match "uses-permission: name='android.permission.CAMERA'") -or
+    !($meta -match "uses-feature-not-required: name='android.hardware.camera'") -or
     !($meta -match "native-code: .*'arm64-v8a'") -or !($meta -match "native-code: .*'x86_64'") -or
     ($meta -match 'application-debuggable')) {
-  throw 'Unexpected APK identity, build type or ABIs'
+  throw 'Unexpected APK identity, version, camera requirements, build type or ABIs'
 }
 Copy-Item -LiteralPath "$build/signed.apk" -Destination $dest
 Get-FileHash -Algorithm SHA256 -LiteralPath $dest

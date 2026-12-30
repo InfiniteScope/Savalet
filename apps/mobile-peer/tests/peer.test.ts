@@ -10,8 +10,8 @@ import { createInterface } from "node:readline";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { artifactDirectory } from "../../../scripts/artifacts.mjs";
-import { mobileHandler } from "../http.ts";
-import { openLibrary } from "../library.ts";
+import { mobileHandler } from "../../server/src/mobile/http.ts";
+import { openLibrary } from "../../server/src/mobile/library.ts";
 import { checkHost, ephemeralIdentity, ownerApproval } from "../secure.ts";
 import { excerptApproval } from "../excerpt.ts";
 

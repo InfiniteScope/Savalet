@@ -147,7 +147,11 @@ def run(browser, origin, code, command, screenshots):
     for index in range(25):
         assert command(f"add Sample-{index}").startswith("Added ")
     b = phone("en-US", "dark", 320)
-    b.tap('[data-tab="sync"]')
+    b.tap('[data-tab="chat"]')
+    expect(b.locator("#chat-help")).to_contain_text("Android app")
+    expect(b.locator("#message")).to_be_hidden()
+    check_layout(b)
+    b.tap("#chat-connect")
     b.tap("#connect")
     b.fill("#code", code)
     b.tap("#confirm")
@@ -331,6 +335,9 @@ def native_failures(browser, origin):
         page.tap("#confirm")
         page.tap("#receive")
         expect(page.locator("#notice")).to_contain_text("received 1")
+        page.tap('[data-tab="chat"]')
+        expect(page.locator("#chat-help")).to_contain_text("Chat access is off")
+        page.tap("#chat-connect")
         page.tap("#choose")
         page.tap("#options label")
         page.tap("#confirm")
@@ -348,6 +355,160 @@ def native_failures(browser, origin):
         expect(page.locator("#notes li")).to_have_count(1)
         expect(page.locator("#notes li")).to_contain_text("Local note")
         print("Passed: missing receipt, locked vault, retained downloads, explicit local forget.")
+    finally:
+        context.close()
+
+
+def native_chat(browser, origin, screenshots):
+    """Real browser UI and storage, simulated Android camera, grants and desktop model."""
+    context = browser.new_context(locale="zh-CN", color_scheme="light", viewport={"width": 390, "height": 844},
+                                  is_mobile=True, has_touch=True)
+    errors = []
+    try:
+        context.add_init_script("""window.calls = [];
+        window.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
+          if (command !== "mobile_request") throw Error("unexpected command");
+          calls.push(args);
+          if (args.action === "scan") {
+            if (window.scanError) return {status: 400, data: {error: window.scanError}};
+            return {status: 200, data: {invitation: window.scanValue || "https://192.168.0.4:8443|" + "a".repeat(64) + "|" + "b".repeat(24)}};
+          }
+          if (args.action === "pair") return {status: 200, data: {
+            token: (window.grant || "a").repeat(43), libraryId: "test", deviceId: "phone",
+            scope: "mobile-demo", access: "read", chat: !window.deny, chatTarget: "Demo · local.test"
+          }};
+          if (args.action === "forget" || args.action === "revoke") return {status: 200, data: {ok: true}};
+          if (args.action === "chat") {
+            if (window.chatError) return {status: 403, data: {error: window.chatError}};
+            if (window.delay) await new Promise(resolve => { window.finish = resolve; });
+            return {status: 200, data: {text: "Reply: " + args.body.message}};
+          }
+          throw Error("unexpected action");
+        }}""")
+        page = context.new_page()
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.set_default_timeout(5000)
+        page.goto(origin)
+        page.tap("#empty-action")
+        page.fill("#text", "Private note")
+        page.tap("#confirm")
+        page.tap('[data-tab="chat"]')
+        page.tap("#chat-connect")
+        for code, expected in [("cancelled", "取消扫码"), ("camera_unavailable", "相机权限")]:
+            page.evaluate("e => window.scanError=e", code)
+            page.tap("#scan")
+            expect(page.locator("#sheet-notice")).to_contain_text(expected)
+            expect(page.locator("#confirm")).to_be_disabled()
+        page.evaluate("window.scanError=''; window.scanValue='https://example.com'")
+        page.tap("#scan")
+        expect(page.locator("#sheet-notice")).to_contain_text("完整粘贴")
+        expect(page.locator("#confirm")).to_be_disabled()
+        assert page.url == origin + "/"
+        page.evaluate("window.scanValue=''")
+        page.tap("#scan")
+        expect(page.locator("#target")).to_contain_text("https://192.168.0.4:8443")
+        expect(page.locator("#target")).to_contain_text("aaaaaaaa…aaaaaaaa")
+        assert page.evaluate("calls.every(c => c.action==='scan' && !c.handle && !Object.keys(c.body).length)")
+        check_layout(page)
+        if screenshots:
+            page.screenshot(path=TESTS / "mobile-alpha-scan.png")
+        page.tap("#confirm")
+        expect(page.locator("#chat-target")).to_contain_text("Demo · local.test")
+        expect(page.locator("#chat-send")).to_be_disabled()
+        page.fill("#message", "x" * 4001)
+        expect(page.locator("#chat-status")).to_contain_text("4000")
+        expect(page.locator("#chat-send")).to_be_disabled()
+        page.fill("#message", "Hello <script>42</script>")
+        for code, expected in [("chat_disabled", "未授权对话"), ("chat_target_changed", "已更改"),
+                               ("model_unavailable", "模型暂不可用"), ("busy", "正忙")]:
+            page.evaluate("e => window.chatError=e", code)
+            page.tap("#chat-send")
+            expect(page.locator("#chat-status")).to_contain_text(expected)
+            expect(page.locator("#chat-send")).to_have_text("重试")
+            expect(page.locator("#message")).to_have_value("Hello <script>42</script>")
+        page.evaluate("window.chatError=''")
+        page.evaluate("""() => {
+          const put = IDBObjectStore.prototype.put;
+          IDBObjectStore.prototype.put = function(...args) {
+            IDBObjectStore.prototype.put = put;
+            throw new DOMException("quota", "QuotaExceededError");
+          };
+        }""")
+        page.tap("#chat-send")
+        expect(page.locator("#chat-status")).to_contain_text("重试保存")
+        expect(page.locator("#messages .assistant")).to_have_count(0)
+        request_count = page.evaluate("calls.length")
+        page.tap("#chat-send")
+        expect(page.locator("#messages .assistant")).to_have_count(1)
+        assert page.evaluate("calls.length") == request_count
+        assert not page.locator("#messages script").count()
+        expect(page.locator("#message")).to_have_value("")
+        page.fill("#message", "再说一点")
+        page.keyboard.press("Control+Enter")
+        expect(page.locator("#messages .assistant")).to_have_count(2)
+        assert page.evaluate("calls.at(-1)") == {
+            "action": "chat", "handle": "a"*43, "body": {"message": "再说一点", "history": [
+                {"role": "user", "content": "Hello <script>42</script>"},
+                {"role": "assistant", "content": "Reply: Hello <script>42</script>"}]}}
+        if screenshots:
+            page.screenshot(path=TESTS / "mobile-alpha-chat.png")
+        page.reload()
+        page.tap('[data-tab="chat"]')
+        expect(page.locator("#messages .assistant")).to_have_count(2)
+        page.emulate_media(color_scheme="dark")
+        page.set_viewport_size({"width": 320, "height": 480})
+        check_layout(page)
+        page.tap("#new-chat")
+        page.fill("#message", "Another topic")
+        page.tap("#chat-send")
+        expect(page.locator("#messages .assistant")).to_have_count(1)
+        assert page.evaluate("calls.at(-1).body.history") == []
+        page.select_option("#history", index=2)
+        expect(page.locator("#messages .assistant")).to_have_count(2)
+        page.tap("#delete-chat")
+        page.keyboard.press("Escape")
+        expect(page.locator("#messages .assistant")).to_have_count(2)
+        page.tap("#delete-chat")
+        page.tap("#confirm")
+        expect(page.locator("#notice")).to_contain_text("已删除")
+        expect(page.locator("#history option")).to_have_count(2)
+        page.select_option("#history", index=1)
+        page.evaluate("window.delay=true")
+        page.fill("#message", "Pending")
+        page.tap("#chat-send")
+        page.wait_for_function("!!window.finish")
+        expect(page.locator("#chat-send")).to_be_disabled()
+        page.tap('[data-tab="sync"]')
+        page.tap("#forget")
+        page.tap("#confirm")
+        page.evaluate("window.deny=true; window.grant='b'")
+        page.tap("#connect")
+        page.fill("#code", "https://127.0.0.1:8789|" + "a"*64 + "|" + "b"*24)
+        page.tap("#confirm")
+        page.evaluate("window.finish()")
+        page.tap('[data-tab="chat"]')
+        expect(page.locator("#chat-help")).to_contain_text("未授权对话")
+        expect(page.locator("#message")).to_be_hidden()
+        expect(page.locator("#messages")).to_have_text("")
+        page.tap("#chat-connect")
+        page.tap("#disconnect")
+        page.tap("#confirm")
+        page.evaluate("window.deny=false; window.delay=false; window.grant='c'")
+        page.tap("#connect")
+        page.tap("#scan")
+        page.tap("#confirm")
+        page.tap('[data-tab="chat"]')
+        expect(page.locator("#message")).to_have_value("")
+        expect(page.locator("#history option")).to_have_count(1)
+        page.fill("#message", "Fresh start")
+        page.tap("#chat-send")
+        expect(page.locator("#messages .assistant")).to_have_count(1)
+        assert page.evaluate("calls.at(-1).body.history") == []
+        page.tap('[data-tab="library"]')
+        expect(page.locator("#notes li")).to_have_count(1)
+        assert not errors, errors
+        print("Passed: simulated camera and model, QR validation and approval, chat grant, retry, "
+              "history, clear, late response, revoke and re-pair in a real browser.")
     finally:
         context.close()
 
@@ -370,5 +531,6 @@ if __name__ == "__main__":
                 with peer(home) as isolated:
                     notification_failures(engine, *isolated)
                     native_failures(engine, isolated[0])
+                    native_chat(engine, isolated[0], flags.screenshots)
             finally:
                 engine.close()

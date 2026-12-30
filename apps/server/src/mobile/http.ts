@@ -32,9 +32,15 @@ async function jsonBody(req: IncomingMessage) {
   }
 }
 
-export type Approval = (device: string, response: ServerResponse) => Promise<Access>;
+export type Grant = { access: Access; targetId?: string; chatTarget?: string };
+export type Approval = (device: string, response: ServerResponse) => Promise<Access | Grant>;
+type DeviceHooks = {
+  paired: (id: string, grant: Grant) => void;
+  revoked: (id: string) => void;
+  chat: (id: string, body: unknown, response: ServerResponse) => Promise<{ text: string }>;
+};
 
-export function mobileHandler(library: MobileLibrary, origin: () => string, approve?: Approval) {
+export function mobileHandler(library: MobileLibrary, origin: () => string, approve?: Approval, hooks?: DeviceHooks) {
   return async (req: IncomingMessage, res: ServerResponse) => {
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Content-Security-Policy", "default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
@@ -50,26 +56,40 @@ export function mobileHandler(library: MobileLibrary, origin: () => string, appr
       if (host !== expected.host || (source !== undefined && source !== expected.origin)) throw new PeerError(403, "forbidden");
       const type = assets.get(url);
       if (!approve && type && req.method === "GET") {
-        const asset = url === "/icon.svg" ? "../../assets/brand/savalet-icon-light.svg" : "../mobile/public" + url;
+        const asset = url === "/icon.svg" ? "../../../../assets/brand/savalet-icon-light.svg" : "../../../mobile/public" + url;
         const data = await readFile(new URL(asset, import.meta.url));
         res.writeHead(200, { "Content-Type": type }).end(data);
         return;
       }
-      if (req.method !== "POST" || !routes.has(url)) throw new PeerError(404, "not_found");
+      const chat = approve && hooks && url === "/api/mobile/chat";
+      if (req.method !== "POST" || !(routes.has(url) || chat)) throw new PeerError(404, "not_found");
       if (site !== undefined && site !== "same-origin") throw new PeerError(403, "forbidden");
       const auth = req.headers.authorization;
       if (url !== "/api/mobile/pair") library.authenticate(auth);
       const body = await jsonBody(req);
       // Each privileged transaction rechecks the credential after the async body read.
-      let permission: Access = "append";
-      if (approve && url === "/api/mobile/pair") {
-        permission = await approve(library.validateInvite(body), res);
+      if (res.destroyed) return;
+      let result;
+      if (url === "/api/mobile/pair") {
+        const permission = approve ? await approve(library.validateInvite(body), res) : "append";
         if (res.destroyed) throw new PeerError(403, "denied");
+        const grant = typeof permission === "string" ? { access: permission } : permission;
+        const paired = library.pair(body, grant.access);
+        hooks?.paired(paired.deviceId, grant);
+        result = !hooks ? paired : { ...paired, chat: !!grant.targetId, chatTarget: grant.chatTarget };
+      } else if (chat) {
+        result = await hooks.chat(library.authenticate(auth), body, res);
+        library.authenticate(auth);
+      } else if (url === "/api/mobile/sync") {
+        result = library.sync(body, auth);
+      } else {
+        const id = library.authenticate(auth);
+        result = library.revoke(body, auth);
+        hooks?.revoked(id);
       }
-      const result = url === "/api/mobile/pair" ? library.pair(body, permission)
-        : url === "/api/mobile/sync" ? library.sync(body, auth) : library.revoke(body, auth);
       res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(result));
     } catch (error) {
+      if (res.destroyed || res.headersSent) return;
       const failure = error instanceof PeerError ? error : new PeerError(503, "unavailable");
       if (!req.complete) res.setHeader("Connection", "close");
       res.writeHead(failure.status, { "Content-Type": "application/json" }).end(JSON.stringify({ error: failure.message }));

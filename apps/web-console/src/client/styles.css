@@ -12319,6 +12319,53 @@ select:disabled { opacity: .6; cursor: not-allowed; }
 
 .v2-interop-mode-title { font-size: 14px; font-weight: 620; }
 .v2-interop-mode-desc { font-size: 12px; color: var(--ink-muted); }
+.sv-phone, .sv-phone-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  font-size: 14px;
+}
+.sv-phone { gap: 18px; padding-block: 6px; }
+.sv-phone-block { flex: 1 1 240px; }
+.sv-phone > .sv-phone-block { flex: 0 1 auto; }
+.sv-phone-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.sv-phone-row > .select-input { width: auto; max-width: 100%; }
+.sv-phone-row > .v2-btn-pill { min-height: 32px; height: auto; padding-block: 6px; }
+.sv-phone-active { color: var(--accent-teal); margin-inline-end: auto; }
+.sv-phone-device { border-top: 1px solid var(--line-subtle); padding-block-start: 12px; }
+.sv-phone summary { cursor: pointer; font-weight: 600; }
+.sv-phone-notes, .sv-phone-notes article { margin-block-start: 12px; }
+.sv-phone-notes p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 12em;
+  overflow: auto;
+  user-select: text;
+}
+.sv-phone-request {
+  border-radius: var(--r-card);
+  padding: 16px;
+  background: var(--bg-surface-soft);
+}
+.sv-phone-request label { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.sv-phone-request input { accent-color: var(--accent-teal); margin: 0; }
+.sv-phone-qr {
+  display: block;
+  width: min(240px, 100%);
+  margin-inline: auto;
+  aspect-ratio: 1;
+  background: white;
+  fill: black;
+  shape-rendering: crispEdges;
+  forced-color-adjust: none;
+}
 .v2-interop .v2-st-section { margin-bottom: 0; gap: 8px; }
 .v2-interop :is(.v2-st-section-head, .v2-code-card-head) { flex-wrap: wrap; }
 .v2-interop .v2-st-section-head > .v2-btn-row { flex-wrap: wrap; min-width: 0; max-width: 100%; }
@@ -12450,6 +12497,7 @@ select:disabled { opacity: .6; cursor: not-allowed; }
 }
 
 @container interop (max-width: 440px) {
+  .v2-interop-mode-grid { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .v2-ctxpack-filters { grid-template-columns: 1fr; gap: 8px; }
   .v2-ctxpack-dir-input { flex-basis: 100%; }
   .v2-ctxpack-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }

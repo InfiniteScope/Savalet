@@ -1,14 +1,9 @@
 // The portable companion and the checkout share the same peer, with no
 // workspace access or persistent desktop library enabled by this launcher.
-import { networkInterfaces } from "node:os";
 import { createInterface } from "node:readline/promises";
-import { checkHost } from "../apps/mobile-peer/secure.ts";
+import { mobileHosts } from "../apps/server/src/mobile/hosts.ts";
 
-const choices = [...new Set(Object.values(networkInterfaces()).flatMap(rows =>
-  (rows ?? []).flatMap(({ address, internal }) => {
-    if (internal) return [];
-    try { return [checkHost(address)]; } catch { return []; }
-  })))];
+const choices = mobileHosts();
 if (!choices.length) {
   console.error("没有找到可用的私网地址。请连接可信 Wi-Fi 后重试。Connect to a trusted private network and retry.");
   process.exitCode = 1;

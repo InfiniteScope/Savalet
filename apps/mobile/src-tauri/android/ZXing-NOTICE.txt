@@ -1,0 +1,10 @@
+Savalet Android uses these libraries to read pairing invitations offline.
+
+ZXing Android Embedded, JourneyApps and contributors
+https://github.com/journeyapps/zxing-android-embedded
+
+ZXing Core, ZXing authors
+https://github.com/zxing/zxing
+
+Both are distributed under the Apache License, Version 2.0.
+See LICENSE in this directory.

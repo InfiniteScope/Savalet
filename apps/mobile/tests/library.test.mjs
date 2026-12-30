@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { applyPage, canSend, forget, invitation, matches, noteFrom, paired, prepare } from "../public/library.js";
+import { applyPage, canSend, chatBody, forget, invitation, matches, noteFrom, paired, prepare, saveReply } from "../public/library.js";
 
 function session() {
   const peer = paired({ deviceId: "alpha", libraryId: "demo", scope: "mobile-demo", token: "x".repeat(43) }, "Test");
@@ -28,6 +28,40 @@ test("read-only grants cannot bind even a new local note to an upload", () => {
   assert.throws(() => prepare(state, peer, [local.id]), /changed/);
   assert.equal(state.notes.get(local.id).libraryId, undefined);
   assert.throws(() => paired({ ...peer, scope: "mobile-demo", access: "admin" }, "A"), /protocol/);
+});
+
+test("chat needs a separate grant and a visible model destination", () => {
+  const { peer, state } = session();
+  for (const grant of [{}, { chat: true }, { chat: "true", chatTarget: "X" }, { chat: true, chatTarget: "\u202edomain" }]) {
+    state.peer = paired({ ...peer, scope: "mobile-demo", ...grant }, "Test");
+    assert.equal(state.peer.chat, false);
+    assert.throws(() => chatBody(state, state.peer, "new", 0, "hello"), /chat_disabled/);
+  }
+});
+
+test("a chat includes only recent text from its own thread, scoped to this pairing and model", () => {
+  const { peer, state } = session();
+  Object.assign(peer, { chat: true, chatTarget: "test · local", access: "read" });
+  state.chats = [];
+  for (const text of [" ", "x".repeat(4001), "\ud800", "\0"])
+    assert.throws(() => chatBody(state, peer, "a", 0, text), /invalidMessage/);
+  saveReply(state, peer, "b", 0, "other thread", "other response");
+  for (let i = 0; i < 6; i++) saveReply(state, peer, "a", i * 2, "question " + i,
+    i === 5 ? "x".repeat(3999) + "📚" : "answer " + i);
+  const body = chatBody(state, peer, "a", 12, " new ");
+  assert.deepEqual(Object.keys(body), ["message", "history"]);
+  assert.equal(body.message, "new");
+  assert.equal(body.history.length, 8);
+  assert.deepEqual(body.history[0], { role: "user", content: "question 2" });
+  assert.deepEqual(body.history[7], { role: "assistant", content: "x".repeat(3999) });
+  assert.deepEqual(chatBody(state, peer, "new", 0, "hello").history, []);
+  assert.throws(() => saveReply(state, peer, "a", 10, "stale message", "stale answer"), /changed/);
+  for (const change of [{ token: "y".repeat(43) }, { deviceId: "new" }, { chatTarget: "other" }, { libraryId: "new" }]) {
+    assert.throws(() => saveReply(state, { ...peer, ...change }, "a", 12, "question", "answer"), /changed/);
+  }
+  forget(state);
+  assert.deepEqual(state.chats, []);
+  assert.throws(() => saveReply(state, peer, "a", 12, "question", "late answer"), /chat_disabled/);
 });
 
 test("plain text only, Unicode-safe search and consistent limits", () => {

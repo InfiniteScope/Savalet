@@ -3,6 +3,8 @@ import test from "node:test";
 import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { artifactDirectory } from "../artifacts.mjs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { build } from "esbuild";
 import { scanCommands } from "../../apps/server/src/agent-discovery.ts";
 import { distribution, bundleOptions } from "./package-unix.mjs";
 import { assessDistribution, createDmg, signingOptions } from "./macos-signing.mjs";
@@ -50,6 +52,25 @@ test("desktop Node bundles keep the terminal lean and resolve workers from scrip
   assert.ok(inputs.includes("scripts/desktop/runtime-home.mjs"));
   for (const input of inputs) assert.doesNotMatch(input, /^(apps\/(server|mcp-server|web-console)|plugins|node_modules)\//);
   for (const path of files) visit(path);
+});
+
+test("the split ESM desktop runtime can issue a pinned mobile invitation without OpenSSL", async t => {
+  const folder = mkdtempSync(join(artifactDirectory("tests"), "mobile-bundle-"));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  await build({
+    entryPoints: ["apps/server/src/mobile/pairing.ts"], outdir: folder,
+    outExtension: { ".js": ".mjs" }, platform: "node", target: "node24", format: "esm",
+    bundle: true, minify: true, splitting: true,
+    banner: { js: "import {createRequire as __create} from 'node:module';const require=__create(import.meta.url);" },
+  });
+  const { createMobilePairing } = await import(pathToFileURL(join(folder, "pairing.mjs")).href);
+  const mobile = createMobilePairing(() => undefined);
+  try {
+    const state = await mobile.apply({ action: "start", host: "127.0.0.1" });
+    assert.ok(state.running && state.qr?.size && state.invitation?.split("|")[1]?.length === 64);
+  } finally {
+    mobile.stop();
+  }
 });
 
 test("macOS and Linux use the matching native runtime and an architecture-specific filename", () => {

@@ -9,6 +9,17 @@ import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.SSLPeerUnverifiedException
 import javax.net.ssl.X509TrustManager
 
+internal val invitationCode = Regex("[A-Za-z0-9_-]{24}")
+private val certificatePin = Regex("[A-Fa-f0-9]{64}")
+
+// The scanner must not launch a link or return arbitrary QR contents to the WebView.
+internal fun validInvitation(text: String): Boolean {
+    if (text.length > 128) return false
+    val parts = text.split('|', limit = 4)
+    if (parts.size != 3 || !certificatePin.matches(parts[1]) || !invitationCode.matches(parts[2])) return false
+    return try { localHost(parts[0]); true } catch (_: Exception) { false }
+}
+
 internal fun certificateFailure(error: Throwable): Boolean =
     generateSequence(error) { it.cause }.take(12)
         .any { it is CertificateException || it is SSLPeerUnverifiedException }
@@ -33,7 +44,7 @@ internal fun localHost(origin: String): String {
 // The desktop invitation carries a SHA-256 pin for a single self-signed
 // certificate. Bind trust to this connection only. Preserve HTTPS host checks.
 internal fun peerFactory(pin: String, host: String): SSLSocketFactory {
-    require(pin.matches(Regex("[A-Fa-f0-9]{64}")))
+    require(certificatePin.matches(pin))
     val expected = pin.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
     val trust = object : X509TrustManager {
         override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()

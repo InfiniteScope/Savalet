@@ -6,8 +6,8 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { artifactDirectory } from "../../scripts/artifacts.mjs";
-import { mobileHandler } from "./http.ts";
-import { openLibrary, PeerError } from "./library.ts";
+import { mobileHandler } from "../server/src/mobile/http.ts";
+import { openLibrary, PeerError } from "../server/src/mobile/library.ts";
 import { checkHost, ephemeralIdentity, ownerApproval } from "./secure.ts";
 
 const { values } = parseArgs({ options: {

@@ -5,6 +5,12 @@ package does not replace the licenses of its dependencies, sample data or media.
 Earlier grants remain in effect. Use of the Savalet name and logo to imply an
 official distribution or endorsement is not granted by the software license.
 
+## Android test builds
+
+The optional QR scanner uses [ZXing Android Embedded](https://github.com/journeyapps/zxing-android-embedded)
+and [ZXing Core](https://github.com/zxing/zxing) under Apache-2.0.
+The APK includes notices and the license in its assets.
+
 ## Desktop distributions
 
 See `runtime/licenses/` in the installed application. The build copies license
@@ -13,6 +19,8 @@ and a per-target Rust dependency inventory with license texts in `Rust.txt`.
 The original notices of each component apply. The inventory excludes tools used
 only for building, and does not describe separately installed system libraries.
 
+- Desktop phone pairing loads [uqr](https://github.com/unjs/uqr) for QR generation and
+  [selfsigned](https://github.com/jfromaniello/selfsigned) to create an ephemeral certificate.
 - The optional local plugin runner uses [QuickJS](https://bellard.org/quickjs/)
   compiled to WebAssembly and [quickjs-emscripten](https://github.com/justjake/quickjs-emscripten).
   The desktop inventory includes the binding and single-file runtime notices.

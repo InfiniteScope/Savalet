@@ -30,6 +30,7 @@ const interop = [
   ["local", "本机接入", "Local clients", "MCP CLI 本机接入 本机 Agent 一键接入 自动接入 扫描 检测 重扫 重新扫描 自检 诊断 复制接入提示词 本机记录 智能 深度 补读 近 7 天 新消息事件 OpenCode Codex DSH Claude Code Kimi Code WorkBuddy Qoder ZCode CodeBuddy Marvis 马维斯 Copilot Kiro agents preferences scan connect doctor check diagnose local history learning smart deep new prompts"],
   ["pack", "导出简报", "Export brief", "静态 上下文 镜像 画像 场景 偏好 分区 context pack markdown"],
   ["manual", "手动配置", "Manual setup", "cli skill mcp stdio http 配置 示例 命令"],
+  ["mobile", "手机配对", "Pair a phone", "扫码 二维码 配对密钥 移动端 局域网 手机连接 同步 phone mobile Android QR code key pairing"],
 ] as const;
 
 const panels = [
@@ -74,7 +75,7 @@ export function settingsDestinations(query: string, language: UiLanguage, canMan
     matches([zh, en, aliases].join(" ")) ? [{ tab: "models" as const, id, label: language === "en" ? en : zh }] : []
   ) : [];
   const connections = canManage ? interop.flatMap(([id, zh, en, aliases]) =>
-    (id !== "local" || local) && matches([zh, en, aliases].join(" ")) ? [{ tab: "interop" as const, id, label: language === "en" ? en : zh }] : []
+    (local || (id !== "local" && id !== "mobile")) && matches([zh, en, aliases].join(" ")) ? [{ tab: "interop" as const, id, label: language === "en" ? en : zh }] : []
   ) : [];
   const updates = desktop && canManage && matches("版本更新 检查更新 自动检查 自动下载 手动下载 下载安装包 下载链接 官网 GitHub Releases 签名 desktop updates version manual download installer")
     ? [{ tab: "about" as const, id: "updates", label: language === "en" ? "Updates and downloads" : "版本更新与手动下载" }] : [];

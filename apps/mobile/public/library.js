@@ -2,6 +2,7 @@
 // that record to one library, even when the server's acknowledgement is lost.
 export const PAGE_SIZE = 20;
 export const MAX_TEXT = 8192;
+export const MAX_MESSAGE = 4000;
 const validId = value => typeof value === "string" && /^[\w-]{1,80}$/.test(value);
 
 export function noteFrom(text) {
@@ -21,8 +22,44 @@ export function paired(result, deviceName) {
   if (!validId(result?.libraryId) || !validId(result.deviceId) || result.scope !== "mobile-demo"
     || (result.access !== undefined && !["read", "append"].includes(result.access))
     || typeof result.token !== "string" || !/^[\w-]{43}$/.test(result.token)) throw Error("protocol");
+  // A note grant alone must never imply permission to forward messages.
+  const target = result.chatTarget;
+  const chat = result.chat === true && typeof target === "string" && target.trim().length > 0
+    && target.length <= 512 && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(target);
   return { libraryId: result.libraryId, deviceId: result.deviceId, token: result.token, deviceName,
-    access: result.access ?? "append", cursor: 0 };
+    access: result.access ?? "append", cursor: 0, chat, chatTarget: chat ? target.trim() : "" };
+}
+
+// A thread belongs to one grant and one destination. Recheck immediately before
+// dispatch and again inside the transaction that stores the reply.
+export function chatThread(state, expected, id, length) {
+  const peer = state.peer;
+  if (!peer?.chat || !peer.chatTarget) throw Error("chat_disabled");
+  if (!expected?.chat || peer.token !== expected.token || peer.libraryId !== expected.libraryId
+    || peer.deviceId !== expected.deviceId || peer.chatTarget !== expected.chatTarget) throw Error("changed");
+  const thread = state.chats.find(item => item.id === id);
+  if ((thread?.messages.length ?? 0) !== length || (thread && (thread.deviceId !== peer.deviceId
+    || thread.libraryId !== peer.libraryId || thread.target !== peer.chatTarget))) throw Error("changed");
+  return thread;
+}
+
+export function chatBody(state, expected, id, length, text) {
+  const thread = chatThread(state, expected, id, length);
+  const message = text.trim();
+  if (!message || message.length > MAX_MESSAGE || /[\0\ud800-\udfff]/u.test(message)) throw Error("invalidMessage");
+  const history = (thread?.messages ?? []).slice(-8).map(({ role, content }) => ({
+    role, content: content.slice(0, MAX_MESSAGE).replace(/[\ud800-\udbff]$/, ""),
+  }));
+  return { message, history };
+}
+
+export function saveReply(state, expected, id, length, message, reply) {
+  const thread = chatThread(state, expected, id, length);
+  if (typeof reply !== "string" || !reply.trim()) throw Error("protocol");
+  const messages = [...(thread?.messages ?? []), { role: "user", content: message },
+    { role: "assistant", content: reply.trim() }];
+  const next = { id, deviceId: expected.deviceId, libraryId: expected.libraryId, target: expected.chatTarget, messages };
+  state.chats = [next, ...state.chats.filter(item => item.id !== id)];
 }
 
 // A single invitation is copied out-of-band. Never load or navigate to its URL.
@@ -55,6 +92,7 @@ export function checkPeer(state, expected) {
 export function forget(state) {
   for (const [id, note] of state.notes) if (!note.local) state.notes.delete(id);
   state.peer = null;
+  state.chats = [];
 }
 
 export function prepare(state, expected, ids) {
@@ -126,20 +164,36 @@ export function transact(db, update, cache) {
     tx.onabort = () => reject(Error("storage"));
     peer.onsuccess = () => {
       if (revision.result && revision.result === cache?.revision) {
-        run(cache.notes);
+        run(cache.notes, cache.chats);
       } else {
         const records = notes.getAll();
-        records.onsuccess = () => run(new Map(records.result.map(note => [note.id, note])));
+        const chatIds = settings.get("chatIds");
+        const chats = settings.getAll(IDBKeyRange.bound("chat:", "chat;", false, true));
+        chats.onsuccess = () => {
+          const byId = new Map(chats.result.map(item => [item.id, item]));
+          const history = (chatIds.result ?? []).map(id => byId.get(id)).filter(Boolean);
+          run(new Map(records.result.map(note => [note.id, note])), history);
+        };
       }
     };
-    function run(previous) {
-      state = { peer: peer.result ?? null, notes: new Map(previous), revision: revision.result };
+    function run(previous, chats) {
+      state = { peer: peer.result ?? null, notes: new Map(previous), revision: revision.result, chats };
       if (!update) return;
       try {
         update(state);
         state.revision = crypto.randomUUID();
         settings.put(state.revision, "revision");
         if (state.peer !== peer.result) settings.put(state.peer, "peer");
+        if (state.chats !== chats) {
+          // Updating one conversation must not rewrite all previous transcripts.
+          const previousById = new Map(chats.map(item => [item.id, item]));
+          settings.put(state.chats.map(item => item.id), "chatIds");
+          for (const item of state.chats) {
+            if (item !== previousById.get(item.id)) settings.put(item, "chat:" + item.id);
+            previousById.delete(item.id);
+          }
+          for (const id of previousById.keys()) settings.delete("chat:" + id);
+        }
         for (const [id, note] of state.notes) if (previous.get(id) !== note) notes.put(note);
         for (const id of previous.keys()) if (!state.notes.has(id)) notes.delete(id);
       } catch (error) {

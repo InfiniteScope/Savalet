@@ -22,6 +22,8 @@
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M4 12h16M12 4v16"/></symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="m5 5 14 14M19 5 5 19"/></symbol>
     <symbol id="i-phone" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="3"/><path d="M11 18h2"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M6 4h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H9l-6 4V7a3 3 0 0 1 3-3ZM8 9h8M8 13h5"/></symbol>
+    <symbol id="i-scan" viewBox="0 0 24 24"><path d="M3 8V5a2 2 0 0 1 2-2h3m8 0h3a2 2 0 0 1 2 2v3m0 8v3a2 2 0 0 1-2 2h-3m-8 0H5a2 2 0 0 1-2-2v-3M3 12h18"/></symbol>
   </svg>
   <header>
     <img alt="" src="/icon-192.png" width="38" height="38">
@@ -58,6 +60,27 @@
       </div>
       <button id="add" class="primary"><svg aria-hidden="true"><use href="#i-plus"/></svg><span data-t="add"></span></button>
     </section>
+    <section id="chat" hidden>
+      <div id="chat-locked" class="panel">
+        <h2><svg aria-hidden="true"><use href="#i-chat"/></svg><span data-t="desktopChat"></span></h2>
+        <p id="chat-help"></p>
+        <button class="primary full" id="chat-connect"></button>
+      </div>
+      <div id="chat-ready" hidden>
+        <div class="threads">
+          <select id="history" data-label="history"></select>
+          <button class="icon secondary" id="new-chat" data-label="newChat"><svg aria-hidden="true"><use href="#i-plus"/></svg></button>
+          <button class="danger" id="delete-chat" data-t="deleteChat"></button>
+        </div>
+        <div id="messages" role="log" aria-live="polite" tabindex="0" data-label="chat"></div>
+        <div id="chat-status" role="status" hidden></div>
+        <div id="chat-target"></div>
+        <form id="chat-form">
+          <textarea id="message" rows="2" data-label="message" dir="auto" aria-describedby="chat-target"></textarea>
+          <button id="chat-send" class="primary" data-t="ask" disabled></button>
+        </form>
+      </div>
+    </section>
     <section id="sync" hidden>
       <div class="panel">
         <h2><svg aria-hidden="true"><use href="#i-phone"/></svg><span id="pair-status"></span></h2>
@@ -66,6 +89,7 @@
         <p data-t="demo" data-app="nativeDemo"></p>
         <button class="primary full" id="connect" data-t="connect"></button>
         <div id="paired" hidden>
+          <p id="chat-access"></p>
           <button class="primary full" id="receive"></button>
           <button class="secondary full" id="choose"></button>
           <p data-t="scope"></p>
@@ -84,6 +108,7 @@
   <nav>
     <button data-tab="library"><svg aria-hidden="true"><use href="#i-books"/></svg><span data-t="library"></span></button>
     <button data-tab="favorites"><svg aria-hidden="true"><use href="#i-save"/></svg><span data-t="favorites"></span></button>
+    <button data-tab="chat"><svg aria-hidden="true"><use href="#i-chat"/></svg><span data-t="chat"></span></button>
     <button data-tab="sync"><svg aria-hidden="true"><use href="#i-sync"/></svg><span data-t="sync"></span></button>
   </nav>
   <dialog id="sheet" aria-labelledby="sheet-title">
@@ -101,8 +126,9 @@
       </div>
       <div id="pair" hidden>
         <p data-t="pairHelp" data-app="nativeHelp"></p>
-        <label><span data-t="deviceName"></span><input id="name" autocomplete="off" maxlength="64"></label>
+        <button id="scan" class="secondary full" hidden><svg aria-hidden="true"><use href="#i-scan"/></svg><span data-t="scan"></span></button>
         <label><span data-t="code" data-app="invitation"></span><input id="code" autocomplete="off" type="password" autocapitalize="none" spellcheck="false"></label>
+        <label><span data-t="deviceName"></span><input id="name" autocomplete="off" maxlength="64"></label>
       </div>
       <p id="target" dir="ltr"></p><p id="warning"></p>
       <div id="send" hidden>

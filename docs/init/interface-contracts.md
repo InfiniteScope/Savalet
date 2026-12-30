@@ -755,3 +755,9 @@ SSE 中的提案带 `approval_id`、`call_id`、`tool_name`、`arguments: { agen
 - `POST /api/admin/desktop/window/{attention|companion-attention|test-attention}` 不接收通知文案或操作目标。自动提醒由宿主核实发起窗口状态，测试提醒可在前台发送。返回的 `delivery` 区分请求已提交给系统（`sent`，无法确认横幅是否出现）、原生浮窗已打开（`popup`）、系统暂不接受打扰（`quiet`）、前台免打扰（`foreground`）、已关闭（`disabled`）、系统拦截（`blocked`）、程序运行受限（`restricted`）和发送失败（`unavailable`）。
 - `POST /api/admin/desktop/capture` 需要悬浮窗和本地文件写入插件。传 `file_name`、`content_base64` 和可选 `mime`。返回 `file_name`、`text`、`warnings`。仅在本机预览，单文件 16 MiB，提取正文 256 KiB。不存为附件、不接收本机绝对路径作为读取指令。不可识别格式返回 415 `CAPTURE_UNSUPPORTED`，正文超限返回 413 `CAPTURE_TEXT_TOO_LARGE`。
 - 用户核对正文和位置后，`POST /api/admin/notes/confirm` 的 `source: "companion"` 只允许 `mode: "create"`。指定 `workspace_id`、无路径分隔符的 Markdown 文件名 `rel_path` 和 `content`。沿用工作区授权与写入校验，同名冲突不替换。写入成功后单独触发索引，索引失败只重试索引。
+
+### 手机临时配对
+
+仅本机直连的已认证主人可访问 `/api/admin/mobile-pairing`。GET 返回可选网卡、模型显示名、当前临时区、等待确认的设备和已授权列表。仅带 `?notes=1` 时返回最近 20 条笔记。邀请、二维码和状态不缓存。POST 接受 `start`（已分配的私网地址或测试回环地址）、`refresh`、`approve`、`deny`、`revoke`、`stop`。已开启后前端附当前 `sessionId`，旧会话返回 `MOBILE_STALE`。审批按请求编号选择只读或追加，对话须显式批准并匹配当前接收方。停用即清空。
+
+[手机 HTTPS 协议](../mobile-transport.md)使用单独监听端口，无权访问管理、知识库或工具接口。手机凭据仅限对应设备与临时区。没有新增 Rust 数据面 IPC 方法。

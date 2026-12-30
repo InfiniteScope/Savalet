@@ -48,7 +48,7 @@ node scripts/run-check.mjs node --test apps/mobile/tests/library.test.mjs
 python -B apps/mobile/tests/interaction.py --channel msedge
 ```
 
-浏览器验证需 Python Playwright 和已安装的 Edge，也可使用 `--channel chrome`。脚本启动独立端口和内存库，使用合成资料。可加 `--screenshots` 在 `artifacts/tests/` 留下截图。改动静态资源时同步更新 [sw.js](../apps/mobile/public/sw.js) 的缓存版本和[服务端白名单](../apps/mobile-peer/http.ts)，关闭旧标签页后重开。图标由仓库的 [SVG 母版](../assets/brand/savalet-icon-light.svg) 用桌面工程已有的 Tauri CLI 输出 192 和 512 像素规格。
+浏览器验证需 Python Playwright 和已安装的 Edge，也可使用 `--channel chrome`。脚本启动独立端口和内存库，使用合成资料。可加 `--screenshots` 在 `artifacts/tests/` 留下截图。改动静态资源时同步更新 [sw.js](../apps/mobile/public/sw.js) 的缓存版本和[服务端白名单](../apps/server/src/mobile/http.ts)，关闭旧标签页后重开。图标由仓库的 [SVG 母版](../assets/brand/savalet-icon-light.svg) 用桌面工程已有的 Tauri CLI 输出 192 和 512 像素规格。
 
 Windows 上 5 项逻辑测试及 Edge、Chrome 两轮浏览器交互均通过。每轮用两个独立浏览器环境连接真实回环 HTTP 服务和内存数据库，覆盖中英文、明暗主题、320 至 1152 像素视口、点击与键盘、离线刷新、取消与重试、单次码、选择上传、跨页撤销、服务重启换库及 201 条分批接收。断网、触摸与一次存储写失败由测试框架模拟。
 

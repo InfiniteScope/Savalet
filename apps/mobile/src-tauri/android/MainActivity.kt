@@ -8,6 +8,18 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 
 class MainActivity : TauriActivity() {
+    internal val scanner = PairScanner(this)
+
+    override fun onPause() {
+        scanner.close()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        scanner.cancel()
+        super.onDestroy()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
