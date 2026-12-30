@@ -140,7 +140,14 @@ $profileVars = @{
     ANDROID_HOME=$SdkRoot; ANDROID_SDK_ROOT=$SdkRoot; ANDROID_ADB_SERVER_PORT="$adbPort"
 }
 $prior = @{}
+# Even a read-only 'adb status' can start an ADB server. Serialize commands
+# against this specific AVD so a poll during shutdown cannot orphan a server.
+$gate = [Threading.Mutex]::new($false, "Local\SavaletLab-$port")
+$entered = $false
 try {
+    try { $entered = $gate.WaitOne([TimeSpan]::FromSeconds(210)) }
+    catch [Threading.AbandonedMutexException] { $entered = $true }
+    if (!$entered) { throw "Timed out waiting for a previous command on $Target." }
     foreach ($keyName in $profileVars.Keys) {
         $prior[$keyName] = [Environment]::GetEnvironmentVariable($keyName)
         [Environment]::SetEnvironmentVariable($keyName, $profileVars[$keyName])
@@ -197,15 +204,17 @@ try {
         }
         'stop' {
             Invoke-SavaletLabDevice shell reboot -p
-            & $adb -P $adbPort kill-server
             $deadline = [DateTime]::UtcNow.AddSeconds(40)
             while (Test-SavaletLabSession) {
                 if ([DateTime]::UtcNow -gt $deadline) { throw 'Emulator is still shutting down.' }
                 Start-Sleep -Seconds 1
             }
+            Stop-SavaletLabAdb
             Write-Output "$Target stopped. Test data retained in $lab"
         }
     }
 } finally {
+    if ($entered) { $gate.ReleaseMutex() }
+    $gate.Dispose()
     foreach ($keyName in $prior.Keys) { [Environment]::SetEnvironmentVariable($keyName, $prior[$keyName]) }
 }
