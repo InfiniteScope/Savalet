@@ -1,6 +1,10 @@
 // Track reachability independently of pairing. No timers or discovery in the background.
 export function phoneLink({ peer, check, changed, deliver, pending }) {
   let token, status, transport, flight, latest = 0, timer, delay, receipt;
+  function unschedule() {
+    clearTimeout(timer);
+    timer = undefined;
+  }
   let outstanding = false;
   try { outstanding = localStorage.getItem("pendingRemoval") === "1"; } catch { /* Optional UI hint only. */ }
   function target() {
@@ -10,7 +14,7 @@ export function phoneLink({ peer, check, changed, deliver, pending }) {
       latest++;
       status = undefined;
       transport = undefined;
-      clearTimeout(timer);
+      unschedule();
       delay = 4000;
     }
     return current;
@@ -23,22 +27,32 @@ export function phoneLink({ peer, check, changed, deliver, pending }) {
     return current.canRetire ? "pcCheck" : "connected";
   }
   function schedule() {
-    clearTimeout(timer);
-    if (document.hidden || !navigator.onLine || !target()?.canRetire || peer().confirmRequired) return;
+    // A health check also reports through begin(). Let its finally block
+    // schedule once, and never postpone a retry for other failed requests.
+    if (flight) return;
+    const p = target();
+    if (document.hidden || !navigator.onLine || !p?.canRetire || p.confirmRequired) return unschedule();
+    const online = status === "up";
+    if (online) delay = 4000;
     // Resolve stale connections on resume. Once connected ordinary traffic
     // supersedes the idle health check.
-    timer = setTimeout(probe, status === "up" ? 120000 : delay);
-    delay = status === "up" ? 4000 : Math.min(90000, delay * 2);
+    timer = setTimeout(() => {
+      timer = undefined;
+      if (!online) delay = Math.min(90000, delay * 2);
+      void probe();
+    }, online ? 120000 : delay);
   }
   function begin(p) {
     if (!p || target()?.token !== p.token) return () => {};
     const seq = ++latest;
     return (up, route) => {
       if (target()?.token !== p.token || seq !== latest) return;
+      const retryPending = !up && status === "down" && timer !== undefined;
+      if (!retryPending) unschedule();
       status = up ? "up" : "down";
       transport = route || p.transport;
       changed();
-      schedule();
+      if (!retryPending) schedule();
     };
   }
   async function probe() {
@@ -73,7 +87,9 @@ export function phoneLink({ peer, check, changed, deliver, pending }) {
   }
   function resume(scan = false) {
     changed();
-    if (document.hidden || !navigator.onLine) { clearTimeout(timer); clearTimeout(next); return; }
+    unschedule();
+    delay = 4000;
+    if (document.hidden || !navigator.onLine) { clearTimeout(next); return; }
     void probe();
     void flush(scan);
   }

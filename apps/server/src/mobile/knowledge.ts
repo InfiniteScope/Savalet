@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { IpcClientError, type Evidence, type FileRecord, type SavaletdClient } from "@savalet/contracts";
+import { focusExcerpt } from "@savalet/policy-core";
 import type { DocumentParserConfig, WorkspaceConfig } from "../config.ts";
 import type { PdfPage } from "../pdf-reader.ts";
 import { isPreviewSensitiveFile } from "../local-directory.ts";
@@ -32,6 +33,20 @@ export type MobileKnowledge = {
 
 const FILES = 20;
 const SEARCH = 10;
+const EXCERPT = 420;
+// Match in a smaller window, then leave room for an answer following a
+// heading, definition or list introduction. Keep the same wire budget.
+function searchExcerpt(text: string, query: string) {
+  if (text.length <= EXCERPT) return text;
+  const anchor = focusExcerpt(text, query, Math.floor(EXCERPT * 2 / 3));
+  let start = Math.min(anchor.start, text.length - EXCERPT + 1);
+  if (start && /[\udc00-\udfff]/.test(text.charAt(start))) start++;
+  const prefix = start ? "…" : "";
+  const limit = start + EXCERPT - prefix.length;
+  if (limit >= text.length) return prefix + text.slice(start);
+  return prefix + text.slice(start, limit - 1).replace(/[\ud800-\udbff]$/, "") + "…";
+}
+
 const LINES = 120;
 const CHARS = 8192;
 const safeKey = (value: unknown): value is string =>
@@ -310,12 +325,17 @@ export function createMobileKnowledge(
         const checked = await batches(rows, async ({ target, hit }) => {
           try {
             const start = hit.locator.start_line || 1;
-            const { item, result } = await verified(target, hit.doc_id, start, Math.min(start + 8, hit.locator.end_line ?? start));
+            // A hit can span many short PDF lines. Read the matching range
+            // (at most one reader page), including context after short headings.
+            // Use only the revalidated text, never the cached search payload.
+            const tail = hit.text.length < EXCERPT ? 8 : 0;
+            const end = Math.min(start + LINES - 1, (hit.locator.end_line ?? start) + tail);
+            const { item, result } = await verified(target, hit.doc_id, start, end);
             if (item.version !== hit.content_version || item.path !== hit.locator.path) {
               if (selected) throw conflict();
               return;
             }
-            const excerpt = result.evidence.text.trim().slice(0, 420).replace(/[\ud800-\udbff]$/, "");
+            const excerpt = searchExcerpt(result.evidence.text.trim(), request.q);
             if (excerpt) return { ...item, excerpt };
           } catch (error) {
             if (selected || offline(error)) throw error;

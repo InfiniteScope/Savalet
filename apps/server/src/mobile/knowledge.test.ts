@@ -171,6 +171,33 @@ test("files and search page by grant, omit hidden paths and never send the query
   assert.equal(more.items.length, 10);
 });
 
+test("phone search focuses on late matches in fresh long passages and includes context for short headings", async () => {
+  const { query, ipc, evidences } = fixture();
+  const first = evidences[0]!;
+  const lines = [...Array.from({ length: 24 }, (_, i) => "Repeated table row " + i + " 🌱"), "雨量计校准周期为六个月。"];
+  const read = async (end: number, text: string, q: string) => {
+    const hit = { ...first, locator: { ...first.locator, end_line: end }, text };
+    ipc.searchIndex = async () => ({ hits: [hit] });
+    ipc.sliceDocument = async ({ start_line, end_line }) => {
+      assert.equal(start_line, 1);
+      assert.ok(end_line! <= 120);
+      return { evidence: { ...hit, text: lines.slice(0, end_line).join("\n") }, truncated: false };
+    };
+    const result = await query({ op: "search", q });
+    assert.ok("items" in result);
+    const piece = result.items[0]!.excerpt!;
+    assert.ok(piece.length <= 420 && piece.isWellFormed());
+    assert.doesNotMatch(piece, /stale/);
+    return piece;
+  };
+  assert.match(await read(25, "stale ".repeat(120), "雨量计校准周期"), /六个月/);
+  lines.splice(0, lines.length, "Harbour timetable", "The last ferry leaves at sunset.");
+  assert.match(await read(1, "stale title", "Harbour timetable"), /sunset/);
+  const passage = "🌱".repeat(194) + "Packing list for a weekend hike: compass, whistle and drinking water." + "🌱".repeat(280);
+  lines.splice(0, lines.length, passage);
+  assert.match(await read(1, passage, "weekend hike packing list"), /compass, whistle and drinking water/);
+});
+
 test("a document search pins the verified source and returns only fresh slices from this version", async () => {
   const { query, ipc, id, evidences, files } = fixture(2);
   const first = evidences[0]!;

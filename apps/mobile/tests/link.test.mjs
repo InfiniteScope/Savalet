@@ -51,6 +51,32 @@ test("late responses cannot mark another phone session connected, no probes whil
   assert.equal(checks, 1);
 });
 
+test("one failed probe advances backoff once and other failures do not postpone recovery", async t => {
+  environment(t);
+  const p = { token: "A", canRetire: true };
+  let checks = 0;
+  const link = phoneLink({ ...noEffects, peer: () => p, check() {
+    checks++;
+    link.begin(p)(checks >= 3, "direct");
+  } });
+  link.resume();
+  await Promise.resolve();
+  t.mock.timers.tick(3000);
+  link.begin(p)(false);
+  t.mock.timers.tick(1000);
+  await Promise.resolve();
+  assert.equal(checks, 2);
+  t.mock.timers.tick(7999);
+  assert.equal(checks, 2);
+  t.mock.timers.tick(1);
+  await Promise.resolve();
+  assert.equal(link.label(), "pcDirect");
+  t.mock.timers.tick(119999);
+  assert.equal(checks, 3);
+  t.mock.timers.tick(1);
+  assert.equal(checks, 4);
+});
+
 test("offline revoke keeps only the pending indicator in web storage and can finish after restart", async t => {
   const { storage } = environment(t);
   let calls = 0;
