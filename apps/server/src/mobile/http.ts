@@ -10,8 +10,8 @@ const assets = new Map([
   ["/index.html", "text/html; charset=utf-8"],
   ["/app.css", "text/css; charset=utf-8"],
   ["/markdown.css", "text/css; charset=utf-8"],
-  ...["pdf", "profile", "transfer", "agent", "insights"].map(name => [`/${name}.css`, "text/css; charset=utf-8"] as const),
-  ...["app", "pdf", "profile", "transfer", "agent", "insights", "signals", "capture", "library", "i18n", "sw", "knowledge", "markdown", "markdown-parser"].map(name => [`/${name}.js`, "text/javascript; charset=utf-8"] as const),
+  ...["pdf", "profile", "transfer", "agent", "insights", "offline"].map(name => [`/${name}.css`, "text/css; charset=utf-8"] as const),
+  ...["app", "offline", "link", "pdf", "profile", "transfer", "agent", "insights", "signals", "capture", "library", "i18n", "sw", "knowledge", "markdown", "markdown-parser"].map(name => [`/${name}.js`, "text/javascript; charset=utf-8"] as const),
   ["/icon.svg", "image/svg+xml"], ["/icon-192.png", "image/png"], ["/icon-512.png", "image/png"],
   ["/manifest.webmanifest", "application/manifest+json"],
 ]);
@@ -41,9 +41,10 @@ async function jsonBody(req: IncomingMessage) {
   }
 }
 
-export type Grant = { access: Access; targetId?: string; chatTarget?: string; knowledgeIds?: string[]; agent?: boolean; upload?: boolean; digest?: boolean; profile?: boolean };
+export type Grant = { access: Access; targetId?: string; chatTarget?: string; knowledgeIds?: string[]; autoKnowledge?: boolean; agent?: boolean; upload?: boolean; digest?: boolean; profile?: boolean };
 export type Approval = (device: string, response: ServerResponse) => Promise<Access | Grant>;
 type DeviceHooks = {
+  relayHosts?: () => readonly string[];
   paired: (id: string, grant: Grant) => void;
   confirmed: (id: string) => void;
   revoked: (id: string) => void;
@@ -69,7 +70,8 @@ export function mobileHandler(library: MobileLibrary, origin: () => string, appr
       // Match the externally configured origin exactly. Never infer it from forwarding headers.
       const { host, origin: source, "sec-fetch-site": site } = req.headers;
       if (approve && (source !== undefined || site !== undefined)) throw new PeerError(403, "forbidden");
-      if (host !== expected.host || (source !== undefined && source !== expected.origin)) throw new PeerError(403, "forbidden");
+      const previous = !!host && !!approve && hooks?.relayHosts?.().includes(host);
+      if ((!previous && host !== expected.host) || (source !== undefined && source !== expected.origin)) throw new PeerError(403, "forbidden");
       const type = assets.get(url);
       if (!approve && type && req.method === "GET") {
         const asset = url === "/icon.svg" ? "../../../../assets/brand/savalet-icon-light.svg" : "../../../mobile/public" + url;
@@ -84,7 +86,7 @@ export function mobileHandler(library: MobileLibrary, origin: () => string, appr
       if (req.method !== "POST" || !(routes.has(url) || chat || confirm || knowledge || extra)) throw new PeerError(404, "not_found");
       if (site !== undefined && site !== "same-origin") throw new PeerError(403, "forbidden");
       const auth = req.headers.authorization;
-      if (url !== "/api/mobile/pair") library.authenticate(auth);
+      if (url !== "/api/mobile/pair") library.authenticate(auth, false, url === "/api/mobile/revoke");
       const body = await jsonBody(req);
       // Each privileged transaction rechecks the credential after the async body read.
       if (res.destroyed) return;
@@ -93,7 +95,7 @@ export function mobileHandler(library: MobileLibrary, origin: () => string, appr
         const permission = approve ? await approve(library.validateInvite(body), res) : "append";
         if (res.destroyed) throw new PeerError(403, "denied");
         const grant = typeof permission === "string" ? { access: permission } : permission;
-        const paired = library.pair(body, grant.access);
+        const paired = library.pair(body, grant.access, !!hooks);
         hooks?.paired(paired.deviceId, grant);
         result = !hooks ? paired : { ...paired, confirmRequired: true, chat: !!grant.targetId,
           chatTarget: grant.chatTarget, capabilities: hooks.capabilities(paired.deviceId) };
@@ -118,7 +120,7 @@ export function mobileHandler(library: MobileLibrary, origin: () => string, appr
         result = library.sync(body, auth);
         hooks?.confirmed(library.authenticate(auth));
       } else {
-        const id = library.authenticate(auth);
+        const id = library.authenticate(auth, false, true);
         result = library.revoke(body, auth);
         hooks?.revoked(id);
       }

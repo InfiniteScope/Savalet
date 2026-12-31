@@ -5,6 +5,7 @@ import java.security.MessageDigest
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import javax.net.ssl.SSLContext
+import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.SSLPeerUnverifiedException
 import javax.net.ssl.X509TrustManager
@@ -46,6 +47,14 @@ internal data class PeerRoute(
 
     val relayUrl: String? get() = if (relayId.isEmpty()) null else
         "wss://" + relayDomain(relayHost.ifEmpty { DEFAULT_RELAY }) + "/mobile-link/v1/phone/" + relayId
+
+    // Only the authenticated host can update these. The device identity and
+    // user-approved relay room are never read from the new address list.
+    fun refreshOrigins(newOrigins: List<String>): PeerRoute {
+        require(!legacy && newOrigins.size in 1..4)
+        require(newOrigins.none { localHost(it) == "127.0.0.1" })
+        return copy(origins = newOrigins.toList())
+    }
 }
 
 // The scanner must not launch a link or return arbitrary QR contents to the WebView.
@@ -85,8 +94,30 @@ internal fun localHost(origin: String): String {
     return host
 }
 
+// Persistent peers include a single, reserved identity SAN. A new DHCP
+// address may use that identity, never an arbitrary name or wildcard. Older
+// certificates still require the exact IPv4 SAN used at pairing.
+internal fun peerNames(names: Collection<List<*>>?, host: String): Boolean =
+    names?.any { name ->
+        (name.getOrNull(0) == 7 && name.getOrNull(1) == host) ||
+        (name.getOrNull(0) == 2 && name.getOrNull(1) == "peer.savalet.invalid")
+    } == true
+
+// Android's default IPv4 verifier ignores the persistent identity SAN.
+// Verify the exact URL host and the single pinned leaf again, including
+// on any TLS session resumption. Never modify global TLS defaults.
+internal fun peerVerifier(host: String, trust: X509TrustManager) = HostnameVerifier { hostname, session ->
+    if (host != hostname) return@HostnameVerifier false
+    try {
+        val leaf = session.peerCertificates.singleOrNull() as? X509Certificate
+            ?: return@HostnameVerifier false
+        trust.checkServerTrusted(arrayOf(leaf), leaf.publicKey.algorithm)
+        true
+    } catch (_: Exception) { false }
+}
+
 // The desktop invitation carries a SHA-256 pin for a single self-signed
-// certificate. Bind trust to this connection only. Preserve HTTPS host checks.
+// certificate. Bind trust to this connection only.
 internal fun peerTrust(pin: String, host: String): X509TrustManager {
     require(certificatePin.matches(pin))
     val expected = pin.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
@@ -101,7 +132,7 @@ internal fun peerTrust(pin: String, host: String): X509TrustManager {
             val digest = MessageDigest.getInstance("SHA-256").digest(leaf.encoded)
             if (!MessageDigest.isEqual(expected, digest)) throw CertificateException("Unpaired certificate")
             leaf.checkValidity()
-            if (leaf.subjectAlternativeNames?.any { it[0] == 7 && it[1] == host } != true) {
+            if (!peerNames(leaf.subjectAlternativeNames, host)) {
                 throw CertificateException("Wrong device address")
             }
             leaf.verify(leaf.publicKey)

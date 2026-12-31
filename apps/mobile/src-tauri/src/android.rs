@@ -21,9 +21,9 @@ async fn mobile_request(
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
     });
     let valid = match action.as_str() {
-        "share" | "scan" => handle.is_none() && body.as_object().is_some_and(|map| map.is_empty()),
+        "share" | "scan" | "deliver_revocations" => handle.is_none() && body.as_object().is_some_and(|map| map.is_empty()),
         "share_ack" | "pair" => handle.is_none() && body.is_object(),
-        "confirm" => handle.is_some() && body.as_object().is_some_and(|map| map.is_empty()),
+        "confirm" | "retire" => handle.is_some() && body.as_object().is_some_and(|map| map.is_empty()),
         "sync" | "chat" | "knowledge" | "transfer" | "profile" | "digest" => {
             handle.is_some() && body.is_object()
         }

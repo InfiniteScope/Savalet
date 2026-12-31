@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import https from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -33,7 +33,9 @@ test("relay access requires explicit valid local configuration and cannot be sup
   writeFileSync(file, JSON.stringify(valid));
   assert.deepEqual(relayConfig(file), valid);
   for (const config of [undefined, { ...valid, until: Date.now() - 1 }]) {
-    const peer = createMobilePairing(() => undefined, config);
+    const dataDir = mkdtempSync(join(tmpdir(), "mobile-relay-"));
+  const create = () => createMobilePairing(() => undefined, config, undefined, { dataDir });
+  let peer = create();
     t.after(() => peer.stop());
     assert.equal(peer.status().relayAvailable, false);
     assert.equal(JSON.stringify(peer.status()).includes(valid.token), false);
@@ -129,10 +131,14 @@ test("relay forwards exact binary frames in both directions and bounds per-link 
   assert.equal(stats.bytes, 200);
 });
 
-test("phone pairs over pinned HTTPS and confirms after the local WSS relay reconnects", { timeout: 15_000 }, async t => {
+for (const remember of [false, true]) test(remember
+  ? "a paired phone reuses the same pinned WSS relay and device grant after desktop restart"
+  : "phone pairs over pinned HTTPS and confirms after the local WSS relay reconnects", { timeout: 15_000 }, async t => {
   const config = { host: "relay.example.org", token: randomId(32), until: Date.now() + 60_000 };
   const service = createRelay(config.token);
-  const peer = createMobilePairing(() => undefined, config);
+  const dataDir = mkdtempSync(join(tmpdir(), "mobile-relay-"));
+  const create = () => createMobilePairing(() => undefined, config, undefined, { dataDir });
+  let peer = create();
   const identity = await signer.generate([{ name: "commonName", value: config.host }], {
     keyType: "ec", curve: "P-256", algorithm: "sha256",
     extensions: [{ name: "subjectAltName", altNames: [{ type: 2, value: config.host }] }],
@@ -143,7 +149,7 @@ test("phone pairs over pinned HTTPS and confirms after the local WSS relay recon
     if (req.url?.startsWith("/mobile-link/v1/desktop/")) controls.push(socket);
     service.http.emit("upgrade", req, socket, head);
   });
-  t.after(() => { peer.stop(); service.close(); proxy.close(); });
+  t.after(() => { peer.stop(); service.close(); proxy.close(); rmSync(dataDir, { recursive: true, force: true }); });
   proxy.listen(0, "127.0.0.1");
   await once(proxy, "listening");
   const address = proxy.address();
@@ -154,7 +160,7 @@ test("phone pairs over pinned HTTPS and confirms after the local WSS relay recon
     assert.equal(opts.host, config.host);
     return request({ ...opts, host: "127.0.0.1", port: address.port, servername: config.host, ca: identity.cert });
   });
-  const state = await peer.apply({ action: "start", host: "127.0.0.1", relay: true });
+  const state = await peer.apply({ action: "start", host: "127.0.0.1", relay: true, remember });
   const [format, origin, pin, code, room, relay] = state.invitation!.split("|");
   assert.equal(format, "sv3");
   assert.equal(relay, config.host);
@@ -195,10 +201,19 @@ test("phone pairs over pinned HTTPS and confirms after the local WSS relay recon
   controls[0]!.destroy();
   await online(2);
   assert.equal(peer.status().devices[0]?.confirmed, false);
-  assert.deepEqual(await post("confirm", {}, token), { ok: true, capabilities: { stream: true, knowledge: false } });
+  const expected = { ok: true, capabilities: { stream: true, knowledge: false, ...(remember && { remembered: true }) } };
+  assert.deepEqual(await post("confirm", {}, token), expected);
   assert.equal(peer.status().devices[0]?.confirmed, true);
   assert.equal(peer.status().devices[0]?.transport, "relay");
   assert.equal(service.stats.links, 2);
+  if (remember) {
+    peer.stop();
+    peer = create();
+    await peer.resume();
+    await online(3);
+    assert.equal(peer.status().invitation, undefined);
+    assert.deepEqual(await post("confirm", {}, token), expected);
+  }
   const now = Date.now();
   config.until = now - 1;
   assert.equal(peer.status().relayState, "expired");

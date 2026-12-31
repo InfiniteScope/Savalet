@@ -21,6 +21,7 @@ window.__TAURI_INTERNALS__ = {invoke: async (_, {action, body, handle}) => {
     const title = "Mobile-" + (id === "draft" ? "a" : "b").repeat(36) + ".md";
     return {workspaceId:"shared",docId:id,readable:true,version,title,path:title};
   };
+  if (action === "deliver_revocations" && !handle && !Object.keys(body).length) return ok({pending:0});
   if (action === "share" && !handle) return ok(window.share || {});
   if (action === "share_ack" && !handle && body.id === window.share?.id) {
     window.share = null;
@@ -104,7 +105,7 @@ def check(browser, origin, english):
         page.tap("#connect")
         page.fill("#code", "https://127.0.0.1:8789|" + "a"*64 + "|" + "b"*24)
         page.tap("#confirm")
-        expect(page.locator("#connection")).to_have_text(tr("已配对", "Paired"))
+        expect(page.locator("#connection")).to_have_text(tr("电脑在线 · 直连", "Online · direct"))
         tab("library")
         page.tap("#notes .preview")
         page.tap("#note-upload")

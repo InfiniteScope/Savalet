@@ -1514,8 +1514,15 @@ export async function createSavaletServer(
     env.SAVALET_PACKAGED_ROOT && env.SAVALET_HOME
       ? join(env.SAVALET_HOME, "config", "mobile-relay.json")
       : env.SAVALET_MOBILE_RELAY_CONFIG,
-  ) : undefined, createMobileKnowledge(options.ipc, () => config.workspaces.filter(ws => !!originalScope(ws.id)), () => folderEpoch,
+  ) : undefined, createMobileKnowledge(options.ipc, () => {
+    if (deployment.mode !== "local") return [];
+    // Same scope gate as originalScope, computed once per request for all folders.
+    const visible = new Set(ownerVisibleScopes(config));
+    return config.workspaces.filter(ws => !ws.visibility.startsWith("blog-public") && visible.has(ws.visibility));
+  }, () => folderEpoch,
     () => config.document_parser), {
+    ...(deployment.mode === "local" && config.local_admin.enabled && !isIsolatedTestDataDir &&
+      { dataDir: resolvedDataDir }),
     ...(discovery && { digest: () => discovery!.mobileDigest() }),
     profile: createMobileProfile(() => services.profile_user),
     async write({ workspace, path, text, update, valid }) {
@@ -4169,6 +4176,7 @@ export async function createSavaletServer(
     if (!update.ok) return sendFailure(res, 502, "WORKSPACE_UPDATE_FAILED", { message: update.message });
 
     config.workspaces = deduplicateWorkspaces([...config.workspaces, workspace]);
+    mobile.registrationsChanged();
     addMcpScopesForWorkspace(workspace);
     const persisted = persistLocalWorkspaces(localConfigPath, config.workspaces);
     knowledgeOrg.syncWithWorkspaces(config.workspaces);
@@ -4204,6 +4212,7 @@ export async function createSavaletServer(
     }
     const removedAliases = new Set(workspaceScopeAliases(workspace));
     config.workspaces = config.workspaces.filter((item) => item.id !== workspaceId);
+    mobile.registrationsChanged();
     const remainingAliases = new Set(config.workspaces.flatMap(workspaceScopeAliases));
     replaceMcpScopes([
       ...config.mcp.allowed_scopes.filter(
@@ -4341,7 +4350,7 @@ export async function createSavaletServer(
         if (payload) {
           // Keep the cookie retryable if durable revocation failed.
           if (!revokedSessions.revoke(payload)) throw new SessionStateUnavailable();
-          mobile.stop();
+          mobile.pause();
           localAutoSessions.delete(payload.sid);
         }
       }
@@ -4566,7 +4575,7 @@ export async function createSavaletServer(
       if (req.method === "GET") return sendJson(res, 200, mobile.status(url.searchParams.get("notes") === "1"));
       if (req.method !== "POST") return sendMethodNotAllowed(res, "GET, POST");
       if (!/^application\/json(?:;|$)/i.test(req.headers["content-type"] ?? "")) return sendFailure(res, 415, "INVALID_BODY");
-      const body = await readJsonBody(req, 8192);
+      const body = await readJsonBody(req, 64 * 1024);
       if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
       try {
         return sendJson(res, 200, await mobile.apply(body.value,
@@ -5788,6 +5797,7 @@ export async function createSavaletServer(
       }
       const removedWs = config.workspaces.find((item) => item.id === workspaceId);
       config.workspaces = config.workspaces.filter((item) => item.id !== workspaceId);
+      mobile.registrationsChanged();
       if (removedWs) {
         const removedAliases = new Set(workspaceScopeAliases(removedWs));
         const remainingAliases = new Set(config.workspaces.flatMap(workspaceScopeAliases));
@@ -5966,6 +5976,7 @@ export async function createSavaletServer(
       const removedWorkspaces = config.workspaces.filter((item) => removedSet.has(item.id));
       const removedAliases = new Set(removedWorkspaces.flatMap(workspaceScopeAliases));
       config.workspaces = config.workspaces.filter((item) => !removedSet.has(item.id));
+      mobile.registrationsChanged();
       const remainingAliases = new Set(config.workspaces.flatMap(workspaceScopeAliases));
       replaceMcpScopes([
         ...config.mcp.allowed_scopes.filter(
@@ -9321,7 +9332,7 @@ export async function createSavaletServer(
   let closing: Promise<void> | undefined;
   const instance: SavaletServer = {
     historyChanged: id => agentLearning?.notify(id),
-    canSleep: () => inFlightRoutes === 0 && !toolVectors.pending && !approvalRegistry.hasPending() && !agentBridge.hasPending() && !agentLearning?.blocksSleep &&
+    canSleep: () => !mobile.running() && inFlightRoutes === 0 && !toolVectors.pending && !approvalRegistry.hasPending() && !agentBridge.hasPending() && !agentLearning?.blocksSleep &&
       !profileSyncInFlight && profileJobs.size === 0 && !discovery?.isBusy() && !offline?.isBusy(),
     server,
     config,
@@ -9348,6 +9359,7 @@ export async function createSavaletServer(
       if (!agentLearning) options.history_host?.([]);
       agentLearning?.start();
       discovery?.start();
+      void mobile.resume();
       return address;
     },
     close(): Promise<void> {

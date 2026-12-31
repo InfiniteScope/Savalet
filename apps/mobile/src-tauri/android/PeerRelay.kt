@@ -56,18 +56,21 @@ private val relayClient by lazy {
 internal class PeerRelay : WebSocketListener(), Closeable {
     private val ready = CountDownLatch(1)
     private val running = AtomicBoolean()
+    private val closed = AtomicBoolean()
     private val bytes = AtomicInteger()
     @Volatile private var bridge: Socket? = null
     @Volatile private var ws: WebSocket? = null
 
     fun connect(route: PeerRoute) {
         val request = Request.Builder().url(requireNotNull(route.relayUrl)).build()
+        if (closed.get()) throw IOException("Cancelled")
         ws = relayClient.newWebSocket(request, this)
+        if (closed.get()) ws?.cancel()
         if (!ready.await(10, TimeUnit.SECONDS) || !running.get()) throw IOException("Relay unavailable")
     }
 
     override fun onMessage(webSocket: WebSocket, text: String) {
-        if (text != "ready" || !running.compareAndSet(false, true)) return close()
+        if (closed.get() || text != "ready" || !running.compareAndSet(false, true)) return close()
         ready.countDown()
     }
 
@@ -88,6 +91,7 @@ internal class PeerRelay : WebSocketListener(), Closeable {
     }
 
     override fun close() {
+        closed.set(true)
         running.set(false)
         ready.countDown()
         try { bridge?.close() } catch (_: IOException) { /* already closed */ }

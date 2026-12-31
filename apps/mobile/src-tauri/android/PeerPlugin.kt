@@ -29,13 +29,14 @@ private val tokenFormat = Regex("[A-Za-z0-9_-]{43}")
 
 // Only a random handle crosses into the webview. A paired endpoint, pin and
 // bearer are one encrypted record. Keep them separate from the browser cache.
-private class Vault(context: Context) {
-    private val prefs = context.getSharedPreferences("peer", Context.MODE_PRIVATE)
+private class Vault(context: Context, name: String = "peer") {
+    private val prefs = context.getSharedPreferences(name, Context.MODE_PRIVATE)
+    private val alias = if (name == "peer") KEY_ALIAS else "$KEY_ALIAS.$name"
     private val store get() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
 
     fun save(record: JSONObject) {
-        val key = store.getKey(KEY_ALIAS, null) as? SecretKey ?: run {
-            val spec = KeyGenParameterSpec.Builder(KEY_ALIAS,
+        val key = store.getKey(alias, null) as? SecretKey ?: run {
+            val spec = KeyGenParameterSpec.Builder(alias,
                 KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                 .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
@@ -56,7 +57,7 @@ private class Vault(context: Context) {
     fun load(): JSONObject? {
         val encoded = prefs.getString("sealed", null) ?: return null
         val bytes = Base64.decode(encoded, ENCODING)
-        val key = store.getKey(KEY_ALIAS, null) as? SecretKey ?: return null
+        val key = store.getKey(alias, null) as? SecretKey ?: throw IllegalStateException("vault_unavailable")
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, bytes, 0, 12))
         return JSONObject(String(cipher.doFinal(bytes, 12, bytes.size - 12), Charsets.UTF_8))
@@ -77,7 +78,7 @@ private class Vault(context: Context) {
         check(prefs.edit().clear().commit())
         phonePath.forget(handle)
         // A temporarily inaccessible key by itself cannot recover the deleted record.
-        try { store.deleteEntry(KEY_ALIAS) } catch (_: Exception) { /* no ciphertext remains */ }
+        try { store.deleteEntry(alias) } catch (_: Exception) { /* no ciphertext remains */ }
         return true
     }
 }
@@ -92,12 +93,73 @@ class PeerPlugin(activity: Activity) : Plugin(activity) {
     private val host = activity as MainActivity
     private val vault = Vault(activity.applicationContext)
 
+    // Stored separately from the device credential. A ticket is useful only
+    // at /revoke. The token used for reading or chatting is never queued.
+    private val pending = Vault(activity.applicationContext, "revocations")
+    private fun tickets(): MutableList<JSONObject> {
+        val items = pending.load()?.getJSONArray("items") ?: return mutableListOf()
+        val now = System.currentTimeMillis()
+        return MutableList(items.length()) { items.getJSONObject(it) }
+            .filterTo(mutableListOf()) { it.getLong("until") > now }
+    }
+    private fun storeTickets(items: List<JSONObject>) {
+        if (items.isEmpty()) pending.forget("revocations")
+        else pending.save(JSONObject().put("handle", "revocations").put("items", JSONArray(items)))
+    }
+
+    private fun retire(record: JSONObject): JSObject {
+        val handle = record.getString("handle")
+        synchronized(vaultLock) {
+            val current = vault.load()
+            if (current != null && current.optString("handle") != handle) return error(409, "changed")
+            val items = tickets()
+            val secret = record.getString("revokeToken")
+            if (items.none { it.optString("revokeToken") == secret }) {
+                if (items.size >= 16) return error(507, "queue_full")
+                val ticket = JSONObject()
+                for (field in listOf("origin", "origins", "pin", "relayId", "relayHost", "revokeToken", "discover")) {
+                    if (record.has(field)) ticket.put(field, record.get(field))
+                }
+                ticket.put("until", System.currentTimeMillis() + 90L * 86400000)
+                items.add(ticket)
+                storeTickets(items)
+            }
+            check(vault.forget(handle))
+        }
+        active.get()?.second?.cancel()
+        return result(200, JSONObject().put("ok", true))
+    }
+
+    private fun deliverRevocations(): JSObject {
+        // Only the encrypted, device-bound queue determines the destination.
+        // Idle foreground checks process one ticket and rotate on failure.
+        val item = synchronized(vaultLock) { tickets().firstOrNull() }
+            ?: return result(200, JSONObject().put("pending", 0))
+        val secret = item.getString("revokeToken")
+        val done = try {
+            val reply = post(routeOf(item), "revoking", "revoke", secret, "{}".toByteArray(),
+                discovery = if (item.optBoolean("discover")) PeerDiscovery.forDevice(host.applicationContext) else null)
+            reply.status == 401 || (reply.status == 200 && JSONObject(reply.text).opt("ok") == true)
+        } catch (_: Exception) { false }
+        val size = synchronized(vaultLock) {
+            val items = tickets()
+            if (items.removeAll { it.getString("revokeToken") == secret }) {
+                if (!done) items.add(item)
+                if (items.size > 1 || done) storeTickets(items)
+            }
+            items.size
+        }
+        return result(200, JSONObject().put("pending", size))
+    }
+
     // Recreating an Activity must not allow a late response to overwrite a
     // newer pairing. No thread is created until the user asks to synchronise.
     companion object {
         private val io = Executors.newCachedThreadPool()
         private val vaultLock = Any()
         private val mutations = Semaphore(1)
+        private val outbox = Semaphore(1)
+        private val localRemoval = Semaphore(1)
         private val reads = Semaphore(2)
         private val active = AtomicReference<Pair<MainActivity, PeerStream>?>()
 
@@ -141,6 +203,8 @@ class PeerPlugin(activity: Activity) : Plugin(activity) {
         // The relay allows four independent requests. Keep one slot free for
         // chat even while a knowledge page and a permission check are loading.
         val lane = when (action) {
+            "deliver_revocations" -> outbox
+            "retire", "forget" -> localRemoval
             "knowledge", "profile", "digest" -> reads
             "chat-stream" -> null
             else -> mutations
@@ -173,10 +237,24 @@ class PeerPlugin(activity: Activity) : Plugin(activity) {
         }
     }
 
+    private fun routeOf(target: JSONObject): PeerRoute {
+        val origin = target.getString("origin")
+        val pin = target.getString("pin")
+        // Subsequent calls may never override routing through the request body.
+        val addresses = target.optJSONArray("origins")
+        if (target.has("origins")) require(addresses != null && addresses.length() in 1..4)
+        val origins = if (addresses == null) listOf(origin)
+            else List(addresses.length()) { addresses.getString(it) }
+        require(origins.first() == origin)
+        return PeerRoute(origins, pin, target.optString("relayId"), target.optString("relayHost"),
+            legacy = addresses == null || (origins.size == 1 && java.net.URI(origin).port == -1))
+    }
+
     private fun dispatch(input: JSONObject, stream: PeerStream?): JSObject {
         val action = input.getString("action")
         val body = input.getJSONObject("body")
-        require(action in setOf("pair", "confirm", "sync", "chat", "chat-stream", "knowledge", "profile", "digest", "transfer", "forget", "revoke"))
+        require(action in setOf("pair", "confirm", "sync", "chat", "chat-stream", "knowledge", "profile", "digest", "transfer", "forget", "revoke", "retire", "deliver_revocations"))
+        if (action == "deliver_revocations") return deliverRevocations()
         val pairing = action == "pair"
         val handle = if (pairing) null else input.getString("handle").also { require(tokenFormat.matches(it)) }
         val target = if (handle == null) body else try {
@@ -189,20 +267,15 @@ class PeerPlugin(activity: Activity) : Plugin(activity) {
             // store or a local I/O failure must preserve offline notes.
             val stored = synchronized(vaultLock) { vault.load() } ?: return error(503, "vault_unavailable")
             if (stored.getString("handle") != handle) return error(409, "changed")
+            if (action == "retire") return retire(stored)
             stored
         } catch (_: Exception) {
             return error(503, "vault_unavailable")
         }
-        val origin = target.getString("origin")
-        val pin = target.getString("pin")
-        // Subsequent calls may never override routing through the request body.
-        val addresses = target.optJSONArray("origins")
-        if (target.has("origins")) require(addresses != null && addresses.length() in 1..4)
-        val origins = if (addresses == null) listOf(origin)
-            else List(addresses.length()) { addresses.getString(it) }
-        require(origins.first() == origin)
-        val route = PeerRoute(origins, pin, target.optString("relayId"), target.optString("relayHost"),
-            legacy = addresses == null || (origins.size == 1 && java.net.URI(origin).port == -1))
+        val route = routeOf(target)
+        val origins = route.origins
+        val origin = origins.first()
+        val pin = route.pin
         val payload = when (action) {
             "pair" -> {
                 val code = body.getString("code")
@@ -220,7 +293,8 @@ class PeerPlugin(activity: Activity) : Plugin(activity) {
         }
         val token = if (pairing) null else target.getString("token")
         val localHandle = handle ?: Base64.encodeToString(ByteArray(32).also { SecureRandom().nextBytes(it) }, ENCODING)
-        val response = post(route, localHandle, action, token, payload.toString().toByteArray(), stream)
+        val response = post(route, localHandle, action, token, payload.toString().toByteArray(), stream,
+            discovery = if (!pairing && target.optBoolean("discover")) PeerDiscovery.forDevice(host.applicationContext) else null)
         val status = response.status
         val data = try { JSONObject(response.text) } catch (_: Exception) { throw DeliveryUnknown() }
         fun success(value: JSONObject): JSObject {
@@ -228,6 +302,8 @@ class PeerPlugin(activity: Activity) : Plugin(activity) {
                 data.optJSONObject("capabilities")?.let { caps ->
                     value.put("capabilities", JSONObject().put("stream", caps.opt("stream") == true)
                         .put("knowledge", caps.opt("knowledge") == true)
+                        .put("autoKnowledge", caps.opt("autoKnowledge") == true)
+                        .put("remembered", caps.opt("remembered") == true)
                         .put("profile", caps.opt("profile") == true)
                         .put("digest", caps.opt("digest") == true)
                         .put("upload", caps.opt("upload") == true)
@@ -257,6 +333,12 @@ class PeerPlugin(activity: Activity) : Plugin(activity) {
                     .put("origin", origin).put("pin", pin).put("access", access)
                     .put("origins", JSONArray(origins))
                     .put("relayId", route.relayId).put("relayHost", route.relayHost)
+                data.optString("revokeToken").takeIf { tokenFormat.matches(it) && it != bearer }?.let {
+                    record.put("revokeToken", it)
+                    public.put("canRetire", true)
+                }
+                val caps = data.optJSONObject("capabilities")
+                record.put("discover", caps?.opt("remembered") == true && caps.has("origins"))
                 synchronized(vaultLock) { vault.save(record) }
                 active.get()?.second?.cancel()
             } catch (_: Exception) {
@@ -267,6 +349,23 @@ class PeerPlugin(activity: Activity) : Plugin(activity) {
         if (action in setOf("chat", "chat-stream", "knowledge", "profile", "digest", "transfer")) return success(data)
         if (action == "confirm" || action == "revoke") {
             check(data.getBoolean("ok"))
+            if (action == "confirm") {
+                // Refresh only routes obtained from the authenticated desktop.
+                // The relay, pin and bearer remain the original pairing's.
+                val caps = data.optJSONObject("capabilities")
+                val next = caps?.optJSONArray("origins")
+                if (caps?.opt("remembered") == true && next != null && next.length() in 1..4) {
+                    try {
+                        val updated = route.refreshOrigins(List(next.length()) { next.getString(it) })
+                        if (updated.origins != origins || !target.optBoolean("discover")) synchronized(vaultLock) {
+                            val live = vault.load()
+                            if (live != null && live.optString("handle") == handle)
+                                vault.save(live.put("origin", updated.origins.first())
+                                    .put("origins", JSONArray(updated.origins)).put("discover", true))
+                        }
+                    } catch (_: Exception) { /* Existing authenticated route remains usable. */ }
+                }
+            }
             if (action == "revoke" && synchronized(vaultLock) { vault.forget(handle) }) {
                 active.get()?.second?.cancel()
             }

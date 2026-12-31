@@ -349,8 +349,10 @@ def native_failures(browser, origin):
         page.tap("#receive")
         expect(page.locator("#notice")).to_contain_text("received 1")
         page.tap('[data-tab="chat"]')
-        expect(page.locator("#chat-help")).to_contain_text("Chat access is off")
-        page.tap("#chat-connect")
+        # Denied PC chat does not prevent querying the phone's own notes.
+        expect(page.locator("#chat-target")).to_contain_text("Search notes and downloads privately")
+        expect(page.locator("#chat-route")).to_be_hidden()
+        page.tap('[data-tab="sync"]')
         page.tap("#choose")
         page.tap("#options label")
         page.tap("#confirm")
@@ -506,7 +508,8 @@ def native_chat(browser, origin, screenshots):
         page.fill("#text", "Private note")
         page.tap("#confirm")
         page.tap('[data-tab="chat"]')
-        page.tap("#chat-connect")
+        expect(page.locator("#chat-target")).to_contain_text("仅查本机")
+        page.tap("#pc-access")
         for code, expected in [("cancelled", "取消扫码"), ("camera_unavailable", "相机权限")]:
             page.evaluate("e => window.scanError=e", code)
             page.tap("#scan")
@@ -521,7 +524,7 @@ def native_chat(browser, origin, screenshots):
         page.tap("#scan")
         expect(page.locator("#target")).to_contain_text("https://192.168.0.4:8443")
         expect(page.locator("#target")).to_contain_text("aaaaaaaa…aaaaaaaa")
-        assert page.evaluate("calls.every(c => c.action==='scan' && !c.handle && !Object.keys(c.body).length)")
+        assert page.evaluate("calls.every(c => ['scan','deliver_revocations'].includes(c.action) && !c.handle && !Object.keys(c.body).length)")
         check_layout(page)
         if screenshots:
             page.screenshot(path=TESTS / "mobile-alpha-scan.png")
@@ -605,10 +608,10 @@ def native_chat(browser, origin, screenshots):
         page.tap("#confirm")
         page.evaluate("window.finish()")
         page.tap('[data-tab="chat"]')
-        expect(page.locator("#chat-help")).to_contain_text("未授权对话")
-        expect(page.locator("#message")).to_be_hidden()
-        expect(page.locator("#messages")).to_have_text("")
-        page.tap("#chat-connect")
+        expect(page.locator("#chat-target")).to_contain_text("仅查本机")
+        expect(page.locator("#chat-route")).to_be_hidden()
+        expect(page.locator("#messages")).not_to_contain_text("Pending")
+        page.tap("#pc-access")
         page.tap("#disconnect")
         page.tap("#confirm")
         page.evaluate("window.deny=false; window.delay=false; window.grant='c'")
@@ -680,7 +683,7 @@ def native_routes(browser, origin, screenshots):
         page.fill("#text", "Keep me")
         page.tap("#confirm")
         page.tap('[data-tab="chat"]')
-        page.tap("#chat-connect")
+        page.tap("#pc-access")
         hosts = ["https://172.18.0.2:8789", "https://192.168.0.4:8789"]
         pin, code, relay = "c"*64, "d"*24, "e"*24
         direct = "|".join(["sv3", ",".join(hosts), pin, code, ""])
@@ -688,7 +691,7 @@ def native_routes(browser, origin, screenshots):
         custom = official + "|tunnel.example.org"
         for value, error, detail in [
                 ("|".join([hosts[0], pin, code]), "unavailable", "旧版"),
-                (direct, "unavailable", "5G"),
+                (direct, "unavailable", "跨网络"),
                 (official, "relay_unavailable", "中继连接失败"),
                 (official, "delivery_unknown", "未保存凭据"),
                 (official, "certificate_mismatch", "电脑证书")]:
@@ -727,17 +730,18 @@ def native_routes(browser, origin, screenshots):
         stored = page.evaluate("window.saved")
         assert stored["confirmRequired"] and not any(key in stored for key in ("pin", "code", "relayId", "origins"))
         page.tap('[data-tab="chat"]')
-        expect(page.locator("#chat-help")).to_contain_text("重试确认")
-        expect(page.locator("#message")).to_be_hidden()
+        expect(page.locator("#pc-access")).to_contain_text("重试确认")
+        expect(page.locator("#chat-target")).to_contain_text("仅查本机")
+        expect(page.locator("#chat-route")).to_be_hidden()
         page.reload()
         expect(page.locator("#reconfirm")).to_be_visible()
         expect(page.locator("#receive")).to_be_hidden()
-        assert not page.evaluate("calls.length")
+        assert not page.evaluate("calls.filter(c=>c.action!=='deliver_revocations').length")
         page.evaluate("window.retry=true")
         page.tap("#reconfirm")
         expect(page.locator("#notice")).to_contain_text("配对成功")
         expect(page.locator("#peer-address")).to_contain_text("直连")
-        assert page.evaluate("calls.map(c => c.action)") == ["confirm"]
+        assert page.evaluate("calls.map(c => c.action).filter(a=>a!=='deliver_revocations')") == ["confirm"]
         page.tap("#receive")
         expect(page.locator("#peer-address")).to_contain_text("加密中继 tunnel.example.org.test")
         page.tap("#disconnect")
@@ -753,7 +757,7 @@ def native_routes(browser, origin, screenshots):
         expect(page.locator("#notes li")).to_contain_text("Keep me")
         page.evaluate("window.expire=false")
         page.tap('[data-tab="chat"]')
-        page.tap("#chat-connect")
+        page.tap("#pc-access")
         page.fill("#code", official)
         page.tap("#confirm")
         expect(page.locator("#notice")).to_contain_text("配对成功")
@@ -854,7 +858,7 @@ def native_library(browser, origin, screenshots):
         page.evaluate("window.denied=true")
         page.tap("#confirm")
         expect(page.locator("#kb-status")).to_contain_text("Library access is off")
-        expect(page.locator("#connection")).to_have_text("Paired")
+        expect(page.locator("#connection")).to_have_text("Online · direct")
         page.evaluate("window.denied=false")
         page.tap("#kb-refresh")
         expect(page.locator("#kb-items")).to_contain_text("Acoustics")

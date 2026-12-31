@@ -75,7 +75,7 @@ def exercise(browser, origin, locale, scheme, width, height, snapshots=None, pub
         page.tap("#connect")
         page.fill("#code", "https://127.0.0.1:8789|" + "a" * 64 + "|" + "b" * 24)
         page.tap("#confirm")
-        expect(page.locator("#connection")).to_have_text("已配对" if zh else "Paired")
+        expect(page.locator("#connection")).to_have_text("电脑在线 · 直连" if zh else "Online · direct")
         measure("sync")
         page.tap('[data-tab="library"]')
         for i in range(8):

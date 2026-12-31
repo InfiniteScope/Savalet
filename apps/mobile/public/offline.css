@@ -1,0 +1,21 @@
+.kb-bar { flex-wrap: wrap; column-gap: 6px; row-gap: 0; }
+#kb-label:empty { display: none; }
+#kb-back { min-width: 48px; flex: 1 1 48px; justify-content: flex-start; }
+#kb-select-files, #kb-update-copies { margin-inline-start: auto; font-size: .84rem; }
+#kb-download-files { font-size: .88rem; padding-inline: 12px; }
+#kb-update-progress { color: var(--muted); margin-block: 6px; line-height: 1.4; font-size: .86rem; }
+#kb-update-progress.error { color: var(--danger); }
+#kb-items [role="checkbox"] { padding-inline: 4px 8px; }
+#kb-items [aria-checked="true"] { background: var(--wash); }
+.kb-mark {
+  display: grid; place-content: center; flex: none; inline-size: 20px; block-size: 20px;
+  border-radius: 5px; font: 700 14px/1 system-ui, sans-serif;
+  color: var(--muted); border: 2px solid currentColor;
+}
+[aria-checked="true"] .kb-mark { border-color: var(--solid); background: var(--solid); color: white; }
+#doc .actions #doc-ask { white-space: normal; line-height: 1.2; }
+#doc-content mark { background: var(--wash); color: inherit; box-shadow: inset 0 -2px var(--solid); }
+@media (max-width: 370px) {
+  #kb-ready .kb-bar button { font-size: .8rem; padding-inline: 4px; }
+  #doc .actions #doc-ask { padding-inline: 4px; }
+}

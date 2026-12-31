@@ -232,6 +232,13 @@ main:has(#chat:not([hidden]) > #chat-ready:not([hidden])), #chat, #chat-ready {
   flex: 1;
   min-height: 0;
 }
+#local-label { flex: 1; font-size: .96rem; padding-inline-start: 4px; }
+#chat-route { color: var(--accent); min-width: 0; max-width: 42%; min-height: 48px; font: inherit; font-size: .82rem; border: 1px solid var(--line); border-radius: 14px; padding: 4px; background: var(--wash); }
+#chat-mode #chat-target { min-width: 0; line-height: 1.35; max-height: min(12dvh, 60px); overflow-wrap: anywhere; flex: 1; }
+#chat-mode:has(#chat-route:not([hidden])) { gap: 5px; }
+#inbox summary { padding: 14px 0; cursor: pointer; font-weight: 600; }
+#inbox p, #revoke-status { font-size: .85rem; color: var(--muted); }
+.local-answer { white-space: pre-wrap; overflow-wrap: anywhere; }
 .threads, #chat-form { display: flex; gap: 8px; align-items: center; }
 .threads { border-bottom: 1px solid var(--line); padding: 0 0 4px; gap: 4px; }
 .threads .icon { padding: 6px; border-radius: 50%; width: 48px; min-width: 48px; min-height: 48px; }

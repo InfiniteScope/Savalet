@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { IpcClientError, type Evidence, type FileRecord, type SavaletdClient } from "@savalet/contracts";
 import type { DocumentParserConfig, WorkspaceConfig } from "../config.ts";
 import type { PdfPage } from "../pdf-reader.ts";
@@ -24,6 +24,8 @@ export type KnowledgeResult =
   | { item: Item; text: string; next?: string; unchanged?: boolean };
 export type MobileKnowledge = {
   workspaces(): Workspace[];
+  restoreHandles?(saved: ReadonlyMap<string, string>): void;
+  currentHandles?(): Map<string, string>;
   resolveWorkspace?(id: string): WorkspaceConfig | undefined;
   query(ids: string[], body: unknown, signal?: AbortSignal): Promise<KnowledgeResult>;
 };
@@ -127,6 +129,7 @@ export function createMobileKnowledge(
   ipc: SavaletdClient, registered: () => readonly WorkspaceConfig[], epoch: () => number,
   parser?: () => DocumentParserConfig,
 ): MobileKnowledge {
+  const hash = (text: string) => createHash("sha256").update(text).digest("hex");
   const handles = new WeakMap<WorkspaceConfig, { fingerprint: string; id: string }>();
   const secret = randomBytes(32);
   const pdfConfig = () => ipc.readOriginal ? parser?.() : undefined;
@@ -172,7 +175,7 @@ export function createMobileKnowledge(
     const request = validate(body);
     const revision = epoch();
     const selected = new Set(ids);
-    if (ids.length > 64 || selected.size !== ids.length || ids.some(id => !safeKey(id))) throw changed();
+    if (ids.length > 512 || selected.size !== ids.length || ids.some(id => !safeKey(id))) throw changed();
     const wanted = request.op !== "list" && request.workspaceId;
     if (wanted && !selected.has(wanted)) throw changed();
     const grants = targets().filter(t => selected.has(t.id));
@@ -372,6 +375,20 @@ export function createMobileKnowledge(
 
   return {
     workspaces: () => targets().map(display),
+    currentHandles: () => new Map(targets().map(t => [hash(handles.get(t.workspace)!.fingerprint), t.id])),
+    // Called once before the first listing. A re-registration within this
+    // process always obtains a fresh ID, even for the same path and name.
+    restoreHandles(saved) {
+      const assigned = new Set<string>();
+      for (const ws of registered()) {
+        if (handles.has(ws)) continue;
+        const fingerprint = JSON.stringify([ws.id, ws.path, ws.visibility]);
+        const id = saved.get(hash(fingerprint));
+        if (!id || !/^[a-f0-9-]{36}$/.test(id) || assigned.has(id)) continue;
+        handles.set(ws, { fingerprint, id });
+        assigned.add(id);
+      }
+    },
     resolveWorkspace: id => targets().find(t => t.id === id)?.workspace,
     query,
   };

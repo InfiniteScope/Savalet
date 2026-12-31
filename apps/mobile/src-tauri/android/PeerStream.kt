@@ -2,7 +2,6 @@ package site.infinitescope.savalet.alpha
 
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
-import okhttp3.Call
 import okio.BufferedSource
 import org.json.JSONObject
 
@@ -17,15 +16,13 @@ internal class PeerStream(
     private val publish: (String, PeerStream) -> Unit,
 ) {
     val cancelled = AtomicBoolean()
-    @Volatile var call: Call? = null
-    @Volatile var relay: PeerRelay? = null
+    @Volatile var stopTransport: (() -> Unit)? = null
 
     fun matches(owner: String, request: String) = owner == handle && request == id
 
     fun cancel() {
         cancelled.set(true)
-        call?.cancel()
-        relay?.close()
+        stopTransport?.invoke()
     }
 
     fun checkpoint() {

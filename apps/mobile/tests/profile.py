@@ -54,7 +54,7 @@ def check(browser, origin, en):
         expect(page.locator("#sheet")).to_be_visible()
         page.fill("#code", "https://127.0.0.1:8789|" + "a"*64 + "|" + "b"*24)
         page.tap("#confirm")
-        expect(page.locator("#connection")).to_have_text(tr("已配对", "Paired"))
+        expect(page.locator("#connection")).to_have_text(tr("电脑在线 · 直连", "Online · direct"))
         page.tap("#open-profile")
         expect(panel).to_contain_text(tr("保存授权", "save access"))
         page.evaluate("window.granted=true")

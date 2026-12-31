@@ -132,6 +132,7 @@ export class ApiError extends Error {
 }
 
 export interface PhonePermissions {
+  autoKnowledge?: boolean;
   digest?: boolean;
   profile?: boolean;
   agent?: boolean;
@@ -150,6 +151,13 @@ export interface MobileTransfer {
 }
 
 export interface MobilePairingState {
+  rememberAvailable?: boolean;
+  remembered?: boolean;
+  starting?: boolean;
+  autoStart?: boolean;
+  savedHost?: string;
+  savedRelay?: boolean;
+  resumeError?: string;
   running: boolean;
   hosts: string[];
   relayAvailable: boolean;
@@ -180,7 +188,9 @@ export type MobileSessionAction =
     ({ chat: true; chatTarget: string } | { chat: false }));
 
 export type MobilePairingAction =
-  | { action: "start"; host: string; relay: boolean }
+  | { action: "start"; host: string; relay: boolean; remember?: boolean }
+  | { action: "forget" | "stop" }
+  | { action: "revoke"; id: string }
   | ({ sessionId: string } & MobileSessionAction);
 
 export async function mobilePairing(signal: AbortSignal, action?: MobilePairingAction) {

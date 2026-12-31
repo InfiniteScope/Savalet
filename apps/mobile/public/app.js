@@ -1,3 +1,6 @@
+import { localAvailable } from "./offline.js";
+import { phoneLink } from "./link.js";
+import { capabilities, authorizeWorkspaces } from "./library.js";
 import { t, locale } from "./i18n.js";
 import { renderMarkdown, copyButton } from "./markdown.js";
 import { toolEvent, toolTrace, updateMode } from "./agent.js";
@@ -25,6 +28,35 @@ let ordered;
 let chatPeer, threadId, sending, lastShown, unsaved, chatError = "";
 let attachment, lastThinking;
 let useAgent = false;
+let selection, localMessages = [], inboxPeer;
+const link = phoneLink({
+  peer: () => state?.peer,
+  changed: () => {
+    connection();
+    if (!state) return;
+    knowledge.linkChanged();
+    if (tab === "sync") renderSync();
+    if (tab === "chat" && !busy && !sending) renderChat();
+  },
+  pending: value => { $("revoke-status").hidden = !value; },
+  deliver: () => request("deliver_revocations", {}),
+  async check(peer) {
+    if (busy || sending || $("refresh-access").disabled) return;
+    const result = await request("confirm", {}, peer);
+    if (!result.ok || !result.capabilities || state.peer !== peer) return;
+    const flags = capabilities(result.capabilities);
+    if (JSON.stringify(flags) === JSON.stringify(peer.capabilities) && peer.transport === result.transport) return;
+    await commit(s => {
+      if (s.peer?.token !== peer.token || JSON.stringify(s.peer.capabilities) !== JSON.stringify(peer.capabilities)) throw Error("changed");
+      s.peer = { ...s.peer, capabilities: flags };
+      if (!flags.knowledge) authorizeWorkspaces(s, peer, []);
+      recordTransport(s, result);
+    });
+    render();
+  },
+});
+$("retry-revoke").onclick = () => link.flush();
+$("open-kb").onclick = () => navigate("knowledge");
 const profile = profilePanel({ state: () => state, request, native, notify,
   connect: () => !native || state.peer ? navigate("sync") : openSheet("pair") });
 let profilePeer;
@@ -39,12 +71,24 @@ const capture = capturePanel({
 });
 const knowledge = knowledgePanel({
   onReader: transfer.onReader,
+  isOffline: () => !navigator.onLine || link.label() === "pcOffline",
+  canAttachLocal: () => !sending && !unsaved,
+  attachLocal: (scope, label) => {
+    if (busy || sending || unsaved) return;
+    selection = "local";
+    useAgent = false;
+    attachment = { scope, label, local: true };
+    navigate("chat");
+    $("message").focus();
+  },
   native, state: () => state, request, commit, render, icon, element,
   getText: (peer, item) => readOffline(db, peer, item),
   canAttach: () => !sending && !unsaved && !!state.peer?.chat && !!state.peer.capabilities?.stream,
   connect: () => !native || state.peer ? navigate("sync") : openSheet("pair"),
   attach: (scope, label) => {
     if (sending || busy || unsaved) return;
+    if (!allowMovingDraft()) return;
+    if (selection === "local") selection = undefined;
     attachment = { scope, label };
     navigate("chat");
     $("message").focus();
@@ -83,14 +127,14 @@ function notify(message = "", error = false) {
 }
 
 function connection() {
-  const local = native && state?.peer ? state.peer.confirmRequired ? "pendingConfirm" : "connected"
+  const local = native && state?.peer ? state.peer.confirmRequired ? "pendingConfirm" : link.label()
     : shellStatus === "ready" ? "ready" : "local";
   $("connection").textContent = t(!navigator.onLine ? "offline" : local);
-  $("connection").classList.toggle("offline", !navigator.onLine);
+  $("connection").classList.toggle("offline", !navigator.onLine || local === "pcOffline");
   $("offline-state").textContent = t(shellStatus);
 }
 window.addEventListener("online", connection);
-window.addEventListener("offline", connection);
+window.addEventListener("offline", () => native ? link.resume() : connection());
 connection();
 async function install() {
   if (native) {
@@ -182,8 +226,14 @@ function connectionLabel(peer) {
 
 function renderSync() {
   const peer = state.peer;
-  $("pair-status").textContent = t(peer?.confirmRequired ? "pendingConfirm" : peer ? "connected" : "disconnected");
-  $("peer-address").textContent = connectionLabel(peer);
+  $("pair-status").textContent = t(peer?.confirmRequired ? "pendingConfirm" : peer ? link.label() : "disconnected");
+  $("peer-address").textContent = connectionLabel(peer && link.route() ? { ...peer, transport: link.route() } : peer);
+  $("open-kb").hidden = !native || !peer?.capabilities?.knowledge;
+  $("revoke-status").hidden = !native || !link.pending();
+  if (peer?.token !== inboxPeer) {
+    inboxPeer = peer?.token;
+    $("inbox").open = !peer?.canRetire;
+  }
   $("device").textContent = peer ? peer.deviceName + " · " + peer.libraryId.slice(0, 8) : "";
   $("sync-time").textContent = !peer || peer.confirmRequired ? "" : peer.lastSync ? t("syncTime", stamp(peer.lastSync)) : t("never");
   $("connect").hidden = !!peer;
@@ -203,6 +253,8 @@ function alignChat() {
     || chatPeer?.deviceId !== peer?.deviceId || chatPeer?.libraryId !== peer?.libraryId;
   if (!changed && (!threadId || state.chats.some(item => item.id === threadId))) return;
   chatPeer = peer;
+  localMessages = [];
+  selection = undefined;
   sending = lastShown = unsaved = attachment = lastThinking = undefined;
   useAgent = false;
   threadId = changed ? state.chats[0]?.id : undefined;
@@ -212,7 +264,48 @@ function alignChat() {
   $("chat-target").textContent = $("chat-status").textContent = "";
 }
 
+function hasLocal() {
+  return native && localAvailable(state);
+}
+function defaultRoute() {
+  const peer = state.peer;
+  if (attachment) return attachment.local ? "local" : "attached";
+  if (selection) return selection;
+  if (hasLocal() && (!peer?.chat || peer.confirmRequired || (!useAgent && !unsaved && link.label() === "pcOffline"))) return "local";
+  return peer?.capabilities?.autoKnowledge && peer.capabilities.stream ? "auto" : "pc";
+}
+function allowMovingDraft() {
+  return defaultRoute() !== "local" || !$("message").value.trim() ||
+    window.confirm(locale === "en" ? "Move this draft to computer chat?" : "将本机草稿带到电脑对话？");
+}
+$("chat-route").onchange = () => {
+  if (sending || unsaved) return;
+  const next = $("chat-route").value;
+  // A question composed on the phone cannot move to a remote model on reconnect.
+  if (next !== "local" && !allowMovingDraft()) {
+    updateComposer();
+    return;
+  }
+  selection = next;
+  useAgent = false;
+  attachment = undefined;
+  lastShown = undefined;
+  chatError = "";
+  renderChat();
+};
 function updateComposer() {
+  const route = defaultRoute();
+  const local = route === "local";
+  const select = $("chat-route");
+  select.hidden = !native || !state.peer?.chat || state.peer?.confirmRequired;
+  select.disabled = !!sending || !!unsaved;
+  select.options[3].hidden = route !== "attached";
+  select.options[0].hidden = !state.peer?.capabilities?.autoKnowledge;
+  select.value = route;
+  $("history").hidden = $("delete-chat").hidden = local;
+  $("local-label").hidden = !local;
+  $("pc-access").hidden = !local || !!state.peer?.chat && !state.peer.confirmRequired;
+  $("pc-access").textContent = t(!state.peer ? "connect" : state.peer.confirmRequired ? "retryConfirm" : "sync");
   const message = $("message").value;
   $("chat-send").disabled = !!sending || !message.trim() || message.length > MAX_MESSAGE;
   const retry = unsaved || chatError;
@@ -224,17 +317,22 @@ function updateComposer() {
   $("chat-stop").hidden = !sending?.streaming;
   $("chat-stop").disabled = !!sending?.stopping;
   $("message").readOnly = !!sending;
-  $("message").placeholder = t(sending ? "waiting" : "message");
+  $("message").placeholder = t(sending ? "waiting" : local ? "localPrompt" : "message");
   $("message").rows = 1;
   if (message) $("message").rows = Math.min(4, Math.max(1, Math.round(($("message").scrollHeight - 16) / 24)));
   $("history").disabled = !!sending || !state.chats.length;
-  $("new-chat").disabled = $("delete-chat").disabled = !!sending || !threadId;
+  $("delete-chat").disabled = !!sending || !threadId;
+  $("new-chat").disabled = !!sending || (local ? !localMessages.length : !threadId);
   $("chat-attach").disabled = !!sending || !!unsaved;
-  $("chat-attach").hidden = !state.peer?.capabilities?.stream;
+  $("chat-attach").hidden = local || !state.peer?.capabilities?.stream;
   $("chat-source").hidden = !attachment;
   $("chat-source").disabled = !!sending || !!unsaved;
   $("chat-source").querySelector("span").textContent = attachment?.label ?? "";
-  updateMode(state.peer, useAgent, !!sending || !!unsaved, !!attachment);
+  updateMode(state.peer, useAgent, !!sending || !!unsaved, !!attachment || route === "auto");
+  if (local) {
+    $("agent-toggle").hidden = true;
+    $("chat-target").textContent = t("localHint");
+  }
   const status = $("chat-status");
   const long = message.length > MAX_MESSAGE;
   status.hidden = (!sending || !!sending.text && !sending.stopping) && !chatError && !long;
@@ -264,7 +362,10 @@ function bubble(message) {
   toolTrace(line, message.tools);
   const answer = element("div");
   answer.dir = "auto";
-  renderMarkdown(answer, content);
+  if (message.local) {
+    answer.className = "local-answer";
+    answer.textContent = content;
+  } else renderMarkdown(answer, content);
   line.append(answer);
   if (message.sources?.length) {
     const sources = element("div", "", "sources");
@@ -273,7 +374,7 @@ function bubble(message) {
       source.append(element("small", String(index + 1)), element("span", item.title));
       if (item.partial) source.append(element("small", t("excerpt")));
       source.append(icon("next"));
-      source.onclick = () => knowledge.openDocument(item);
+      source.onclick = () => message.local && item.noteId ? openSheet("reader", item.noteId) : knowledge.openDocument(item, !!message.local);
       sources.append(source);
     }
     line.append(sources);
@@ -376,7 +477,7 @@ function showProgress(turn) {
 
 function renderChat(readingPosition) {
   const peer = state.peer;
-  const allowed = !!peer?.chat && !peer.confirmRequired;
+  const allowed = !!peer?.chat && !peer.confirmRequired || hasLocal();
   $("chat-locked").hidden = allowed;
   $("chat-ready").hidden = !allowed;
   if (!allowed) {
@@ -384,17 +485,20 @@ function renderChat(readingPosition) {
     $("chat-connect").textContent = t(!native || peer ? "sync" : "connect");
     return;
   }
-  const thread = state.chats.find(item => item.id === threadId);
+  const local = defaultRoute() === "local";
+  const thread = local ? localMessages.length ? { messages: localMessages } : null
+    : state.chats.find(item => item.id === threadId);
   const choices = state.chats.map(item =>
     new Option(Array.from(item.messages[0].content).slice(0, 36).join(""), item.id));
   $("history").replaceChildren(new Option(t("newChat"), ""), ...choices);
   $("history").value = threadId ?? "";
   const log = $("messages");
-  if (lastShown !== thread?.messages || !log.childElementCount) {
+  if (lastShown !== thread?.messages || !log.childElementCount || log.dataset.route !== defaultRoute()) {
+    log.dataset.route = defaultRoute();
     lastShown = thread?.messages;
     if (!thread) {
       const intro = element("div", "", "chat-empty");
-      intro.append(icon("chat"), element("h2", t("chatGreeting")), element("p", t("chatEmpty")));
+      intro.append(icon("chat"), element("h2", t(local ? "localTitle" : "chatGreeting")), element("p", t(local ? "localHint" : "chatEmpty")));
       log.replaceChildren(intro);
     } else log.replaceChildren(...thread.messages.map(bubble));
     if (readingPosition !== undefined) log.scrollTop = readingPosition;
@@ -419,7 +523,16 @@ function switchChat(next) {
 }
 
 $("history").onchange = () => switchChat($("history").value || undefined);
-$("new-chat").onclick = () => switchChat();
+$("new-chat").onclick = () => {
+  if (defaultRoute() !== "local") return switchChat();
+  if (sending || ($("message").value && !window.confirm(t("discard")))) return;
+  localMessages = [];
+  attachment = undefined;
+  selection = undefined;
+  $("message").value = chatError = "";
+  if (defaultRoute() !== "local") threadId = undefined;
+  renderChat();
+};
 $("chat-attach").onclick = () => navigate("knowledge");
 $("agent-toggle").onclick = () => {
   if (sending || unsaved) return;
@@ -428,7 +541,7 @@ $("agent-toggle").onclick = () => {
   chatError = "";
   updateComposer();
 };
-$("chat-source").onclick = () => { attachment = undefined; updateComposer(); };
+$("chat-source").onclick = () => { attachment = undefined; renderChat(); };
 $("chat-stop").onclick = async () => {
   const turn = sending;
   if (!turn?.streaming || turn.stopping) return;
@@ -442,7 +555,7 @@ $("chat-stop").onclick = async () => {
     notify(t("stopFailed"), true);
   }
 };
-$("chat-connect").onclick = () => !native || state.peer ? navigate("sync") : openSheet("pair");
+$("pc-access").onclick = $("chat-connect").onclick = () => !native || state.peer ? navigate("sync") : openSheet("pair");
 $("delete-chat").onclick = () => openSheet("deleteChat", threadId);
 $("message").oninput = () => { unsaved = undefined; chatError = ""; updateComposer(); };
 $("message").onkeydown = event => {
@@ -451,9 +564,21 @@ $("message").onkeydown = event => {
     $("chat-form").requestSubmit();
   }
 };
+async function localAnswer(turn) {
+  selection = "local";
+  const result = await knowledge.answer(turn.message, attachment?.scope, () => turn !== sending);
+  if (turn !== sending) return;
+  localMessages = [...localMessages.slice(-18), { role: "user", content: turn.message },
+    { role: "assistant", local: true, content: result.text, sources: result.sources }];
+  attachment = undefined;
+}
+$("message").addEventListener("input", () => {
+  if ($("message").value && defaultRoute() === "local") selection = "local";
+});
 $("chat-form").onsubmit = async event => {
   event.preventDefault();
-  if (sending || busy || tab !== "chat" || !state.peer?.chat || !$("message").value.trim()) return;
+  const route = defaultRoute();
+  if (sending || busy || tab !== "chat" || (route !== "local" && !state.peer?.chat) || !$("message").value.trim()) return;
   const peer = state.peer;
   const id = unsaved?.id ?? threadId ?? crypto.randomUUID();
   const length = unsaved?.length ?? lastShown?.length ?? 0;
@@ -468,6 +593,11 @@ $("chat-form").onsubmit = async event => {
     // browsers without BroadcastChannel. A slow model need not block notes.
     const current = await transact(db, undefined, state);
     if (turn !== sending) return;
+    if (route === "local") {
+      if (!hasLocal()) throw Error("localMissing");
+      await localAnswer(turn);
+      return;
+    }
     const body = chatBody(current, peer, id, length, turn.message);
     turn.streaming = !!peer.capabilities?.stream && native && !unsaved;
     if (useAgent && !unsaved) {
@@ -478,6 +608,10 @@ $("chat-form").onsubmit = async event => {
       if (!turn.streaming || (attachment.scope.workspaceId && current.peer.workspaces &&
         !current.peer.workspaces.includes(attachment.scope.workspaceId))) throw Error("knowledge_changed");
       body.knowledge = attachment.scope;
+    } else if (route === "auto" && !unsaved) {
+      if (!turn.streaming || !current.peer.capabilities?.autoKnowledge) throw Error("knowledge_changed");
+      body.autoKnowledge = true;
+      body.knowledge = {};
     }
     updateComposer();
     const reply = unsaved?.reply ?? (turn.streaming
@@ -500,6 +634,13 @@ $("chat-form").onsubmit = async event => {
     $("message").value = "";
   } catch (error) {
     if (turn !== sending) return;
+    // Only a pre-send connection failure can use local evidence automatically.
+    // Never downgrade Agent requests or substitute sources for an explicit scope.
+    if (route !== "local" && !selection && !attachment && !turn.agent && !unsaved && !turn.text &&
+      !turn.stopping && hasLocal() && ["directUnavailable", "relay_unavailable", "legacyUnavailable"].includes(error.message)) {
+      try { await localAnswer(turn); return; }
+      catch (e) { if (turn !== sending) return; error = e; }
+    }
     $("message").value = turn.message;
     if (error.message !== "storage") unsaved = undefined;
     if (error.message === "cancelled") {
@@ -540,6 +681,20 @@ function render(readingPosition) {
   connection();
   ordered = undefined;
   alignChat();
+  // Local extracts are short-lived. Drop them when any source is removed,
+  // bound to an upload, replaced or no longer authorized.
+  if (localMessages.some(m => m.sources?.some(src => {
+    if (src.noteId) {
+      const note = state.notes.get(src.noteId);
+      return !note?.local || !!note.libraryId;
+    }
+    return !state.offline.some(doc => doc.workspaceId === src.workspaceId &&
+      doc.docId === src.docId && doc.version === src.version);
+  }))) {
+    localMessages = [];
+    $("messages").replaceChildren();
+  }
+  if (selection === "auto" && !state.peer?.capabilities?.autoKnowledge) selection = undefined;
   if (attachment?.scope.workspaceId && state.peer?.workspaces && !state.peer.workspaces.includes(attachment.scope.workspaceId))
     attachment = undefined;
   $("title").textContent = t(tab);
@@ -607,7 +762,10 @@ async function refresh() {
     }
     $("reload").hidden = true;
     render();
-    if (firstOpen) setTimeout(capture.check, 0);
+    if (firstOpen) setTimeout(() => {
+      capture.check();
+      if (native) link.resume(true);
+    }, 0);
     if (firstOpen && state.offline.length) void knowledge.verify();
   } catch {
     $("reload").hidden = false;
@@ -622,13 +780,15 @@ function done() {
 }
 if (channel) channel.onmessage = refresh;
 document.addEventListener("visibilitychange", () => {
+  if (native && document.hidden) link.resume();
   if (document.visibilityState === "visible") {
     void refresh().then(() => {
+      if (native) link.resume();
       if (state && (state.offline.length || tab === "knowledge")) void knowledge.verify();
     });
   }
 });
-window.addEventListener("online", () => { if (state?.offline.length) void knowledge.verify(); });
+window.addEventListener("online", () => { if (native) link.resume(); if (state?.offline.length) void knowledge.verify(); });
 window.addEventListener("focus", () => {
   if (!channel && db) void refresh();
 });
@@ -855,6 +1015,7 @@ $("scan").onclick = () => perform("scanning", async () => {
 });
 
 async function request(action, body, peer, requestId) {
+  const report = native && !["cancel", "retire", "forget", "revoke"].includes(action) ? link.begin(peer) : () => {};
   const headers = { "Content-Type": "application/json" };
   if (peer) headers.Authorization = "Bearer " + peer.token;
   const controller = new AbortController();
@@ -875,6 +1036,7 @@ async function request(action, body, peer, requestId) {
       result = await response.json();
     }
   } catch {
+    report(false);
     throw Error("offlineFail");
   } finally {
     clearTimeout(timeout);
@@ -895,6 +1057,8 @@ async function request(action, body, peer, requestId) {
     notify(t("expired"), true);
     throw Error("expired");
   }
+  if (response.ok) report(true, result?.transport);
+  else if (["unavailable", "relay_unavailable", "delivery_unknown"].includes(result?.error)) report(false);
   if (!response.ok) {
     const reason = result?.error;
     if (reason === "invalid_invitation") throw Error("invalidInvitation");
@@ -956,7 +1120,7 @@ async function pair() {
     $("sync").setAttribute("aria-busy", "true");
     try {
       const message = await confirmPair(peer);
-      tab = returnTo;
+      tab = peer.canRetire && state.peer?.capabilities?.knowledge ? "knowledge" : returnTo;
       return message;
     } finally { $("sync").removeAttribute("aria-busy"); }
   }
@@ -1028,10 +1192,30 @@ $("confirm").onclick = () => {
   if (mode !== "disconnect" && mode !== "forget") return;
   return perform("working", async () => {
     const revoke = mode === "disconnect";
-    if (revoke && (await request("revoke", {}, targetPeer))?.ok !== true) throw Error("protocol");
-    if (!revoke && native && (await request("forget", {}, targetPeer))?.ok !== true) throw Error("protocol");
+    let message = revoke ? "revoked" : "forgotten";
+    if (native && revoke && targetPeer.canRetire) {
+      // Never wait for a network round trip. The native vault retains only
+      // a device-specific revocation credential with no read or chat access.
+      if (!(await request("retire", {}, targetPeer))?.ok) throw Error("protocol");
+      link.mark(true);
+      message = "queued";
+    } else {
+      let forgetLocal = !revoke;
+      if (revoke) {
+        try {
+          if (!navigator.onLine) throw Error("offlineFail");
+          if (!(await request("revoke", {}, targetPeer))?.ok) throw Error("protocol");
+        } catch (e) {
+          if (e.message === "expired" || e.message === "changed") throw e;
+          forgetLocal = true;
+          message = "unconfirmed";
+        }
+      }
+      if (forgetLocal && native && !(await request("forget", {}, targetPeer))?.ok) throw Error("protocol");
+    }
     await clearPair(targetPeer);
     closeSheet();
-    return t(revoke ? "revoked" : "forgotten");
+    if (message === "queued") setTimeout(() => { if ($("notice").textContent === t("queued")) notify(); void link.flush(); }, 0);
+    return t(message);
   });
 };

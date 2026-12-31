@@ -66,6 +66,8 @@ savalet-profile-*.json
 *.jks
 *.keystore
 *.mobileprovision
+# Private desktop pairing identity and device permissions
+.mobile/
 *.p8
 *.minisign.key
 /.ssh/

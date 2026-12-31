@@ -6,8 +6,7 @@ import type { RelayConfig } from "./relay-config.ts";
 
 // The relay has no address to dial on this machine. An authenticated control
 // channel only lets it deliver opaque TLS records to the dedicated peer server.
-export function connectRelay(config: RelayConfig, incoming: (stream: Duplex) => void) {
-  const id = randomBytes(18).toString("base64url");
+export function connectRelay(config: RelayConfig, incoming: (stream: Duplex) => void, id = randomBytes(18).toString("base64url")) {
   let state: "connecting" | "online" | "retrying" | "off" = "connecting";
   let stopped = false, attempt = 0;
   let timer: NodeJS.Timeout | undefined;

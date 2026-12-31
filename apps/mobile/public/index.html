@@ -11,6 +11,7 @@
   <link rel="apple-touch-icon" href="/icon-192.png">
   <link rel="icon" href="/icon-192.png">
   <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/offline.css">
   <link rel="stylesheet" href="/pdf.css">
   <link rel="stylesheet" href="/profile.css">
   <link rel="stylesheet" href="/transfer.css">
@@ -114,6 +115,8 @@
       </div>
       <div id="chat-ready" hidden>
         <div class="threads">
+          <strong id="local-label" data-t="routeLocal" hidden></strong>
+          <button class="link" id="pc-access" hidden></button>
           <select id="history" data-label="history"></select>
           <button class="icon secondary" id="new-chat" data-label="newChat"><svg aria-hidden="true"><use href="#i-plus"/></svg></button>
           <button class="icon" id="delete-chat" data-label="deleteChat"><svg aria-hidden="true"><use href="#i-trash"/></svg></button>
@@ -121,6 +124,12 @@
         <div id="messages" role="log" aria-live="polite" tabindex="0" data-label="chat"></div>
         <div id="chat-status" role="status" hidden></div>
         <div id="chat-mode">
+          <select id="chat-route" data-label="route" hidden>
+            <option value="auto" data-t="routeAuto"></option>
+            <option value="pc" data-t="routePC"></option>
+            <option value="local" data-t="routeLocal"></option>
+            <option value="attached" data-t="attached" hidden></option>
+          </select>
           <button id="agent-toggle" type="button" aria-pressed="false" aria-describedby="chat-target" hidden>Agent</button>
           <div id="chat-target"></div>
         </div>
@@ -137,6 +146,8 @@
       <div class="panel">
         <h2><svg aria-hidden="true"><use href="#i-phone"/></svg><span id="pair-status"></span></h2>
         <p id="peer-address" dir="ltr"></p>
+        <div id="revoke-status" hidden role="status"><span data-t="queued"></span>
+          <button class="link" id="retry-revoke" data-t="retry"></button></div>
         <p id="device"></p><p id="sync-time"></p>
         <p data-t="demo" data-app="nativeDemo"></p>
         <button class="primary full" id="connect" data-t="connect"></button>
@@ -146,14 +157,16 @@
             <button class="primary full" id="reconfirm" data-t="retryConfirm"></button>
           </div>
           <div id="paired" hidden>
+            <button class="primary full" id="open-kb" data-t="desktopLibrary"></button>
             <p id="chat-access"></p>
             <div id="remote-tools" hidden>
               <button class="secondary full" id="refresh-access"></button>
               <div id="receipts" role="status"></div>
             </div>
-            <button class="primary full" id="receive"></button>
+            <details id="inbox" open><summary data-t="inbox"></summary>
+            <button class="secondary full" id="receive"></button>
             <button class="secondary full" id="choose"></button>
-            <p data-t="scope"></p>
+            <p data-t="scope"></p></details>
           </div>
           <button class="danger" id="disconnect" data-t="disconnect"></button>
           <button class="link" id="forget" data-t="forget"></button>

@@ -53,7 +53,8 @@ def check_loopback(browser):
                 errors.append("Unexpected external request")
                 return route.abort()
             if req.url == path and req.method == "POST" and req.post_data_json.get("action") == "start" and \
-                    req.post_data_json != dict(action="start", host="127.0.0.1", relay=False):
+                    req.post_data_json not in [dict(action="start", host="127.0.0.1", relay=False),
+                                               dict(action="start", host="127.0.0.1", relay=False, remember=True)]:
                 errors.append("Only loopback allowed")
                 return route.abort()
             route.continue_()
@@ -85,7 +86,7 @@ def check_loopback(browser):
         panel.locator(".sv-phone-network summary").click()
         expect(panel.get_by_role("combobox")).to_have_value("auto")
         panel.get_by_role("combobox").select_option("127.0.0.1")
-        button("Start sharing").click()
+        button("Start sharing · Once").click()
         expect(panel.get_by_role("img")).to_be_visible()
         button("Copy key").click()
         expect(button("Key copied")).to_be_visible()
@@ -144,7 +145,7 @@ def check_loopback(browser):
         expect(library).to_contain_text("Unsaved")
         assert peer("knowledge", read, token)[0] == 200
         button("Save access").click()
-        expect(library).to_contain_text("Access saved")
+        expect(library).to_contain_text("Device access saved")
         assert peer("knowledge", read, token)[0] == 403
         # Public cached feed entries require a separate, revocable grant.
         feed = panel.get_by_role("checkbox", name="Discovery feed", exact=True)
@@ -152,14 +153,14 @@ def check_loopback(browser):
         feed.check()
         assert peer("digest", {}, token)[0] == 403
         button("Save access").click()
-        expect(library).to_contain_text("Access saved")
+        expect(library).to_contain_text("Device access saved")
         assert peer("digest", {"query": "private"}, token)[0] == 400
         status, snapshot = peer("digest", {}, token)
         assert status == 200 and snapshot["items"] == []
         assert peer("digest", {}, token)[0] == 429
         feed.uncheck()
         button("Save access").click()
-        expect(library).to_contain_text("Access saved")
+        expect(library).to_contain_text("Device access saved")
         assert peer("digest", {}, token)[0] == 403
         # Grant the profile independently after the library has been revoked.
         # Use only the throw-away owner and this loopback pairing.
@@ -171,7 +172,7 @@ def check_loopback(browser):
         expect(library).to_contain_text("Unsaved")
         assert check_profile(query)[0] == 403
         button("Save access").click()
-        expect(library).to_contain_text("Access saved")
+        expect(library).to_contain_text("Device access saved")
         assert peer("knowledge", read, token)[0] == 403
         assert check_profile(query) == (200, dict(active=0, drafts=0, entries=[]))
         suggestion = dict(op="propose", category="interest", value="I like street photography.")
@@ -183,7 +184,7 @@ def check_loopback(browser):
         assert not check_profile(query)[1]["entries"]
         access.uncheck()
         button("Save access").click()
-        expect(library).to_contain_text("Access saved")
+        expect(library).to_contain_text("Device access saved")
         assert check_profile(suggestion)[0] == 403
         assert peer("sync", dict(cursor=0, changes=[]), token)[0] == 200
         panel.locator("details.sv-phone-device > summary").click()
@@ -194,7 +195,17 @@ def check_loopback(browser):
             expect(button(action)).to_have_count(0)
             if action == "Revoke":
                 assert peer("sync", dict(cursor=0, changes=[]), token)[0] == 401
-        expect(button("Start sharing")).to_be_visible()
+        expect(button("Start sharing · Once")).to_be_visible()
+        panel.locator(".sv-phone-network summary").click()
+        panel.get_by_role("combobox").select_option("127.0.0.1")
+        button("Enable & remember devices").click()
+        expect(panel.get_by_role("img")).to_be_visible()
+        for step in ["Pause connections", "Resume connections", "Pause connections", "Forget all devices"]:
+            button(step).click()
+            if step != "Resume connections":
+                page.locator("dialog.sv-removal").get_by_role("button").last.click()
+            expect(button(step)).to_have_count(0)
+        expect(button("Enable & remember devices")).to_be_visible()
         assert not errors, errors
         print("PASS loopback pairing, scoped library, profile access and withdrawal, note, revoke, stop", flush=True)
 
@@ -380,6 +391,16 @@ def check(browser, lang, theme, width):
         state.update(chatTarget=target, pending=dict(id="second", name="Example phone B"))
         ack()
         expect(chat).to_be_enabled()
+        quick = panel.get_by_role("button", name=t("选中全部现有目录并开启知识库对话", "Select current folders and enable library chat"))
+        quick.click()
+        expect(chat).to_be_checked()
+        expect(panel.get_by_role("checkbox", name=t("手机对话默认检索这些目录", "Search these folders by default"))).to_be_checked()
+        expect(append).not_to_be_checked()
+        expect(profile).not_to_be_checked()
+        expect(tool).not_to_be_checked()
+        expect(upload).not_to_be_checked()
+        expect(panel.locator(".sv-phone-library summary")).to_contain_text(str(len(folders)))
+        verify()
         append.check()
         chat.check()
         tool.check()
@@ -459,7 +480,7 @@ def check(browser, lang, theme, width):
         send(save, dict(action="knowledge", id="third", knowledgeIds=[], agent=False, profile=False, upload=False))
         state["devices"][0].update(knowledgeIds=[], agent=False, profile=False, upload=False)
         ack()
-        expect(library).to_contain_text(t("已保存本次共享授权", "Access saved"))
+        expect(library).to_contain_text(t("已保存设备授权", "Device access saved"))
         expect(library.locator("summary")).to_contain_text(t("关闭", "Off"))
         panel.locator("details.sv-phone-device > summary").click()
         expect(panel.locator("article")).to_contain_text(notes[0]["text"])

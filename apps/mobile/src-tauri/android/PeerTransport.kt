@@ -2,10 +2,8 @@ package site.infinitescope.savalet.alpha
 
 import java.io.IOException
 import java.net.Proxy
-import java.security.cert.CertificateException
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import okhttp3.Call
 import okhttp3.EventListener
 import okhttp3.Handshake
@@ -20,11 +18,6 @@ internal class DeliveryUnknown : IOException()
 internal class RelayUnavailable : IOException()
 internal class PeerReply(val status: Int, val text: String, val transport: String)
 
-internal class Attempt(val origin: String, val relay: Boolean) {
-    val verified = AtomicBoolean()
-    val sent = AtomicBoolean()
-}
-
 // Remember only one proven path, scoped to a local vault handle and the full
 // pinned route. Never keep a bearer or reuse a socket. A fixed (not sliding)
 // window lets a phone returning to Wi-Fi rediscover a direct path during use.
@@ -36,12 +29,11 @@ internal class RouteHint(private val now: () -> Long = System::nanoTime) {
     }
     private var last: Entry? = null
 
-    @Synchronized fun prioritize(owner: String, route: PeerRoute, paths: MutableList<Attempt>) {
-        val hint = last ?: return
-        if (!hint.fresh(now())) { last = null; return }
-        if (hint.owner != owner || hint.route != route) return
-        val index = paths.indexOfFirst(hint::matches)
-        if (index > 0) paths.add(0, paths.removeAt(index))
+    @Synchronized fun preferred(owner: String, route: PeerRoute): Attempt? {
+        val hint = last ?: return null
+        if (!hint.fresh(now())) { last = null; return null }
+        if (hint.owner != owner || hint.route != route) return null
+        return Attempt(hint.origin, hint.relay)
     }
 
     @Synchronized fun remember(owner: String, route: PeerRoute, path: Attempt) {
@@ -59,29 +51,6 @@ internal class RouteHint(private val now: () -> Long = System::nanoTime) {
 
 internal val phonePath = RouteHint()
 
-// Only a failed connection/handshake permits the next route. A server response,
-// including any 4xx/5xx status, is final. Never replay an ambiguous write.
-internal fun <T> tryRoutes(route: PeerRoute, owner: String = "", hint: RouteHint? = null, attempt: (Attempt) -> T): T {
-    val paths = route.origins
-        .filterNot { route.relayId.isNotEmpty() && localHost(it) == "127.0.0.1" }
-        .map { Attempt(it, false) }.toMutableList()
-    if (route.relayId.isNotEmpty()) paths.add(Attempt(route.origins.first(), true))
-    hint?.prioritize(owner, route, paths)
-    var mismatch = false
-    for (path in paths) {
-        try {
-            return attempt(path)
-        } catch (error: IOException) {
-            if (path.sent.get()) throw DeliveryUnknown()
-            if (path.verified.get()) throw error
-            if (certificateFailure(error)) mismatch = true
-        }
-    }
-    if (mismatch) throw CertificateException("No matching certificate")
-    if (route.relayId.isNotEmpty()) throw RelayUnavailable()
-    throw IOException("No route")
-}
-
 private val client by lazy {
     OkHttpClient.Builder()
         .proxy(Proxy.NO_PROXY)
@@ -96,7 +65,8 @@ private val deadlines by lazy {
         .apply { removeOnCancelPolicy = true }
 }
 
-internal fun post(route: PeerRoute, owner: String, action: String, token: String?, bytes: ByteArray, stream: PeerStream? = null): PeerReply {
+internal fun post(route: PeerRoute, owner: String, action: String, token: String?, bytes: ByteArray, stream: PeerStream? = null,
+                  discovery: PeerDiscovery? = null): PeerReply {
     require(bytes.size <= MAX_BYTES && action in setOf("pair", "confirm", "sync", "revoke", "chat", "chat-stream", "knowledge", "profile", "digest", "transfer"))
     require((action == "chat-stream") == (stream != null))
     require((action == "pair") == (token == null))
@@ -112,9 +82,10 @@ internal fun post(route: PeerRoute, owner: String, action: String, token: String
         override fun contentLength() = bytes.size.toLong()
         override fun writeTo(sink: BufferedSink) { sink.write(bytes) }
     }
-    return tryRoutes(route, owner, phonePath) { path ->
+    return tryRoutes(route, owner, phonePath, stream, discovery) { path, closeAlternatives ->
         stream?.checkpoint()
-        val trust = peerTrust(route.pin, localHost(path.origin))
+        val host = localHost(path.origin)
+        val trust = peerTrust(route.pin, host)
         val request = Request.Builder().url(path.origin + "/api/mobile/" + action)
             .header("Connection", "close")
             .header("Content-Type", "application/json")
@@ -124,13 +95,12 @@ internal fun post(route: PeerRoute, owner: String, action: String, token: String
             .post(payload)
             .build()
         val timeoutMs = when {
-            path.relay -> 8000L
-            route.origins.size == 1 && route.relayId.isEmpty() -> 8000L
-            else -> 1800L
+            path.relay -> 4000L
+            else -> 2500L
         }
         val relay = if (path.relay) PeerRelay() else null
         relay.use {
-            stream?.relay = relay
+            path.arm { relay?.close() }
             stream?.checkpoint()
             relay?.connect(route)
             val connection = client.newBuilder()
@@ -138,22 +108,23 @@ internal fun post(route: PeerRoute, owner: String, action: String, token: String
                 .readTimeout(seconds, TimeUnit.SECONDS)
                 .callTimeout(seconds + 10, TimeUnit.SECONDS)
                 .sslSocketFactory(peerFactory(trust), trust)
+                .hostnameVerifier(peerVerifier(host, trust))
                 .apply { if (relay != null) socketFactory(relay.sockets) }
                 .eventListener(object : EventListener() {
                     override fun secureConnectEnd(call: Call, handshake: Handshake?) {
-                        if (handshake != null) path.verified.set(true)
+                        if (handshake != null) path.verify()
                     }
                 })
                 .addNetworkInterceptor { chain ->
                     if (stream?.cancelled?.get() == true) throw IOException("Cancelled")
-                    if (!path.sent.compareAndSet(false, true)) throw IOException("No automatic retry")
+                    path.beforeSend(closeAlternatives)
                     chain.proceed(chain.request())
                 }
                 .build().newCall(request)
-            stream?.call = connection
+            path.arm { connection.cancel(); relay?.close() }
             stream?.checkpoint()
             val timer = deadlines.schedule({
-                if (!path.verified.get() && !path.sent.get()) connection.cancel()
+                if (!path.verified && !path.sent) connection.cancel()
             }, timeoutMs, TimeUnit.MILLISECONDS)
             try {
                 connection.execute().use { response ->
@@ -164,7 +135,7 @@ internal fun post(route: PeerRoute, owner: String, action: String, token: String
                         if (source.request(MAX_BYTES + 1L)) throw IOException("Response too large")
                         source.readUtf8()
                     }
-                    if (response.isSuccessful && path.verified.get()) phonePath.remember(owner, route, path)
+                    if (response.isSuccessful && path.verified) phonePath.remember(owner, route, path)
                     PeerReply(response.code, text, if (path.relay) "relay" else "direct")
                 }
             } finally {

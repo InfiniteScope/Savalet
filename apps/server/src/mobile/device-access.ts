@@ -6,7 +6,7 @@ type Permission = { ids: string[]; lifetime: AbortController; active: number; re
 
 // Requests hold a reference to a single grant. A scope edit invalidates all
 // its in-flight reads, even if a directory is later granted again.
-export function deviceAccess(library?: MobileKnowledge) {
+export function deviceAccess(library?: MobileKnowledge, prune?: (id: string, kept: string[]) => void) {
   const permissions = new Map<string, Permission>();
   const spaces = () => library?.workspaces() ?? [];
   function revoke(id: string) {
@@ -20,7 +20,7 @@ export function deviceAccess(library?: MobileKnowledge) {
     return ids.filter(key => visible.has(key));
   }
   function check(ids: unknown): ids is string[] {
-    return Array.isArray(ids) && ids.length <= 64 && new Set(ids).size === ids.length &&
+    return Array.isArray(ids) && ids.length <= 512 && new Set(ids).size === ids.length &&
       ids.every(v => typeof v === "string" && v.length > 0 && v.length <= 256) && available(ids).length === ids.length;
   }
   function set(id: string, ids: string[]) {
@@ -34,6 +34,7 @@ export function deviceAccess(library?: MobileKnowledge) {
     if (!old) return;
     const ids = available(old.ids);
     if (ids.length === old.ids.length) return old;
+    prune?.(id, ids);
     set(id, ids);
     return permissions.get(id);
   }

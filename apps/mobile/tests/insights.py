@@ -11,6 +11,7 @@ window.granted = sessionStorage.granted === 'true';
 window.__TAURI_INTERNALS__ = {invoke: async (_, {action, body, handle}) => {
   const ok = data => ({status:200, data});
   const token = "x".repeat(43);
+  if (action === "deliver_revocations" && !handle && !Object.keys(body).length) return ok({pending:0});
   if (action === "share") return ok({});
   if (action === "pair") return ok({token,libraryId:"demo",deviceId:"phone",scope:"mobile-demo",
     access:"read",confirmRequired:true});
@@ -122,7 +123,7 @@ def exercise(browser, origin, english, screenshots):
         page.tap("#connect")
         page.fill("#code", "https://127.0.0.1:8789|" + "a"*64 + "|" + "b"*24)
         page.tap("#confirm")
-        expect(page.locator("#connection")).to_have_text(tr("已配对", "Paired"))
+        expect(page.locator("#connection")).to_have_text(tr("电脑在线 · 直连", "Online · direct"))
         page.tap('[data-tab="library"]')
         page.tap("#insight-open")
         discover()

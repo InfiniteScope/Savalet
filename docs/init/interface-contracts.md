@@ -756,17 +756,28 @@ SSE 中的提案带 `approval_id`、`call_id`、`tool_name`、`arguments: { agen
 - `POST /api/admin/desktop/capture` 需要悬浮窗和本地文件写入插件。传 `file_name`、`content_base64` 和可选 `mime`。返回 `file_name`、`text`、`warnings`。仅在本机预览，单文件 16 MiB，提取正文 256 KiB。不存为附件、不接收本机绝对路径作为读取指令。不可识别格式返回 415 `CAPTURE_UNSUPPORTED`，正文超限返回 413 `CAPTURE_TEXT_TOO_LARGE`。
 - 用户核对正文和位置后，`POST /api/admin/notes/confirm` 的 `source: "companion"` 只允许 `mode: "create"`。指定 `workspace_id`、无路径分隔符的 Markdown 文件名 `rel_path` 和 `content`。沿用工作区授权与写入校验，同名冲突不替换。写入成功后单独触发索引，索引失败只重试索引。
 
-### 手机临时配对
+<a id="手机临时配对"></a>
 
-仅本机直连的已认证主人可访问 `/api/admin/mobile-pairing`。GET 返回可选网卡、模型显示名、当前临时区、等待确认的设备和已授权列表。仅带 `?notes=1` 时返回最近 20 条笔记。邀请、二维码和状态不缓存。POST 接受 `start`（已分配的私网地址或测试回环地址）、`refresh`、`approve`、`deny`、`revoke`、`stop`。已开启后前端附当前 `sessionId`，旧会话返回 `MOBILE_STALE`。审批按请求编号选择只读或追加，对话须显式批准并匹配当前接收方。停用即清空。
+### 手机配对与设备信任
+
+仅本机直连的已认证主人可访问 `/api/admin/mobile-pairing`。GET 返回可选网卡、模型显示名、共享笔记收件箱、等待确认的设备和已授权列表。仅带 `?notes=1` 时返回最近 20 条笔记。邀请、二维码和状态不缓存。POST 接受 `start`（已分配的私网地址或测试回环地址）、`refresh`、`approve`、`deny`、`revoke`、`stop`、`forget`。已开启后前端附当前 `sessionId`，旧会话返回 `MOBILE_STALE`。审批按请求编号选择只读或追加，对话须显式批准并匹配当前接收方。收件箱权限与目录、模型、资料写入权限独立。
+
+- 默认仅本次开启，服务关闭时清空。在支持本机存储的桌面上，用户可在 `start` 显式选择 `remember:true`。只持久化已确认的配对，授权最晚在本次电脑身份创建 90 天后失效。电脑私有数据目录保存 TLS 身份、设备凭据摘要、授权范围及共享收件箱。邀请和中继密钥不写入配对库。
+- 记住后随电脑服务启动恢复连接，不自动生成新邀请。使用 `refresh` 添加另一台手机。`stop` 暂停并关闭自动恢复，保留已确认设备。暂停期间仍可 `revoke` 指定设备。`forget` 清除全部设备、电脑配对身份和共享收件箱。旧邀请、凭据、未完成的传输审批均失效。手机已下载副本无法由电脑远程删除。
+- 状态含 `rememberAvailable`、`remembered`、`autoStart`、`starting`、`savedHost`、`savedRelay`。恢复失败可查看 `resumeError`（`MOBILE_STORAGE / MOBILE_HOST_UNAVAILABLE / MOBILE_RELAY_UNAVAILABLE / MOBILE_START_FAILED`）。监听失败保留授权，网络恢复后重试。
+- 仅记住设备且自动选择网卡时，提供 `capabilities.origins` 和同子网 mDNS 服务 `_savalet._tcp.local`，实例名为 `sv-` 加证书指纹前 16 位。发现结果只作候选地址。手机仍须校验已配对的完整证书指纹和有效期，换 IP 可核验固定证书名 `peer.savalet.invalid`。中继内层 Host 兼容本次电脑身份最近 128 个已签发地址。
 
 `start` 还接受 `host: "auto"` 和可选的 `relay: true`。中继凭据只能由本机配置提供。未配置或已过期返回 `MOBILE_RELAY_UNAVAILABLE`。状态公开 `relayAvailable`、可选的 `relayHost`、`relayState`（off / connecting / online / retrying / expired），设备附 `confirmed`、`lastSeenAt`（毫秒）与 `transport`（direct / relay）。已连上中继不代表手机已配对。
 
 自动或中继邀请采用 `sv3|地址列表|SHA256指纹|一次性码|中继会话号`，最多四个逗号分隔的 HTTPS 地址。仅直连时最后一项为空。自建中继另加一项 `|域名`。保留手选直连的三段邀请。桌面配对响应可带 `confirmRequired: true`，手机持久化后用设备 Bearer 凭据 POST `/api/mobile/confirm` 和空对象，允许幂等重试。成功的同步或对话也能证明旧客户端已收到授权。5 分钟未确认自动撤销。
 
-桌面状态含 `knowledgeWorkspaces`（临时标识与名称），设备含 `knowledgeIds`。批准时可传 `knowledgeIds`，默认空。设备确认后主人可提交 `{action:"knowledge",sessionId,id,knowledgeIds}` 替换该设备本次共享的目录，最多 64 个，空数组关闭。拒绝失效的目录标识。授权替换会中断该设备旧范围的读取和资料问答。
+新版桌面在配对成功时可另发独立的 `revokeToken`，仅可作 Bearer 向 `/api/mobile/revoke` 发送 `{}` 撤销本机，不能读取资料或确认配对。手机离线删除常规凭据后可保留此单用途凭据，恢复连接再提交。电脑收到撤销前，原有凭据仍可能有效。
 
-批准和变更目录时还可分别指定布尔值 `upload`、`agent`、`profile`、`digest`，初次批准默认全关。`upload` 需要共享目录，写入时还要求目标可写。`agent` 需要已批准的对话和同一模型接收方。`digest` 只允许读取发现缓存，与画像、目录和对话独立，变更授权时省略该字段则沿用原值。配对和 `confirm` 的 `capabilities` 返回当前能力，缺少字段视为未开放。手机可重复确认来刷新权限。每次请求均由服务端按当前设备重新授权。
+桌面状态含 `knowledgeWorkspaces`（不透明标识与名称），设备含 `knowledgeIds`。批准时可传 `knowledgeIds`，默认空。设备确认后主人可提交 `{action:"knowledge",sessionId,id,knowledgeIds}` 替换该设备授权的目录，最多 512 个，空数组关闭。拒绝失效的目录标识。授权替换会中断该设备旧范围的读取和资料问答。
+
+批准和变更目录时还可分别指定布尔值 `upload`、`agent`、`profile`、`digest`，初次批准默认全关。`upload` 需要共享目录，写入时还要求目标可写。`agent` 需要已批准的对话和同一模型接收方。`digest` 只允许读取发现缓存，与画像、目录和对话独立，变更授权时省略该字段则沿用原值。配对和 `confirm` 的 `capabilities` 返回当前能力，缺少字段视为未开放。手机可重复确认来刷新权限。每次请求均由服务端按当前设备重新授权。记住设备时返回 `capabilities.remembered:true`。当前全部目录按批准时的清单授权，新增目录不自动加入，变更目录身份或模型接收方不会继承旧权限。
+
+有对话权限且选中目录时，主人可在批准或修改权限时明确启用 `autoKnowledge:true`。只对返回 `capabilities.autoKnowledge:true` 的授权，手机可选择默认发送 `{knowledge:{},autoKnowledge:true}`。普通流式对话中若搜索成功但没有匹配证据，模型会收到明确区分一般知识、说明无匹配资料的指令。手选资料仍严格返回 `knowledge_empty`，权限、目录失效及服务异常均不能触发此回退。
 
 [手机 HTTPS 协议](../mobile-transport.md)使用独立处理器。手机凭据只适用于当前配对，不能调用桌面管理、通用检索、完整工具集或桌面画像接口。下列端点均为带设备凭据的 POST，资料只经授权适配器访问已选目录，复用 Rust 数据面 IPC。
 
@@ -779,6 +790,6 @@ SSE 中的提案带 `approval_id`、`call_id`、`tool_name`、`arguments: { agen
 | `/api/mobile/profile` | 仅传 `{op:"topics"}`，返回 `{topics:string[]}`。从主人当前生效的全局已确认兴趣提取，去重后最多 24 项，每项最多 64 个 UTF-16 码元。 | 需要 `profile` 授权。不返回草稿、行为观察、证据或工作区偏好。与其他画像请求合计每设备并发 2 次、每分钟 90 次，超限返回 429 `busy`。 |
 | `/api/mobile/digest` | 仅传 `{}`，返回 `{enabled,items:[{title,excerpt,published,url}]}`。只读电脑发现缓存，按发布日期倒序取已启用来源中未隐藏的公开条目，最多 64 条。四个字段分别上限 180、280、10、768 个 UTF-16 码元，链接仅限 HTTPS。 | 未授权返回 403 `digest_disabled`，请求含参数返回 400 `invalid_request`。每设备请求间隔至少 2.5 秒，否则返回 429 `busy`。桌面发现关闭时返回 `{enabled:false,items:[]}`。不触发刷新或翻译，不附带订阅名、评分、反馈或阅读记录。 |
 
-**知识库写入**与临时笔记 `sync` 分开。桌面状态的 `transferCount` 仅包含待审数量，`?notes=1` 才返回待审正文 `transfers`。主人向 `/api/admin/mobile-pairing` 提交 `{action:"resolve_upload", sessionId, id, allow}`，其中 `id` 为提案编号。提交回执为 `pending / saved / rejected / conflict`。写入前复核权限、路径及原文，版本冲突保留手机副本。关闭共享清空临时队列，已写入的文件和已提交的画像建议按各自存储规则保留。
+**知识库写入**与收件箱笔记 `sync` 分开。桌面状态的 `transferCount` 仅包含待审数量，`?notes=1` 才返回待审正文 `transfers`。主人向 `/api/admin/mobile-pairing` 提交 `{action:"resolve_upload", sessionId, id, allow}`，其中 `id` 为提案编号。提交回执为 `pending / saved / rejected / conflict`。写入前复核权限、路径及原文，版本冲突保留手机副本。关闭共享清空临时队列，已写入的文件和已提交的画像建议按各自存储规则保留。
 
 **Android 系统分享**只接受用户主动发送的 `ACTION_SEND`、`text/plain`。原生桥通过 `share` 获取队首草稿、`share_ack` 确认同一编号，均为设备内操作。手机本地识别首个 HTTP(S) 链接的来源和手写话题，用户确认保存前不持久化。不会读取平台账号、抓取链接目标或自动提交到电脑。

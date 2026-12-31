@@ -33,12 +33,15 @@ export function paired(result, deviceName) {
     && target.length <= 512 && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(target);
   return { libraryId: result.libraryId, deviceId: result.deviceId, token: result.token, deviceName,
     capabilities: capabilities(result.capabilities),
+    ...(result.canRetire === true && { canRetire: true }),
     confirmRequired: result.confirmRequired === true, transport: result.transport,
     access: result.access ?? "append", cursor: 0, chat, chatTarget: chat ? target.trim() : "" };
 }
 
 export function capabilities(value) {
   return { stream: value?.stream === true, knowledge: value?.knowledge === true,
+    ...(value?.autoKnowledge === true && value.knowledge === true && { autoKnowledge: true }),
+    ...(value?.remembered === true && { remembered: true }),
     ...(value?.digest === true && { digest: true }),
     ...(value?.profile === true && { profile: true }), ...(value?.upload === true && { upload: true }),
     ...(value?.agent === true && { agent: true }) };

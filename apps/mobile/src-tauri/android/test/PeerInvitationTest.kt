@@ -78,37 +78,37 @@ class PeerInvitationTest {
 
     @Test fun reachesTheSecondAddressThenRelayOnlyWhenNeeded() {
         val seen = mutableListOf<String>()
-        val connected = tryRoutes(route) { path ->
+        val connected = tryRoutes(route) { path, _ ->
             seen.add(path.origin)
             if (path.origin == route.origins.first()) throw IOException()
             path
         }
         assertFalse(connected.relay)
         assertEquals(route.origins, seen)
-        assertTrue(tryRoutes(route) { if (!it.relay) throw SSLPeerUnverifiedException("unrelated host"); it.relay })
+        assertTrue(tryRoutes(route) { it, _ -> if (!it.relay) throw SSLPeerUnverifiedException("unrelated host"); it.relay })
         assertEquals("wss://savalet.infinitescope.site/mobile-link/v1/phone/" + route.relayId, route.relayUrl)
-        assertThrows(RelayUnavailable::class.java) { tryRoutes(route) { throw IOException() } }
+        assertThrows(RelayUnavailable::class.java) { tryRoutes(route) { _, _ -> throw IOException() } }
     }
 
     @Test fun neverReplaysARequestAfterVerificationOrAnUncertainWrite() {
         var calls = 0
         assertThrows(DeliveryUnknown::class.java) {
-            tryRoutes(route) { path ->
+            tryRoutes(route) { path, _ ->
                 calls++
-                path.sent.set(true)
+                path.verify(); path.beforeSend {}
                 throw IOException("response lost")
             }
         }
         assertEquals(1, calls)
         assertThrows(IOException::class.java) {
-            tryRoutes(route) { path ->
+            tryRoutes(route) { path, _ ->
                 calls++
-                path.verified.set(true)
+                path.verify()
                 throw IOException("closed")
             }
         }
         assertEquals(2, calls)
-        assertEquals(403, tryRoutes(route) { calls++; 403 })
+        assertEquals(403, tryRoutes(route) { _, _ -> calls++; 403 })
         assertEquals(3, calls)
     }
 
@@ -117,7 +117,7 @@ class PeerInvitationTest {
         val hint = RouteHint { clock }
         val direct = Attempt(route.origins[1], false)
         hint.remember("phone", route, direct)
-        fun first(owner: String = "phone", peer: PeerRoute = route) = tryRoutes(peer, owner, hint) { it }
+        fun first(owner: String = "phone", peer: PeerRoute = route) = tryRoutes(peer, owner, hint) { it, _ -> it }
         assertEquals(route.origins[1], first().origin)
         assertEquals(route.origins[0], first("new phone").origin)
         assertEquals(route.origins[0], first(peer = route.copy(pin = "0".repeat(64))).origin)
@@ -137,7 +137,7 @@ class PeerInvitationTest {
         val hint = RouteHint()
         val multi = route.copy(origins = (1..4).map { "https://192.168.1.$it:8787" })
         var calls = 0
-        fun read() = tryRoutes(multi, "phone", hint) {
+        fun read() = tryRoutes(multi, "phone", hint) { it, _ ->
             calls++
             if (!it.relay) throw IOException("No LAN")
             hint.remember("phone", multi, it)
@@ -147,15 +147,15 @@ class PeerInvitationTest {
         read()
         assertEquals(6, calls)
         assertThrows(DeliveryUnknown::class.java) {
-            tryRoutes(multi, "phone", hint) { path ->
+            tryRoutes(multi, "phone", hint) { path, _ ->
                 calls++
                 assertTrue(path.relay)
-                path.sent.set(true)
+                path.verify(); path.beforeSend {}
                 throw IOException("response lost")
             }
         }
         assertEquals(7, calls)
-        val fallback = tryRoutes(multi, "phone", hint) {
+        val fallback = tryRoutes(multi, "phone", hint) { it, _ ->
             calls++
             if (it.relay) throw IOException("No relay")
             it.origin

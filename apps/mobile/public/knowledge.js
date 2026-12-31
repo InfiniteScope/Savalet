@@ -1,7 +1,8 @@
 import { t, locale } from "./i18n.js";
 import { renderMarkdown } from "./markdown.js";
 import { pdfReader, pdfLabel } from "./pdf.js";
-import { authorizeWorkspaces, checkGrant, docKey, keepOffline, matches, MAX_OFFLINE_DOCUMENT,
+import { localAnswer, localAvailable, lookupLocal } from "./offline.js";
+import { authorizeWorkspaces, checkGrant, docKey, keepOffline, MAX_OFFLINE_DOCUMENT,
   recordTransport, validDocument } from "./library.js";
 
 const $ = id => document.getElementById(id);
@@ -12,11 +13,18 @@ const validCursor = next => next == null || typeof next === "string";
 const accessIssue = code => code === "knowledge_disabled" || code === "knowledge_changed";
 const tr = (zh, en) => locale === "en" ? en : zh;
 
-export function knowledgePanel({ state, native, request, commit, getText, render, element, icon, attach, canAttach, connect, onReader }) {
+export function knowledgePanel({ state, native, request, commit, getText, render, element, icon, attach, canAttach,
+  attachLocal, canAttachLocal, isOffline = () => !navigator.onLine, connect, onReader }) {
   let token, workspaces, scope, current, rows = [], cursor, q = "", active = false, offline = false;
   let pageSequence = 0, listSequence = 0, loading = false, status = "", failure = false;
   const dialog = $("doc");
-  let batch, lastBatch = "";
+  let batch, lastBatch = "", selecting = false;
+  const chosen = new Map();
+  const selectFiles = element("button", "", "link");
+  const downloadFiles = element("button", "", "secondary");
+  selectFiles.id = "kb-select-files";
+  downloadFiles.id = "kb-download-files";
+  $("kb-label").after(selectFiles, downloadFiles);
   const refreshFailed = new Set();
   const updateCopies = element("button", "", "link");
   updateCopies.id = "kb-update-copies";
@@ -32,6 +40,15 @@ export function knowledgePanel({ state, native, request, commit, getText, render
     !!(state().peer?.capabilities?.stream || state().peer?.capabilities?.knowledge);
   const saved = item => state().offline.find(entry => docKey(entry) === docKey(item));
   const authorized = item => !state().peer?.workspaces || state().peer.workspaces.includes(item.workspaceId);
+  const askHere = () => !!attachLocal && canAttachLocal?.();
+  function clearSelection() {
+    selecting = false;
+    chosen.clear();
+  }
+
+  function answer(query, scope = {}, cancelled = () => false) {
+    return localAnswer({ state, getText, query, scope, cancelled, locale });
+  }
 
   function closeDocument() {
     current?.pdf?.destroy();
@@ -47,10 +64,35 @@ export function knowledgePanel({ state, native, request, commit, getText, render
     if (/\.(md|markdown)$/i.test(view.item.path)) renderMarkdown(content, text);
     else content.textContent = text;
     view.text = text;
+    const { focusStart, focusEnd } = view.item;
+    if (!view.local || !Number.isInteger(focusStart) || !Number.isInteger(focusEnd)
+      || focusStart < 0 || focusEnd <= focusStart || focusEnd > text.length) return;
+    const span = text.slice(focusStart, focusEnd);
+    // Markdown rendering changes offsets. Only anchor a unique, exact line
+    // in this version of the text. Otherwise leave the reader at the top.
+    const plain = content.firstChild?.nodeType === Node.TEXT_NODE && content.firstChild.data === text;
+    const needle = plain ? span : span.trim().split(/\r?\n/u)[0].trim();
+    if (!needle || !plain && text.indexOf(needle) !== text.lastIndexOf(needle)) return;
+    const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const start = plain ? focusStart : node.data.indexOf(needle);
+      if (start < 0) continue;
+      const mark = element("mark");
+      const range = document.createRange();
+      range.setStart(node, start);
+      range.setEnd(node, start + needle.length);
+      range.surroundContents(mark);
+      requestAnimationFrame(() => {
+        if (view === current && mark.isConnected) mark.scrollIntoView({ block: "center" });
+      });
+      break;
+    }
   }
 
   function reset() {
     batch = undefined;
+    clearSelection();
     lastBatch = "";
     refreshFailed.clear();
     token = state().peer?.token;
@@ -77,6 +119,7 @@ export function knowledgePanel({ state, native, request, commit, getText, render
     }
     workspaces = spaces;
     rows = rows.filter(authorized);
+    for (const [key, item] of chosen) if (!authorized(item)) chosen.delete(key);
     if (scope && !ids.includes(scope.id)) {
       scope = cursor = undefined;
       q = $("kb-query").value = "";
@@ -131,9 +174,23 @@ export function knowledgePanel({ state, native, request, commit, getText, render
       if (hint || location) text.append(element("small", [hint, location].filter(Boolean).join(" · ")));
       if (item.excerpt) text.append(element("span", item.excerpt, "excerpt"));
     }
-    button.append(icon(folder ? "folder" : "doc"), text, icon("next"));
+    const picking = selecting && !folder && !offline;
+    const key = !folder && docKey(item);
+    button.append(icon(folder ? "folder" : "doc"), text);
+    if (picking) {
+      button.setAttribute("role", "checkbox");
+      button.setAttribute("aria-checked", String(chosen.has(key)));
+      button.disabled = !item.readable || !!batch;
+      button.append(element("i", chosen.has(key) ? "✓" : "", "kb-mark"));
+    } else button.append(icon("next"));
     button.onclick = () => {
-      if (folder) {
+      if (picking) {
+        if (chosen.has(key)) chosen.delete(key);
+        else chosen.set(key, item);
+        button.setAttribute("aria-checked", String(chosen.has(key)));
+        button.lastChild.textContent = chosen.has(key) ? "✓" : "";
+        drawUpdate();
+      } else if (folder) {
         scope = item;
         $("kb-query").value = "";
         void load();
@@ -155,29 +212,31 @@ export function knowledgePanel({ state, native, request, commit, getText, render
       return;
     }
     $("kb-online").setAttribute("aria-pressed", String(!offline));
-    $("kb-query").placeholder = t(offline ? "searchLocal" : "searchFiles");
+    $("kb-query").placeholder = offline ? tr("搜索已下载的标题和正文", "Search downloaded titles and text") : t("searchFiles");
     $("kb-query").setAttribute("aria-label", $("kb-query").placeholder);
     $("kb-local").setAttribute("aria-pressed", String(offline));
     $("kb-local").textContent = t("localCopies", state().offline.length);
     drawUpdate();
     const folders = !scope && !q && !offline;
-    const files = offline ? state().offline.filter(item => !q || matches({ text: item.title + "\n" + item.path }, q))
-      : folders ? workspaces ?? [] : rows;
+    const files = offline ? q ? rows.filter(item => saved(item)?.version === item.version && authorized(item))
+      : state().offline : folders ? workspaces ?? [] : rows;
     $("kb-label").textContent = scope ? "" : t(offline ? "localCount" : folders ? "spaces" : "results", files.length);
     $("kb-back").hidden = !scope;
     $("kb-back").querySelector("span").textContent = scope?.name ?? "";
-    $("kb-ask").hidden = offline || !peer.chat || !peer.capabilities?.stream || !workspaces?.length;
-    $("kb-ask").disabled = !canAttach();
-    $("kb-ask").textContent = t(scope ? "askHere" : "askAll");
+    $("kb-ask").hidden = selecting || !!batch || (offline ? !attachLocal || !localAvailable(state())
+      : !peer.chat || !peer.capabilities?.stream || !workspaces?.length);
+    $("kb-ask").disabled = offline ? !askHere() : !canAttach();
+    $("kb-ask").textContent = offline ? tr("问本机", "Ask phone") : t(scope ? "askHere" : "askAll");
     $("kb-items").replaceChildren(...files.map(item => action(item, folders)));
     $("kb-more").hidden = !cursor || offline;
-    $("kb-more").disabled = loading;
-    $("kb-refresh").disabled = loading;
+    $("kb-more").disabled = loading || !!batch;
+    $("kb-refresh").disabled = loading || !!batch;
     $("kb-status").hidden = !status && !loading;
     $("kb-status").classList.toggle("error", failure);
     $("kb-status").textContent = loading ? t("fetching") : status;
     const empty = offline ? "nothingSaved" : folders ? "noSpaces" : "emptyFolder";
     $("kb-foot").textContent = (!files.length && !loading && !status) ? t(q ? "noResults" : empty)
+      : selecting ? t("offlineLimit")
       : offline ? t("offlineSpace", kb(state().offline.reduce((sum, file) => sum + file.bytes, 0)))
       : folders && files.length ? t("permissionHint") : "";
   }
@@ -210,7 +269,13 @@ export function knowledgePanel({ state, native, request, commit, getText, render
     } catch (error) {
       if (seq !== listSequence) return;
       if (show && page === pageSequence) {
-        if (!navigator.onLine && state().offline.length) offline = true;
+        if (state().offline.length && (isOffline() || ["offlineFail", "unavailable", "relay_unavailable",
+          "directUnavailable", "legacyUnavailable"].includes(error.message))) {
+          offline = true;
+          scope = cursor = undefined;
+          q = $("kb-query").value = "";
+          clearSelection();
+        }
         status = t(error.message);
         failure = true;
         loading = false;
@@ -220,15 +285,30 @@ export function knowledgePanel({ state, native, request, commit, getText, render
   }
 
   async function load(more = false) {
-    if (more && (!cursor || loading)) return;
+    if (batch || more && (!cursor || loading)) return;
     const seq = ++pageSequence;
     if (!more) {
+      clearSelection();
+      lastBatch = "";
       rows = [];
       cursor = undefined;
       q = $("kb-query").value.trim();
     }
     status = "";
     failure = loading = false;
+    if (offline && q) {
+      loading = true;
+      draw();
+      try {
+        const result = await lookupLocal({ state, getText, query: q, search: true, cancelled: () => seq !== pageSequence });
+        if (seq === pageSequence) rows = result.hits.map(({ source, excerpt }) => ({ ...source, excerpt }));
+      } catch (error) {
+        if (seq === pageSequence) { status = t(error.message); failure = true; }
+      } finally {
+        if (seq === pageSequence) { loading = false; draw(); }
+      }
+      return;
+    }
     if (offline || (!q && !scope)) return draw();
     const body = q ? { op: "search", q } : { op: "files" };
     if (scope) body.workspaceId = scope.id;
@@ -261,18 +341,37 @@ export function knowledgePanel({ state, native, request, commit, getText, render
     $("doc-more").hidden = !next && loaded || !item.readable;
     $("doc-more").textContent = t(loaded ? "continueReading" : "retry");
     $("doc-more").disabled = !!busy;
-    $("doc-save").disabled = !!busy || !loaded;
     $("doc-save").textContent = t(copy ? "updateOffline" : "saveOffline");
     $("doc-remove").hidden = !copy;
     $("doc-remove").disabled = !!busy;
-    $("doc-ask").hidden = !state().peer?.chat || !state().peer?.capabilities?.stream;
-    $("doc-ask").disabled = !!busy || !loaded || !canAttach();
+    updateAsk();
     $("doc-status").hidden = !message;
     $("doc-status").classList.toggle("error", error);
     $("doc-status").textContent = message;
     $("doc-info").textContent = copy ? t("copySize", kb(copy.bytes), when.format(new Date(copy.savedAt))) : t("offlineLimit");
     current.pdf?.update(item, busy);
     onReader?.(current.pdf ? null : { item, busy, loaded, next, text: current.text, local: current.local, close: closeDocument });
+  }
+
+  function localAsk() {
+    return current?.local && (isOffline() || !state().peer?.chat || !state().peer?.capabilities?.stream);
+  }
+
+  function updateAsk() {
+    if (!current) return;
+    const ask = $("doc-ask");
+    const local = localAsk();
+    $("doc-save").disabled = !!current.busy || !current.loaded || !navigator.onLine;
+    ask.hidden = local ? !attachLocal : !state().peer?.chat || !state().peer?.capabilities?.stream;
+    ask.disabled = !!current.busy || !current.loaded || (local ? !askHere() : !canAttach());
+    ask.textContent = local ? tr("问本机", "Ask phone") : current.local ? tr("问电脑", "Ask computer") : t("askDocument");
+  }
+
+  function linkChanged() {
+    // Reconnection may change the destination while the reader is open.
+    // Reflect that on the action itself, without re-rendering the document.
+    updateAsk();
+    if (active && ready()) drawUpdate();
   }
 
   function pageResult(item, page, version) {
@@ -334,10 +433,19 @@ export function knowledgePanel({ state, native, request, commit, getText, render
 
   async function openDocument(item, local = false) {
     if (!ready() || !authorized(item) || dialog.open) return;
+    // A citation is version-specific. Never silently substitute an older
+    // or newer local copy, or send an offline citation to the network.
+    if (!local && isOffline() && saved(item)?.version === item.version) local = true;
     current = { peer: state().peer, item, local };
     $("doc-content").replaceChildren();
     dialog.showModal();
     $("doc-body").scrollTop = 0;
+    if (local && saved(item)?.version !== item.version) {
+      reader(t("document_changed"), true);
+      $("doc-more").hidden = $("doc-remove").hidden = true;
+      $("doc-save").disabled = true;
+      return;
+    }
     if (!local && item.pdf) {
       installPdf(current);
       reader();
@@ -401,45 +509,66 @@ export function knowledgePanel({ state, native, request, commit, getText, render
   }, "savingCopy");
 
   function drawUpdate() {
-    updateCopies.hidden = !offline || (!batch && !state().offline.length);
+    selectFiles.hidden = offline || !!batch || !selecting && !rows.some(item => item.readable);
+    selectFiles.disabled = loading;
+    selectFiles.textContent = selecting ? t("cancel") : tr("多选下载", "Select");
+    downloadFiles.hidden = !selecting || !!batch;
+    downloadFiles.textContent = tr("下载", "Download") + " · " + chosen.size;
+    downloadFiles.disabled = !chosen.size || loading;
+    $("kb-online").disabled = $("kb-local").disabled = $("kb-back").disabled =
+      $("kb-query").disabled = $("kb-more").disabled = !!batch;
+    updateCopies.hidden = !batch && (!offline || !state().offline.length);
     updateCopies.textContent = batch ? t("cancel") : tr("更新已存正文", "Refresh all copies");
-    updateCopies.disabled = !!batch?.stop;
-    progress.hidden = !offline || (!batch && !lastBatch);
+    updateCopies.disabled = batch ? batch.stop : loading || !navigator.onLine;
+    progress.hidden = !batch && !lastBatch;
     progress.classList.toggle("error", !batch && refreshFailed.size > 0);
     progress.textContent = batch
-      ? (batch.stop ? tr("正在取消", "Stopping") : tr("正在检查", "Checking")) + " · " + batch.done + " / " + batch.total
+      ? (batch.stop ? tr("正在取消", "Stopping") : batch.adding ? tr("正在下载", "Downloading")
+        : tr("正在检查", "Checking")) + " · " + batch.done + " / " + batch.total
       : lastBatch;
   }
 
-  updateCopies.onclick = async () => {
+  selectFiles.onclick = () => {
+    if (loading || batch || offline) return;
+    if (selecting) clearSelection();
+    else selecting = true;
+    lastBatch = "";
+    draw();
+  };
+  downloadFiles.onclick = () => { if (selecting && !batch && chosen.size) void bulk(true); };
+  updateCopies.onclick = () => { void bulk(false); };
+  async function bulk(adding) {
     if (batch) {
       batch.stop = true;
       return drawUpdate();
     }
-    if (!ready() || !offline || !state().offline.length) return;
-    const copies = [...state().offline];
+    if (!ready() || adding === offline || loading) return;
+    const copies = adding ? [...chosen.values()] : [...state().offline];
+    if (!copies.length) return;
     const peer = state().peer;
-    const job = batch = { done: 0, total: copies.length, stop: false };
+    const job = batch = { adding, done: 0, total: copies.length, stop: false };
     const ensureActive = () => {
       if (job !== batch || job.stop) throw Error("changed");
       checkGrant(state().peer, peer);
     };
     let updated = 0, unchanged = 0, failed = 0, reason = "";
     refreshFailed.clear();
-    drawUpdate();
+    draw();
     // One document at a time, one outstanding page per document. No local
     // text is read into memory when its remote version has not changed.
     for (const copy of copies) {
       if (job !== batch || job.stop || peer.token !== state().peer?.token) break;
       try {
-        if (saved(copy)?.version !== copy.version) throw Error("changed");
-        const result = await download(copy, copy, peer, ensureActive);
+        const original = adding ? saved(copy) : copy;
+        if (!adding && saved(copy)?.version !== copy.version) throw Error("changed");
+        const result = await download(copy, original, peer, ensureActive);
         if (job !== batch) return;
+        if (adding) chosen.delete(docKey(copy));
         if (!result) unchanged++;
         else {
           updated++;
           if (current?.local && !current.busy && docKey(current.item) === docKey(copy) &&
-              current.item.version === copy.version) {
+              current.item.version === original?.version) {
             current.item = result.item;
             paint(current, result.text);
             reader(t("offlineUpdated"));
@@ -464,17 +593,24 @@ export function knowledgePanel({ state, native, request, commit, getText, render
     }
     if (job !== batch) return;
     batch = undefined;
+    if (adding && !chosen.size) clearSelection();
     const skipped = job.total - job.done;
     lastBatch = [
       job.stop && tr("已取消", "Cancelled"),
-      tr("已更新 " + updated, updated + " updated"),
-      tr("无变化 " + unchanged, unchanged + " unchanged"),
+      adding ? tr("已下载 " + updated, updated + " downloaded") : tr("已更新 " + updated, updated + " updated"),
+      (!adding || unchanged) && tr("无变化 " + unchanged, unchanged + " unchanged"),
       failed && tr("失败 " + failed, failed + " failed"),
       skipped && tr("未检查 " + skipped, skipped + " not checked"),
       reason,
     ].filter(Boolean).join(" · ");
+    if (offline && q && updated) {
+      const summary = lastBatch;
+      const pending = load();
+      lastBatch = summary;
+      await pending;
+    }
     draw();
-  };
+  }
 
   $("doc-remove").onclick = () => {
     if (!current || current.busy || !window.confirm(t("confirmRemove"))) return;
@@ -493,16 +629,22 @@ export function knowledgePanel({ state, native, request, commit, getText, render
   dialog.oncancel = event => { event.preventDefault(); closeDocument(); };
   $("doc-more").onclick = moreText;
   $("doc-ask").onclick = () => {
-    if (!current || !canAttach()) return;
+    const local = localAsk();
+    if (!current || !(local ? askHere() : canAttach())) return;
     const { item } = current;
     closeDocument();
-    attach({ ...locationOf(item), version: item.version }, item.title);
+    (local ? attachLocal : attach)({ ...locationOf(item), version: item.version }, item.title);
   };
-  $("kb-ask").onclick = () => attach(scope ? { workspaceId: scope.id } : {}, scope?.name ?? t("allSpaces"));
+  $("kb-ask").onclick = () => {
+    if (offline && askHere()) attachLocal({}, tr("本机资料", "On this phone"));
+    else if (!offline && canAttach()) attach(scope ? { workspaceId: scope.id } : {}, scope?.name ?? t("allSpaces"));
+  };
   $("kb-refresh").onclick = () => verify(true);
   $("kb-connect").onclick = connect;
   $("kb-more").onclick = () => load(true);
   $("kb-online").onclick = () => {
+    clearSelection();
+    lastBatch = "";
     offline = false;
     scope = cursor = undefined;
     rows = [];
@@ -521,12 +663,22 @@ export function knowledgePanel({ state, native, request, commit, getText, render
 
   function show(onScreen) {
     if (token !== state().peer?.token) reset();
-    if (current && (!authorized(current.item) || current.local && !saved(current.item))) closeDocument();
+    if (current && (!authorized(current.item) || current.local && !current.busy &&
+      saved(current.item)?.version !== current.item.version)) closeDocument();
     const opened = onScreen && !active;
     active = onScreen;
+    updateAsk();
     if (!active) return;
+    if (opened && ready() && isOffline() && state().offline.length && !offline && !batch && !selecting) {
+      offline = true;
+      q = $("kb-query").value = status = "";
+      scope = cursor = undefined;
+      rows = [];
+      loading = failure = false;
+      pageSequence++;
+    }
     if (opened && ready() && !offline) void verify(true);
     draw();
   }
-  return { show, verify, invalidate, openDocument };
+  return { show, verify, invalidate, openDocument, answer, linkChanged };
 }

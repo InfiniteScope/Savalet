@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { trustStore, TRUST_TTL } from "./trust.ts";
 
 const PAGE = 20;
 const CAPACITY = 4096;
@@ -38,10 +39,11 @@ function note(row: unknown): Note {
 }
 
 // Private, synthetic, append-only library. Never opens a Savalet index or a user workspace.
-export function openLibrary(path = ":memory:", now = Date.now) {
+export function openLibrary(path = ":memory:", now = Date.now, remembered = false) {
   const db = new DatabaseSync(path);
   db.exec(`
     PRAGMA trusted_schema=OFF;
+    PRAGMA foreign_keys=ON;
     PRAGMA temp_store=MEMORY;
     -- One desktop owner. Keep commit durability without recreating a journal for every note.
     PRAGMA locking_mode=EXCLUSIVE;
@@ -50,6 +52,9 @@ export function openLibrary(path = ":memory:", now = Date.now) {
     CREATE TABLE IF NOT EXISTS library (singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL) STRICT;
     CREATE TABLE IF NOT EXISTS devices (
       id TEXT PRIMARY KEY, name TEXT NOT NULL, tokenHash BLOB UNIQUE NOT NULL, expires INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS revocations (
+      device TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE, hash BLOB UNIQUE NOT NULL
     ) STRICT;
     CREATE TABLE IF NOT EXISTS notes (
       seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, text TEXT NOT NULL, createdAt TEXT NOT NULL
@@ -66,6 +71,7 @@ export function openLibrary(path = ":memory:", now = Date.now) {
   if (!db.prepare("PRAGMA table_info(devices)").all().some(row => row.name === "access"))
     db.exec("ALTER TABLE devices ADD COLUMN access TEXT NOT NULL DEFAULT 'append' CHECK(access IN ('read','append'))");
   const device = db.prepare("SELECT id,access FROM devices WHERE tokenHash=? AND expires>?");
+  const self = db.prepare("SELECT id FROM devices JOIN revocations ON revocations.device=devices.id WHERE hash=? AND expires>?");
   const remove = db.prepare("DELETE FROM devices WHERE id=?");
   let invite: { hash: Buffer; expires: number } | undefined;
 
@@ -98,26 +104,29 @@ export function openLibrary(path = ":memory:", now = Date.now) {
     return deviceName.trim();
   }
 
-  function pair(body: unknown, access: Access = "append") {
+  function pair(body: unknown, access: Access = "append", scopedRevocation = false) {
     const deviceName = validateInvite(body);
     check(access === "read" || access === "append");
     const deviceId = randomUUID();
     const token = randomBytes(32).toString("base64url");
+    const revokeToken = scopedRevocation ? randomBytes(32).toString("base64url") : undefined;
     transaction(() => {
       db.prepare("DELETE FROM devices WHERE expires<=?").run(now());
       if (Number(db.prepare("SELECT count(*) AS n FROM devices").get()!.n) >= 16) {
         throw new PeerError(507, "storage_full");
       }
       db.prepare("INSERT INTO devices (id,name,tokenHash,expires,access) VALUES(?,?,?,?,?)")
-        .run(deviceId, deviceName, digest(token), now() + DEVICE_TTL, access);
+        .run(deviceId, deviceName, digest(token), now() + (remembered ? TRUST_TTL : DEVICE_TTL), access);
+      if (revokeToken) db.prepare("INSERT INTO revocations VALUES(?,?)").run(deviceId, digest(revokeToken));
     });
     invite = undefined;
-    return { deviceId, token, scope: "mobile-demo", libraryId, access };
+    return { deviceId, token, ...(revokeToken && { revokeToken }), scope: "mobile-demo", libraryId, access };
   }
 
-  function authenticate(authorization?: string, write = false) {
+  function authenticate(authorization?: string, write = false, revokeOnly = false) {
     const token = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(authorization ?? "")?.[1];
-    const row = token && device.get(digest(token), now());
+    const row = token && (device.get(digest(token), now()) ??
+      (revokeOnly && !write && self.get(digest(token), now())));
     if (!row) throw new PeerError(401, "unauthorized");
     if (write && row.access !== "append") throw new PeerError(403, "read_only");
     return String(row.id);
@@ -152,7 +161,7 @@ export function openLibrary(path = ":memory:", now = Date.now) {
 
   function revoke(body: unknown, authorization?: string) {
     return transaction(() => {
-      const id = authenticate(authorization);
+      const id = authenticate(authorization, false, true);
       fields(body);
       remove.run(id);
       return { ok: true };
@@ -161,6 +170,7 @@ export function openLibrary(path = ":memory:", now = Date.now) {
 
   return {
     libraryId, issueCode, validateInvite, pair, sync, revoke, authenticate,
+    trust: remembered ? trustStore(db) : undefined,
     cancelCode() { invite = undefined; },
     devices: () => db.prepare("SELECT id,name,expires,access FROM devices WHERE expires>? ORDER BY expires").all(now()),
     revokeDevice: (id: string) => remove.run(id).changes === 1,
