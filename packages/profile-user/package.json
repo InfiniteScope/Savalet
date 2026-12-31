@@ -6,6 +6,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./fragments": "./src/fragments/index.ts",
     "./external-opt-out": "./src/external-opt-out.mjs"
   },
   "dependencies": {
