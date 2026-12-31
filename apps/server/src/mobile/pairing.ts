@@ -142,6 +142,7 @@ export function deviceChats(resolve: ResolveTarget, access: AccessManager) {
 
 type MobileFeatures = {
   write?: import("./transfers.ts").MobileWrite;
+  digest?: () => unknown;
   profile?: ReturnType<typeof import("./profile.ts").createMobileProfile>;
 };
 
@@ -169,6 +170,12 @@ async function listen(hosts: string[], resolve: ResolveTarget, automatic: boolea
   const chats = deviceChats(resolve, access);
   const { mobileTransfers } = await import("./transfers.ts");
   const transfers = mobileTransfers(access, knowledge, extras.write);
+  // A per-device grant for published entries only, unrelated to chat, notes or profile.
+  const digests = new Map<string, number>();
+  function setDigest(id: string, enabled: boolean) {
+    if (!enabled) digests.delete(id);
+    else if (extras.digest && !digests.has(id)) digests.set(id, 0);
+  }
   const profiles = new Map<string, AbortController>();
   const profileUsage = new WeakMap<AbortController, { active: number; calls: number[] }>();
   function setProfile(id: string, enable: boolean) {
@@ -176,8 +183,8 @@ async function listen(hosts: string[], resolve: ResolveTarget, automatic: boolea
     else if (extras.profile && !profiles.has(id)) profiles.set(id, new AbortController());
   }
   function validateFeatures(body: Record<string, unknown>, chat: boolean, ids: string[]) {
-    if (["upload", "profile", "agent"].some(k => body[k] !== undefined && typeof body[k] !== "boolean") ||
-        (body.profile && !extras.profile) || (body.agent && !chat) ||
+    if (["upload", "profile", "agent", "digest"].some(k => body[k] !== undefined && typeof body[k] !== "boolean") ||
+        (body.digest && !extras.digest) || (body.profile && !extras.profile) || (body.agent && !chat) ||
         (body.upload && (!extras.write || !access.spaces().some(space => space.writable && ids.includes(space.id))))) throw new MobileError("MOBILE_STALE");
   }
   let origin = "";
@@ -211,6 +218,7 @@ async function listen(hosts: string[], resolve: ResolveTarget, automatic: boolea
     access.revoke(id);
     chats.revoke(id);
     setProfile(id, false);
+    digests.delete(id);
     transfers.revoke(id);
   }
   function revoke(id: string) {
@@ -223,6 +231,7 @@ async function listen(hosts: string[], resolve: ResolveTarget, automatic: boolea
         invite = undefined;
         if (grant.knowledgeIds) access.set(id, grant.knowledgeIds);
         if (grant.targetId) chats.grant(id, grant.targetId, grant.agent === true);
+        setDigest(id, grant.digest === true);
         setProfile(id, grant.profile === true);
         transfers.enable(id, grant.upload === true);
         // Approval alone does not prove delivery. A dropped response or a
@@ -242,6 +251,15 @@ async function listen(hosts: string[], resolve: ResolveTarget, automatic: boolea
         if ("item" in data && transfers.canRevise(id, data.item.workspaceId, data.item.path))
           return { ...data, item: { ...data.item, editable: true } };
         return data;
+      },
+      digest: async (id, body) => {
+        const after = digests.get(id);
+        if (after === undefined || !extras.digest) throw new PeerError(403, "digest_disabled");
+        if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length)
+          throw new PeerError(400, "invalid_request");
+        if (Date.now() < after) throw new PeerError(429, "busy");
+        digests.set(id, Date.now() + 2500);
+        return extras.digest();
       },
       profile: async (id, body, res) => {
         const permit = profiles.get(id);
@@ -266,7 +284,7 @@ async function listen(hosts: string[], resolve: ResolveTarget, automatic: boolea
       },
       transfer: (id, body) => transfers.query(id, String(library.devices().find(d => d.id === id)?.name ?? ""), body),
       capabilities: id => ({ stream: true, knowledge: access.ids(id).length > 0,
-        ...(profiles.has(id) && { profile: true }), ...(transfers.enabled(id) && { upload: true }),
+        ...(digests.has(id) && { digest: true }), ...(profiles.has(id) && { profile: true }), ...(transfers.enabled(id) && { upload: true }),
         ...(chats.agentAllowed(id, resolve()?.id) && { agent: true }) }),
     });
     const server = createServer({
@@ -284,6 +302,7 @@ async function listen(hosts: string[], resolve: ResolveTarget, automatic: boolea
     pending?.finish();
     link?.close();
     for (const device of devices.values()) clearTimeout(device.timer);
+    digests.clear();
     for (const key of profiles.keys()) setProfile(key, false);
     transfers.close();
     chats.close();
@@ -370,7 +389,7 @@ async function listen(hosts: string[], resolve: ResolveTarget, automatic: boolea
           chat: chats.allowed(String(row.id), target?.id),
           knowledgeIds: access.ids(String(row.id)),
           agent: !!target && chats.agentAllowed(String(row.id), target.id),
-          profile: profiles.has(String(row.id)), upload: transfers.enabled(String(row.id)),
+          ...(digests.has(String(row.id)) && { digest: true }), profile: profiles.has(String(row.id)), upload: transfers.enabled(String(row.id)),
         })),
         transferCount: transfers.pending().length,
         ...(notes && { transfers: transfers.pending(), notes: library.list().map(row => ({ ...row, text: library.read(String(row.id)) })) }),
@@ -393,6 +412,7 @@ async function listen(hosts: string[], resolve: ResolveTarget, automatic: boolea
         if (!access.check(body.knowledgeIds)) throw new MobileError("MOBILE_KNOWLEDGE_CHANGED");
         validateFeatures(body, chats.allowed(id, resolve()?.id), body.knowledgeIds);
         if (body.agent !== undefined) chats.setAgent(id, body.agent === true);
+        if (body.digest !== undefined) setDigest(id, body.digest === true);
         if (body.profile !== undefined) setProfile(id, body.profile === true);
         if (body.upload !== undefined || !body.knowledgeIds.length) transfers.enable(id, body.upload === true);
         transfers.prune(id, body.knowledgeIds);
@@ -421,7 +441,7 @@ async function listen(hosts: string[], resolve: ResolveTarget, automatic: boolea
       const knowledgeIds = body.knowledgeIds === undefined ? [] : body.knowledgeIds;
       if (!access.check(knowledgeIds)) throw new MobileError("MOBILE_KNOWLEDGE_CHANGED");
       validateFeatures(body, !!target, knowledgeIds);
-      pending.finish({ access: body.access, knowledgeIds, profile: body.profile === true,
+      pending.finish({ access: body.access, knowledgeIds, digest: body.digest === true, profile: body.profile === true,
         agent: body.agent === true, upload: body.upload === true, ...(target && { targetId: target.id, chatTarget: target.label }) });
     },
   };

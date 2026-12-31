@@ -1,7 +1,7 @@
 // Bump the version with any shell change. Keep the old worker until its tabs close.
-const CACHE = "savalet-mobile-shell-15";
+const CACHE = "savalet-mobile-shell-17";
 const ASSETS = ["/", "/index.html", "/app.css", "/app.js", "/library.js", "/i18n.js",
-  "/profile.js", "/profile.css", "/transfer.js", "/transfer.css", "/pdf.js", "/pdf.css", "/agent.js", "/agent.css", "/capture.js",
+  "/profile.js", "/profile.css", "/transfer.js", "/transfer.css", "/pdf.js", "/pdf.css", "/agent.js", "/agent.css", "/capture.js", "/signals.js", "/insights.js", "/insights.css",
   "/knowledge.js", "/markdown.js", "/markdown-parser.js", "/markdown.css",
   "/manifest.webmanifest", "/icon-192.png", "/icon-512.png"];
 

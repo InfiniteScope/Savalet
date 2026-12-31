@@ -14,6 +14,7 @@
   <link rel="stylesheet" href="/pdf.css">
   <link rel="stylesheet" href="/profile.css">
   <link rel="stylesheet" href="/transfer.css">
+  <link rel="stylesheet" href="/insights.css">
   <link rel="stylesheet" href="/markdown.css">
   <link rel="stylesheet" href="/agent.css">
   <script type="module" src="/app.js"></script>
@@ -57,7 +58,7 @@
         <svg aria-hidden="true"><use href="#i-search"/></svg>
         <input id="query" type="search" autocomplete="off" spellcheck="false" data-label="search">
       </label>
-      <div id="list-head"><span id="count" aria-live="polite"></span><span data-t="recent"></span></div>
+      <div id="list-head"><span id="count" aria-live="polite"></span><span data-t="recent" id="recent"></span><button type="button" id="insight-open" hidden></button></div>
       <div id="interests" hidden></div>
       <ul id="notes"></ul>
       <button id="load-more" class="secondary" data-t="more" hidden></button>
@@ -172,6 +173,12 @@
     <button data-tab="chat"><svg aria-hidden="true"><use href="#i-chat"/></svg><span data-t="chat"></span></button>
     <button data-tab="sync"><svg aria-hidden="true"><use href="#i-sync"/></svg><span data-t="sync"></span></button>
   </nav>
+  <dialog id="insights" aria-labelledby="insight-title">
+    <div class="sheet-head"><h2 id="insight-title"></h2><button id="insight-close" type="button"></button></div>
+    <div id="insight-tabs"></div>
+    <div id="insight-feedback" role="status"></div>
+    <div id="insight-body"></div>
+  </dialog>
   <dialog id="doc" aria-labelledby="doc-title">
     <div class="sheet-head">
       <h2 id="doc-title"></h2>

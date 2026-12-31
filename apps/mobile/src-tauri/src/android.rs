@@ -24,7 +24,7 @@ async fn mobile_request(
         "share" | "scan" => handle.is_none() && body.as_object().is_some_and(|map| map.is_empty()),
         "share_ack" | "pair" => handle.is_none() && body.is_object(),
         "confirm" => handle.is_some() && body.as_object().is_some_and(|map| map.is_empty()),
-        "sync" | "chat" | "knowledge" | "transfer" | "profile" => {
+        "sync" | "chat" | "knowledge" | "transfer" | "profile" | "digest" => {
             handle.is_some() && body.is_object()
         }
         "chat-stream" => stream_id && handle.is_some() && body.is_object(),

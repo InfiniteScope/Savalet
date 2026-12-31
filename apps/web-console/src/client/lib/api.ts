@@ -132,6 +132,7 @@ export class ApiError extends Error {
 }
 
 export interface PhonePermissions {
+  digest?: boolean;
   profile?: boolean;
   agent?: boolean;
   upload?: boolean;

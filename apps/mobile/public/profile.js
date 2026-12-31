@@ -115,7 +115,7 @@ export function profilePanel({ state, request, native, connect, notify }) {
     }
   }
 
-  function edit(entry, withdrawing = false) {
+  function edit(entry, withdrawing = false, topic) {
     epoch++;
     const draft = entry?.status === "draft";
     const action = withdrawing ? tr("撤回建议", "Withdraw suggestion")
@@ -126,7 +126,7 @@ export function profilePanel({ state, request, native, connect, notify }) {
     const fields = node("fieldset");
     const category = node("select");
     for (const key of Object.keys(categories)) category.add(new Option(label(key), key));
-    category.value = entry?.category ?? "communication";
+    category.value = topic ? "interest" : entry?.category ?? "communication";
     const caption = node("input");
     caption.maxLength = 80;
     caption.value = entry?.label ?? "";
@@ -134,7 +134,7 @@ export function profilePanel({ state, request, native, connect, notify }) {
     text.maxLength = 800;
     text.rows = 5;
     text.required = true;
-    text.value = entry?.value ?? "";
+    text.value = topic ? tr("我对" + topic + "感兴趣。", "I am interested in " + topic + ".") : entry?.value ?? "";
     const submit = button(withdrawing ? tr("确认撤回", "Withdraw") : tr("提交建议", "Submit"), null,
       withdrawing ? "primary destructive" : "primary");
     submit.type = "submit";
@@ -252,13 +252,14 @@ export function profilePanel({ state, request, native, connect, notify }) {
     load(0);
   }
 
-  function open() {
+  function open(topic) {
     if (dialog.open) return;
     reset();
     close.disabled = false;
     close.textContent = tr("关闭", "Close");
     dialog.showModal();
-    list();
+    if (topic && state().peer?.capabilities?.profile) edit(undefined, false, topic);
+    else list();
   }
   return { open, reset };
 }

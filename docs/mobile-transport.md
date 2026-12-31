@@ -8,7 +8,7 @@
 
 ### 手机端资料与回答
 
-桌面内置配对与确认可返回 `capabilities:{stream,knowledge,profile?,upload?,agent?}`。能力字段只用于界面展示与旧版本兼容，实际授权每次在服务端判定。下列接口均需本次设备的 Bearer 凭据，仅接受 POST。独立命令行工具与浏览器演示不开放这些接口。
+桌面内置配对与确认可返回 `capabilities:{stream,knowledge,profile?,upload?,agent?,digest?}`。能力字段只用于界面展示与旧版本兼容，实际授权每次在服务端判定。下列接口均需本次设备的 Bearer 凭据，仅接受 POST。独立命令行工具与浏览器演示不开放这些接口。
 
 | 接口 | 请求 | 返回 |
 | --- | --- | --- |
@@ -19,6 +19,8 @@
 | 同上 | `{op:"pdf",workspaceId,docId,version,page}` 或用 `figure` 代替 `page` | 受版本和目录授权约束的单页原图、定位与图文线索，重查原件后才返回 |
 | `/api/mobile/transfer` | `{op:"submit",workspaceId,nonce,text,docId?,version?}` 或 `{op:"status"}` | 本机待审稿及按设备隔离的回执。电脑端经主人接口 `resolve_upload` 逐条确认。修订必须命中该设备在当前授权内获批的新建文件记录 |
 | `/api/mobile/profile` | `list`、`propose`、`withdraw` | 全局偏好与当前手机的待审建议，编辑需提供版本。撤权后再次检查读写权限 |
+| 同上 | `{op:"topics"}` | 需画像授权。仅返回 `{topics}`，最多 24 个已确认的全局兴趣词，供手机本次匹配 |
+| `/api/mobile/digest` | `{}` | 需单独授权「发现内容」。返回 `{enabled,items}`，最多 64 条已缓存的公开文章，只含标题、摘录、日期和 HTTPS 链接。手机不发送匹配词，不触发电脑抓取。详见[接口约定](init/interface-contracts.md#手机临时配对) |
 | `/api/mobile/chat-stream` | `{message,history,knowledge?,agent?}` | NDJSON，阶段 `status`、可选的 `thinking` 、`text` 和仅限 Agent 的 `tool`，以含完整正文及可选来源的 `done` 或 `error` 结束。无终帧视作中断 |
 
 设备提交的路径、摘录和访问范围不作为授权。服务端复核注册、冻结状态、可见性与版本，分页游标绑定查询。普通页最多 120 行、8192 个 UTF-16 代码单元，显式下载最多合并六页。单设备资料请求上限为同时 3 次、每分钟 180 次。设备离线时不会远程擦除副本。

@@ -10,6 +10,7 @@ import {
 import { computeCompoundedConfidence, EXCLUSIVE_DIMENSIONS, normalizeProfileKey } from "./lifecycle.ts";
 import { parseLesson, projectStatement } from "./lessons.ts";
 import { parseExplanationCorrection, parseRoutine } from "./experiences.ts";
+import { collectInterests, declaredInterests } from "./interest-observations.ts";
 import { parseExamplePreference, parseInterestStatement, safeSubject } from "./interests.ts";
 import { activityChoices } from "./activity-choices.ts";
 import { completeRoutine, routineStatements, safeRoutineSource, statedRoutines } from "./preference-statements.ts";
@@ -491,6 +492,8 @@ export function personalStatements(text: string): ProgrammaticCandidate[] {
   if (reportedSpeech(text)) return [];
   const routines = statedRoutines(text);
   if (completeRoutine(text, routines)) return routines;
+  const interests = declaredInterests(text);
+  if (interests.length) return interests;
   if (retractsChoice(text) || former.test(text) || temporaryChoice.test(text) || productRequirement(text) || lacksAgency(text)) {
     return routines;
   }
@@ -669,10 +672,13 @@ export function extractCanonicalDialogueDrafts(
 export function analyzeConversationHistoryProgrammatically(
   sessions: readonly ConversationProfileSource[],
 ): ProgrammaticCandidate[] {
-  const { sessions: validSessions, revisions, vetoes } = currentConversations(sessions.filter(
+  const sources = sessions.filter(
     (s) => s && Array.isArray(s.turns) && s.turns.some((t) => t.role === "user" && t.text.trim().length > 0),
-  ));
+  );
+  const current = currentConversations(sources);
+  const { sessions: validSessions, revisions, vetoes } = current;
   if (validSessions.length === 0) return [];
+  const interests = collectInterests(sources, current, undefined, false);
 
   const topicScores = new Map<string, { label: string; sessions: Set<string> }>();
 
@@ -730,6 +736,7 @@ export function analyzeConversationHistoryProgrammatically(
       }
 
       if (turn.role === "user") {
+        if (interests.bound.has(turn)) { prevWasAssistant = false; continue; }
         const reply = !revisions.has(turn) && standingReply(text);
         if (reply) replyTurns.add(turn);
         const declarations = reply ? [reply] : revisions.has(turn) ? statedRoutines(text, revisions.get(turn)) : personalStatements(text);
@@ -748,7 +755,7 @@ export function analyzeConversationHistoryProgrammatically(
           topicScores.set(key, topic);
         }
 
-        // 临时要求不形成长期风格；兴趣声明在实时提炼时已有准确的工作区与日期。
+        // 兴趣在整段对话中过滤时效与撤回记录，避免重复计数。
         if (declarations.length) {
           for (const personal of declarations) {
             if (vetoes.get(turn)?.(personal.label ?? "", "", personal.value)) continue;
@@ -899,7 +906,9 @@ export function analyzeConversationHistoryProgrammatically(
     });
   }
 
-  const recurring = [...topicScores.values()].filter(t => t.sessions.size >= 2)
+  candidates.push(...interests.drafts);
+  const recurring = [...topicScores.values()].filter(t => t.sessions.size >= 2 &&
+    !interests.topics.has(t.label.normalize("NFKC").toLowerCase()))
     .sort((a, b) => b.sessions.size - a.sessions.size).slice(0, 3);
   if (recurring.length) {
     const sessions = [...new Set(recurring.flatMap(topic => [...topic.sessions]))];

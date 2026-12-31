@@ -3,7 +3,8 @@ import { renderMarkdown, copyButton } from "./markdown.js";
 import { toolEvent, toolTrace, updateMode } from "./agent.js";
 import { profilePanel } from "./profile.js";
 import { transferPanel } from "./transfer.js";
-import { capturePanel, revisit, sharedLink } from "./capture.js";
+import { insightPanel } from "./insights.js";
+import { capturePanel, revisit } from "./capture.js";
 import { knowledgePanel } from "./knowledge.js";
 import { applyPage, canSend, chatBody, chatThread, confirmPeer, DEFAULT_RELAY, forget, invitation, matches, readOffline,
   MAX_MESSAGE, MAX_TEXT, noteFrom, openLibrary, PAGE_SIZE, paired, prepare, recordTransport, saveReply, transact } from "./library.js";
@@ -47,6 +48,21 @@ const knowledge = knowledgePanel({
     attachment = { scope, label };
     navigate("chat");
     $("message").focus();
+  },
+});
+
+const insights = insightPanel({
+  native, state: () => state, list, commit, request, element, stamp,
+  canShow: () => !!state && tab === "library" && !$("query").value.trim(),
+  getText: (peer, item) => readOffline(db, peer, item),
+  read: id => openSheet("reader", id),
+  document: item => knowledge.openDocument(item, true),
+  suggest: topic => profile.open(topic),
+  compose: text => {
+    openSheet("compose");
+    $("text").value = text;
+    updateLength();
+    capture.inspect(text);
   },
 });
 
@@ -142,10 +158,12 @@ function renderList() {
   const query = $("query").value.trim();
   const found = list().filter(note => (tab === "library" || note.starred) && (!query || matches(note, query)));
   capture.interests(list(), query, tab === "library");
+  insights.sync();
   $("notes").replaceChildren(...found.slice(0, limit).map(row));
   $("count").textContent = found.length === 1 ? t("singleNote") : t("count", found.length);
   $("load-more").hidden = found.length <= limit;
-  $("list-head").hidden = $("add").hidden = !found.length;
+  $("add").hidden = !found.length;
+  $("list-head").hidden = !found.length && $("insight-open").hidden;
   $("empty").hidden = !!found.length;
   if (found.length) return;
   const empty = query ? "noResults" : tab === "favorites" ? "noFavorites" : "noNotes";
@@ -536,6 +554,7 @@ function render(readingPosition) {
   $("favorite-filter").querySelector("span").textContent = t(tab === "favorites" ? "allNotes" : "favorites");
   $("kb-refresh").hidden = tab !== "knowledge";
   knowledge.show(tab === "knowledge");
+  if ($("shelf").hidden) insights.sync();
   if (tab === "sync") renderSync();
   else if (tab === "chat") renderChat(readingPosition);
   else if (!$("shelf").hidden) renderList();
@@ -727,25 +746,28 @@ function attachRevisit(note, parentId) {
   back.hidden = !parentId || !state.notes.has(parentId);
   back.textContent = en ? "Back to original note" : "回到原笔记";
   back.onclick = () => read(parentId);
-  const part = note.text.slice(0, 2048);
-  panel.hidden = !note.local || !!note.libraryId || (!part.includes("#") && !sharedLink(part));
+  panel.hidden = !note.local || !!note.libraryId || !insights.hasMatches(note);
   if (panel.hidden) return;
   panel.querySelector("summary").textContent = en ? "Find related local notes" : "回看相关的本机笔记";
   panel.ontoggle = () => {
     if (!panel.open || activeId !== note.id) return;
-    const results = revisit(list(), note);
-    body.replaceChildren(...results.map(({ note: other, sameLink, tags }) => {
+    const results = insights.related(note, () => revisit(list(), note));
+    body.replaceChildren(...results.map(({ note: other, sameLink, tags, item }) => {
       const button = element("button", "", "preview");
       button.type = "button";
       const reason = sameLink ? (en ? "Same link" : "相同链接") : tags.slice(0, 2).join(" · ");
-      button.append(element("strong", other.text.trim().split("\n", 1)[0]),
-        element("small", reason + " · " + stamp(other.createdAt)));
-      button.onclick = () => read(other.id, parentId || note.id);
+      button.append(element("strong", item?.title ?? other.text.trim().split("\n", 1)[0]),
+        element("small", reason + " · " + (item ? t("knowledge") : stamp(other.createdAt))));
+      button.onclick = () => {
+        if (!item) return read(other.id, parentId || note.id);
+        closeSheet();
+        void knowledge.openDocument(item, true);
+      };
       return button;
     }));
     if (!results.length) body.append(element("p", en
-      ? "No matching link or #topic in the last 200 notes."
-      : "最近 200 条笔记中没有相同的链接或话题。"));
+      ? "No strong matches in recent notes."
+      : "近期笔记中没有找到足够相关的内容。"));
   };
 }
 
@@ -859,9 +881,18 @@ async function request(action, body, peer, requestId) {
   }
   if (response.status === 401) {
     if (!peer) throw Error("invalidPair");
+    // Background requests can expire the pairing outside perform(). Only
+    // invalidate the UI once the transaction has matched the original peer.
     await clearPair(peer);
-    if (sheet.open && targetPeer?.token === peer.token) closeSheet();
-    if (action === "knowledge") notify(t("expired"), true);
+    if (sheet.open && (targetPeer?.token === peer.token || (mode === "reader" && !state.notes.has(activeId)))) {
+      closeSheet();
+    } else if (sheet.open && mode === "reader") {
+      // A local note may still be showing titles from revoked downloads.
+      $("revisit").open = false;
+      $("related-notes").replaceChildren();
+    }
+    render();
+    notify(t("expired"), true);
     throw Error("expired");
   }
   if (!response.ok) {

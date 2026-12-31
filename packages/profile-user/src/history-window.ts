@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { collectInterests } from "./interest-observations.ts";
+import type { ProgrammaticCandidate } from "./knowledge-analyzer.ts";
 import { bindDraftEvidence } from "./history-evidence.ts";
 import { reviewable, shortDeclarations } from "./history-context.ts";
 import { markSegments, position, segmentSnippet, type LocatedTurn } from "./history-segments.ts";
@@ -54,7 +56,8 @@ function prose(text: string) {
 }
 const reference = /这样|那个|这个|刚才|前面|一版|上面|第一|第二|前者|后者|改成|别再|太.{1,6}了|\b(?:that|this|either|former|latter|second|first|instead|too|keep|same)\b/i;
 export function historyWindow(sessions: readonly ConversationProfileSource[], mode: Exclude<HistoryMode, "local">,
-    reviewed?: ReadonlySet<string>, optionalSignal?: (row: Observation) => boolean) {
+    reviewed?: ReadonlySet<string>, optionalSignal?: (row: Observation) => boolean,
+    interests?: { now: number; drafts: ProgrammaticCandidate[] }) {
   const rows: Observation[] = [];
   const hidden = new Set<Observation>();
   const timed = new WeakSet<Observation>();
@@ -63,6 +66,13 @@ export function historyWindow(sessions: readonly ConversationProfileSource[], mo
   let skipped = 0;
   const qualifiers = new Map<object, string>();
   const current = currentConversations(sessions, invalid, qualifiers);
+  if (interests) {
+    const local = collectInterests(sessions, current, qualifiers, true, interests.now, true);
+    interests.drafts.push(...local.drafts);
+    // Standalone interests have no model-side rule format. Resolve them on-device
+    // in either consented mode and exclude them from subsequent model context.
+    for (const turn of local.bound) turn.text = "";
+  }
   for (const s of current.sessions) {
     if (s.partition_id) continue;
     const start = rows.length, located: LocatedTurn[] = [];

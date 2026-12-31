@@ -1,0 +1,23 @@
+#insights { min-height: min(540px, 72dvh); max-height: 90dvh; }
+#insight-tabs { display: flex; margin: 0 var(--gutter); gap: 4px; border-bottom: 1px solid var(--line); }
+#insight-tabs:empty, #insight-feedback:empty { display: none; }
+#insight-tabs button { flex: 1; justify-content: center; position: relative; color: var(--muted); padding: 0 4px; }
+#insight-tabs button[aria-pressed=true] { color: var(--accent); }
+#insight-tabs button[aria-pressed=true]::after { content: ""; position: absolute; inset: auto 22% 0; background: currentColor; height: 3px; border-radius: 3px 3px 0 0; }
+#insight-feedback { font-size: .86rem; color: var(--accent); margin: 8px var(--gutter) 0; }
+#insight-body { padding: 0 var(--gutter) calc(var(--bottom) + 12px); overflow-y: auto; overflow-wrap: anywhere; overscroll-behavior: contain; flex: 1; }
+#insight-body p { font-size: .88rem; margin: 12px 0; line-height: 1.55; color: var(--muted); }
+#insight-body h3 { font-size: 1rem; margin: 18px 0 0; }
+#insights button { min-height: 48px; background: transparent; line-height: 1.35; color: var(--accent); }
+#insight-close { padding: 0 4px; min-width: 48px; }
+#insights .insight-action { padding: 0 12px; font-size: .9rem; }
+#insight-body > .insight-action { display: inline-flex; margin-right: 6px; border-radius: 24px; background: var(--wash); margin-bottom: 6px; }
+#insight-body .insight-preview, #insight-body article { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); justify-content: stretch; text-align: start; border-radius: 0; padding: 12px 0; width: 100%; gap: 3px; color: var(--ink); border-bottom: 1px solid var(--line); }
+#insight-body .insight-preview[data-group] { padding-right: 28px; }
+#insight-body .insight-preview[data-group]::after { content: '›'; position: absolute; top: 50%; right: 6px; transform: translateY(-50%); font-size: 1.35rem; color: var(--muted); }
+#insight-body strong { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; font-size: 1rem; font-weight: 590; line-height: 1.45; }
+#insight-body small { color: var(--muted); font-size: .82rem; font-weight: 430; }
+#insight-body article { display: block; }
+#insight-body article p { margin: 4px 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+#insight-body article button { display: inline-flex; }
+#insight-body article button:first-of-type { margin-left: -12px; }

@@ -1,3 +1,4 @@
+import { activityAdvice, mayReviewActivity } from "./interest-review.ts";
 import { independentStatements, lastingChoice, temporaryChoice } from "./preference-evidence.ts";
 import { reviewSnippet, type Observation } from "./history-window.ts";
 import { position, segmentSnippet } from "./history-segments.ts";
@@ -89,7 +90,12 @@ export function reviewPrompt(batch: Observation[], recheck?: Proposal[]) {
   }
   const prefix = recheck ? [chinese ? audit.zh : audit.en, format] : [...(chinese ? zh : en)];
   if (chinese && batch.some(r => !/\p{Script=Han}/u.test(r.sample.user) && /[a-z]{3}/i.test(r.sample.user))) prefix.push(mixed);
-  const dynamic_suffix = [JSON.stringify(batch.map(reviewSnippet))];
+  // No extra call, snippets or identifying context. Only mark existing
+  // first-pass rows for which a grounded activity could be useful.
+  const activities = recheck ? [] : batch.filter(mayReviewActivity);
+  if (activities.length) prefix.push(activityAdvice(chinese));
+  const dynamic_suffix = [JSON.stringify(batch.map(row => activities.includes(row)
+    ? { ...reviewSnippet(row), activity_check: true } : reviewSnippet(row)))];
   // Only labels attached to these same witnesses may cross the boundary.
   const covered = recheck?.filter(p => p.rows.every(r => batch.includes(r)))
     .map(p => ({ ids: Object.keys(p.rule.cite), axis: p.rule.axis }));

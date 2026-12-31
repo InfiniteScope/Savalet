@@ -39,6 +39,7 @@ export function paired(result, deviceName) {
 
 export function capabilities(value) {
   return { stream: value?.stream === true, knowledge: value?.knowledge === true,
+    ...(value?.digest === true && { digest: true }),
     ...(value?.profile === true && { profile: true }), ...(value?.upload === true && { upload: true }),
     ...(value?.agent === true && { agent: true }) };
 }
@@ -298,6 +299,7 @@ export function transact(db, update, cache) {
     const notes = tx.objectStore("notes");
     const settings = tx.objectStore("settings");
     const revision = settings.get("revision");
+    const interests = settings.get("insights");
     const peer = settings.get("peer");
     let state;
     tx.oncomplete = () => resolve(state);
@@ -318,12 +320,13 @@ export function transact(db, update, cache) {
       }
     };
     function run(previous, chats, offline) {
-      state = { peer: peer.result ?? null, notes: new Map(previous), revision: revision.result, chats, offline };
+      state = { insights: interests.result ?? {}, peer: peer.result ?? null, notes: new Map(previous), revision: revision.result, chats, offline };
       if (!update) return;
       try {
         update(state);
         state.revision = crypto.randomUUID();
         settings.put(state.revision, "revision");
+        if (state.insights !== interests.result) settings.put(state.insights, "insights");
         if (state.peer !== peer.result) settings.put(state.peer, "peer");
         if (state.offline !== offline) {
           const kept = new Set(state.offline.map(docKey));

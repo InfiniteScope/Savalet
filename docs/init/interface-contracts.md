@@ -766,7 +766,7 @@ SSE 中的提案带 `approval_id`、`call_id`、`tool_name`、`arguments: { agen
 
 桌面状态含 `knowledgeWorkspaces`（临时标识与名称），设备含 `knowledgeIds`。批准时可传 `knowledgeIds`，默认空。设备确认后主人可提交 `{action:"knowledge",sessionId,id,knowledgeIds}` 替换该设备本次共享的目录，最多 64 个，空数组关闭。拒绝失效的目录标识。授权替换会中断该设备旧范围的读取和资料问答。
 
-批准和变更目录时还可分别指定布尔值 `upload`、`agent`、`profile`，初次批准默认全关。`upload` 需要共享目录，写入时还要求目标可写。`agent` 需要已批准的对话和同一模型接收方。配对和 `confirm` 的 `capabilities` 返回当前能力，缺少字段视为未开放。手机可重复确认来刷新权限。每次请求均由服务端按当前设备重新授权。
+批准和变更目录时还可分别指定布尔值 `upload`、`agent`、`profile`、`digest`，初次批准默认全关。`upload` 需要共享目录，写入时还要求目标可写。`agent` 需要已批准的对话和同一模型接收方。`digest` 只允许读取发现缓存，与画像、目录和对话独立，变更授权时省略该字段则沿用原值。配对和 `confirm` 的 `capabilities` 返回当前能力，缺少字段视为未开放。手机可重复确认来刷新权限。每次请求均由服务端按当前设备重新授权。
 
 [手机 HTTPS 协议](../mobile-transport.md)使用独立处理器。手机凭据只适用于当前配对，不能调用桌面管理、通用检索、完整工具集或桌面画像接口。下列端点均为带设备凭据的 POST，资料只经授权适配器访问已选目录，复用 Rust 数据面 IPC。
 
@@ -776,6 +776,8 @@ SSE 中的提案带 `approval_id`、`call_id`、`tool_name`、`arguments: { agen
 | `/api/mobile/transfer` | `op: "submit"` 传 `workspaceId, nonce, text`，正文最多 8192 个 UTF-16 码元。更新还须传 `docId, version`。`op: "status"` 返回本设备最近的提交回执。 | 同一设备、相同内容与 `nonce` 可重试，复用编号改内容返回 `id_conflict`。手机不能指定路径。只可新建 `Mobile-<UUID>.md` 或更新当前授权内由该设备新建并获批的笔记，重读时返回 `editable:true`，提交时校验版本。每条都需电脑主人确认。 |
 | `/api/mobile/chat-stream` | 仅当请求带 `agent: true` 时启用本轮工具。可选 `knowledge` 为全部已授权目录 `{}`、单目录 `{workspaceId}` 或单篇 `{workspaceId,docId,version}`。NDJSON 的 `tool` 帧在 `text` 内携带 JSON `{index,name,state}`。最终 `done` 可含 `tools` 和 `sources`。 | 默认只提供数值和日期计算。指定资料后才开放限域搜索和分段阅读，单目录还可列文件。工具不接受路径、凭据或授权字段。模型可收到检索内容。拒绝未授权的请求 `agent_disabled`，不能完成工具任务返回 `agent_incomplete`。 |
 | `/api/mobile/profile` | `op: "list"` 可传 `status: "active" / "draft"`、`q`、`offset`，每页 20 条。`propose` 传 `category, value` 和可选 `label`。修改或 `withdraw` 必须带 `id, version`。 | 只读全局生效偏好及本次配对提交的待审建议。只能修改或撤回自己的待审建议，不能采纳、改写生效项或读取证据。未授权返回 `profile_disabled`，旧版本返回 `profile_changed`。 |
+| `/api/mobile/profile` | 仅传 `{op:"topics"}`，返回 `{topics:string[]}`。从主人当前生效的全局已确认兴趣提取，去重后最多 24 项，每项最多 64 个 UTF-16 码元。 | 需要 `profile` 授权。不返回草稿、行为观察、证据或工作区偏好。与其他画像请求合计每设备并发 2 次、每分钟 90 次，超限返回 429 `busy`。 |
+| `/api/mobile/digest` | 仅传 `{}`，返回 `{enabled,items:[{title,excerpt,published,url}]}`。只读电脑发现缓存，按发布日期倒序取已启用来源中未隐藏的公开条目，最多 64 条。四个字段分别上限 180、280、10、768 个 UTF-16 码元，链接仅限 HTTPS。 | 未授权返回 403 `digest_disabled`，请求含参数返回 400 `invalid_request`。每设备请求间隔至少 2.5 秒，否则返回 429 `busy`。桌面发现关闭时返回 `{enabled:false,items:[]}`。不触发刷新或翻译，不附带订阅名、评分、反馈或阅读记录。 |
 
 **知识库写入**与临时笔记 `sync` 分开。桌面状态的 `transferCount` 仅包含待审数量，`?notes=1` 才返回待审正文 `transfers`。主人向 `/api/admin/mobile-pairing` 提交 `{action:"resolve_upload", sessionId, id, allow}`，其中 `id` 为提案编号。提交回执为 `pending / saved / rejected / conflict`。写入前复核权限、路径及原文，版本冲突保留手机副本。关闭共享清空临时队列，已写入的文件和已提交的画像建议按各自存储规则保留。
 

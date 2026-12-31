@@ -372,6 +372,90 @@ def native_failures(browser, origin):
         context.close()
 
 
+def native_background_expiry(browser, origin):
+    """A delayed Discover response must invalidate its own grant and no other."""
+    with browser.new_context(locale="en-US", viewport={"width": 390, "height": 844},
+                             is_mobile=True, has_touch=True) as context:
+        context.add_init_script("""
+          let generation = 0;
+          window.__TAURI_INTERNALS__ = {invoke: async (_, {action, handle}) => {
+            const ok = data => ({status: 200, data});
+            if (action === "share") return ok({});
+            if (action === "pair") return ok({token: String(++generation).repeat(43),
+              libraryId: "library", deviceId: "device", scope: "mobile-demo", access: "read",
+              capabilities: {digest: true}});
+            if (action === "sync") return ok({cursor: 1, hasMore: false, changes: [
+              {id: "download", text: "Downloaded " + handle[0], createdAt: "2026-01-01T00:00:00.000Z"}
+            ]});
+            if (action === "digest") return new Promise(resolve => {
+              document.body.dataset.pendingDigest = handle[0];
+              window.expire = () => {
+                delete document.body.dataset.pendingDigest;
+                delete window.expire;
+                resolve({status: 401, data: {error: "unauthorized"}});
+              };
+            });
+            if (action === "forget") return ok({ok: true});
+            throw Error("Unexpected action " + action);
+          }};
+        """)
+        errors = []
+        page = context.new_page()
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.set_default_timeout(5000)
+        page.goto(origin)
+        page.tap("#empty-action")
+        page.fill("#text", "Keep this note")
+        page.tap("#confirm")
+
+        def pair():
+            page.tap("#connect")
+            page.fill("#code", "https://127.0.0.1:8789|" + "a" * 64 + "|" + "b" * 24)
+            page.tap("#confirm")
+            expect(page.locator("#paired")).to_be_visible()
+
+        for view in ("discover", "reader", "compose", "new pairing"):
+            page.tap('[data-tab="sync"]')
+            pair()
+            page.tap("#receive")
+            expect(page.locator("#notice")).to_contain_text("received 1")
+            page.tap('[data-tab="library"]')
+            expect(page.locator("body[data-pending-digest]")).to_have_count(1)
+            if view == "discover":
+                page.tap("#insight-open")
+            elif view == "reader":
+                page.locator("#notes .preview").filter(has_text="Downloaded").tap()
+                expect(page.locator("#content")).to_contain_text("Downloaded")
+            elif view == "compose":
+                page.tap("#add")
+                page.fill("#text", "Unsaved draft")
+            else:
+                page.tap('[data-tab="sync"]')
+                page.tap("#forget")
+                page.tap("#confirm")
+                pair()
+            page.evaluate("window.expire()")
+            if view == "new pairing":
+                page.tap("#receive")
+                expect(page.locator("#notice")).to_contain_text("received 1")
+                page.tap('[data-tab="library"]')
+                expect(page.locator("#notes")).to_contain_text("Downloaded 5")
+                break
+            if view == "compose":
+                expect(page.locator("#sheet-notice")).to_contain_text("Access expired")
+                expect(page.locator("#text")).to_have_value("Unsaved draft")
+                page.once("dialog", lambda dialog: dialog.accept())
+                page.tap("#cancel")
+            else:
+                expect(page.locator("#notice")).to_contain_text("Access expired")
+            expect(page.locator("dialog[open]")).to_have_count(0)
+            expect(page.locator("#content")).to_be_empty()
+            expect(page.locator("#notes li")).to_have_count(1)
+            expect(page.locator("#notes")).to_contain_text("Keep this note")
+        assert not errors, errors
+        print("Passed: background expiry, reader cleanup, draft retention and late 401 after re-pair.")
+
+
 def native_chat(browser, origin, screenshots):
     """Real browser UI and storage, simulated Android camera, grants and desktop model."""
     context = browser.new_context(locale="zh-CN", color_scheme="light", viewport={"width": 390, "height": 844},
@@ -959,6 +1043,7 @@ if __name__ == "__main__":
                 with peer(home) as isolated:
                     notification_failures(engine, *isolated)
                     native_failures(engine, isolated[0])
+                    native_background_expiry(engine, isolated[0])
                     native_chat(engine, isolated[0], flags.screenshots)
                     native_routes(engine, isolated[0], flags.screenshots)
                     native_library(engine, isolated[0], flags.screenshots)

@@ -7,6 +7,7 @@ import { standingReply } from "./conversation-analyzer.ts";
 import { bindDraftEvidence, bindRoutineEvidence, draftEvidence } from "./history-evidence.ts";
 import { withoutEmphasis } from "./preference-emphasis.ts";
 import { readItems } from "./history-legacy.ts";
+import { checkedActivity } from "./interest-review.ts";
 import { reviewRevisions } from "./history-revisions.ts";
 import { position } from "./history-segments.ts";
 import { reviewSegment, visibleField } from "./history-segment-rules.ts";
@@ -47,7 +48,7 @@ export interface ReviewOptions {
 }
 
 const week = 7 * 86400000;
-type Payload = { kind: "rules" | "items"; items: unknown[] };
+type Payload = { kind: "rules" | "items"; items: unknown[]; interests?: unknown[] };
 function decoded(text: string): Payload | undefined {
   try {
     const data = JSON.parse(text.trim().replace(/^\x60\x60\x60(?:json)?\s*|\s*\x60\x60\x60$/gi, ""));
@@ -55,7 +56,8 @@ function decoded(text: string): Payload | undefined {
     if (Object.hasOwn(data, "rules") === Object.hasOwn(data, "items")) return;
     const kind = Object.hasOwn(data, "rules") ? "rules" : "items";
     const items = data[kind];
-    if (Array.isArray(items) && items.length <= (kind === "rules" ? 32 : 12)) return { kind, items };
+    if (Array.isArray(items) && items.length <= (kind === "rules" ? 32 : 12)) return { kind, items,
+      ...(kind === "rules" && Array.isArray(data.interests) && data.interests.length <= 8 && { interests: data.interests }) };
   } catch { return; }
 }
 
@@ -117,7 +119,16 @@ export async function reviewHistory(sessions: readonly ConversationProfileSource
       if (candidate && localEmbeddingUrl(candidate)) return { ...candidate };
     } catch { /* unavailable on this pass */ }
   })();
-  const window = historyWindow(sessions, options.mode, seen, endpoint ? row => !!decision(row) : undefined);
+  const interests: ProgrammaticCandidate[] = [];
+  const window = historyWindow(sessions, options.mode, seen, endpoint ? row => !!decision(row) : undefined,
+    { now, drafts: interests });
+  const localInterests = interests.filter(item => {
+    const fingerprint = historyDigest(JSON.stringify(["interest", item.key, item.value, item.observation_count]));
+    if (seen.has(fingerprint)) return false;
+    seen.add(fingerprint);
+    return true;
+  });
+  if (localInterests.length) memory.seen = [...seen].slice(-4096);
   eligible = window.eligible;
   skipped = window.skipped;
   const rows = window.rows;
@@ -166,7 +177,7 @@ export async function reviewHistory(sessions: readonly ConversationProfileSource
     if (rows.every(row => seen.has(row.fingerprint))) shortcut = [];
     for (const row of rows) seen.add(row.fingerprint);
     memory.seen = [...seen].slice(-4096);
-    if (!window.localOnly.length) return finish(shortcut);
+    if (!window.localOnly.length) return finish([...shortcut, ...localInterests]);
   }
   const limit = Math.max(0, Math.floor(options.maxBatches ?? 4));
   const signals = reviewBatches(rows, seen, limit);
@@ -331,6 +342,15 @@ export async function reviewHistory(sessions: readonly ConversationProfileSource
         if (p.check && fixed.some(x => sameWitnesses(p.rows, x.rows))) continue;
         options.onDecision?.(p.reject, p.check);
         error = "rejected";
+      }
+    }
+    if (!segmented && first.interests?.length) {
+      for (const item of first.interests) {
+        const verified = checkedActivity(item, batch, sessions, now, row =>
+          !seen.has(row.fingerprint) && !cited.has(row) && !edits.guarded(row));
+        if (!verified || localInterests.some(d => d.key === verified.draft.key)) continue;
+        cited.add(verified.row);
+        localInterests.push(verified.draft);
       }
     }
     for (const row of batch) if (!seen.has(row.fingerprint)) {
@@ -520,5 +540,5 @@ export async function reviewHistory(sessions: readonly ConversationProfileSource
     if (!drafts.some(d => d.key === entry.key || d.label === entry.label ||
         compact(d.value) === compact(entry.value))) drafts.push(entry);
   }
-  return finish(drafts);
+  return finish([...drafts, ...localInterests.filter(i => !drafts.some(d => d.key === i.key))]);
 }

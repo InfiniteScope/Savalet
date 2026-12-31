@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { USER_PROFILE_CATEGORIES, type RequestContext, type UserProfileCategory } from "@savalet/contracts";
 import { isProfileObservation } from "@savalet/contracts/profile-observation";
-import { isCurrentInterest, UserProfileError, type MobileProfileChange, type UserProfileService } from "@savalet/profile-user";
+import { confirmedInterestTopics, isCurrentInterest, UserProfileError, type MobileProfileChange, type UserProfileService } from "@savalet/profile-user";
 import { OWNER_USER_ID } from "../context.ts";
 import { PeerError } from "./library.ts";
 
@@ -19,6 +19,7 @@ function parse(body: unknown) {
   check(body && typeof body === "object" && !Array.isArray(body));
   const row = body as Record<string, unknown>;
   const only = (...fields: string[]) => check(Object.keys(row).every(k => k === "op" || fields.includes(k)));
+  if (row.op === "topics") { only(); return { op: "topics" as const }; }
   if (row.op === "list") {
     only("status", "offset", "q");
     const status = row.status === undefined ? "active" : row.status;
@@ -69,7 +70,7 @@ export function createMobileProfile(resolve: () => UserProfileService | undefine
     };
     const input = parse(body);
     try {
-      if (input.op !== "list") {
+      if (input.op !== "list" && input.op !== "topics") {
         if (!service.proposeFromMobile) throw new PeerError(503, "profile_unavailable");
         await service.proposeFromMobile(ctx, input, live);
         if (!live()) throw new PeerError(403, "profile_disabled");
@@ -86,6 +87,11 @@ export function createMobileProfile(resolve: () => UserProfileService | undefine
         return e.status === "draft" && e.origin === "inferred" && !e.pinned &&
           e.evidence.source_session_id === "agent:" + source;
       });
+      if (input.op === "topics") {
+        // Never project evidence, rejected drafts, inferred observations or other scopes.
+        return { topics: [...new Set(visible.filter(e => e.status === "active" && e.category === "interest")
+          .flatMap(e => confirmedInterestTopics(e, now)))].slice(0, 24) };
+      }
       const active = visible.filter(e => e.status === "active").length;
       const matches = visible.filter(e => e.status === input.status && (!input.q ||
         (e.label ?? "").toLowerCase().includes(input.q) || e.value.toLowerCase().includes(input.q)));

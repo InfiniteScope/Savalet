@@ -1,7 +1,7 @@
 #open-profile { flex-shrink: 0; color: var(--accent); }
-#transfer { padding: 20px var(--gutter) calc(18px + var(--bottom)); overflow: auto; gap: 12px; }
+#transfer { padding: 16px var(--gutter) calc(12px + var(--bottom)); overflow: auto; gap: 10px; }
 #transfer :is(h2,p) { margin: 0; }
-#transfer select { width: 100%; min-height: 44px; padding: 0 12px; font: inherit; border: 1px solid var(--line); border-radius: 12px; background-color: var(--bg); color: var(--ink); }
+#transfer select { width: 100%; min-height: 48px; padding: 0 12px; font: inherit; border: 1px solid var(--line); border-radius: 12px; background-color: var(--bg); color: var(--ink); }
 #receipts:empty { display: none; }
 #receipts strong { color: var(--ink); font-weight: 600; }
 #transfer textarea { min-height: 96px; }
@@ -9,9 +9,9 @@
 .transfer-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .transfer-actions button { flex: 1 0 auto; }
 #note-upload, #doc-edit { margin: 12px 0; }
-#receipts { max-height: 26vh; overflow-y: auto; margin: 8px 0 16px; }
+#receipts { max-height: 26vh; overflow-y: auto; margin: 6px 0; }
 #receipts div { padding: 8px 0; border-top: 1px solid var(--line); font-size: .8rem; }
-#interests { display: flex; overflow-x: auto; gap: 8px; padding: 4px 0 12px; }
-#interests button { min-height: 36px; flex: none; background: var(--surface); border: 1px solid var(--line); color: var(--accent); font-size: .84rem; padding: 5px 12px; border-radius: 18px; }
-#interests button[aria-pressed=true] { background: var(--solid); color: white; }
+#interests { display: flex; overflow-x: auto; gap: 8px; padding: 0 0 2px; }
+#interests button { min-height: 48px; flex: none; background: var(--surface); border: 1px solid var(--line); color: var(--accent); font-size: .87rem; padding: 5px 12px; border-radius: 24px; }
+#interests button[aria-pressed=true] { background: var(--wash); border-color: var(--accent); }
 #share-source { padding: 10px 14px; background: var(--wash); color: var(--accent); border-radius: 14px; }

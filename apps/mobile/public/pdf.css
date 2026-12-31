@@ -4,15 +4,15 @@
   align-items: center;
   justify-content: center;
   gap: 4px;
-  padding: 4px 8px;
+  padding: 2px 6px;
   color: var(--muted);
   font-size: .88rem;
   font-variant-numeric: tabular-nums;
 }
 .pdf-tabs { justify-content: flex-start; padding-top: 0; }
 .pdf-tabs button, .pdf-controls button, .pdf-notice button {
-  min-width: 40px;
-  min-height: 44px;
+  min-width: 48px;
+  min-height: 48px;
   padding: 6px;
   border-radius: 12px;
 }
@@ -30,12 +30,12 @@
 .pdf-viewport canvas[data-zoom="3"] { width: 300%; }
 .pdf-viewport canvas[data-zoom="4"] { width: 400%; }
 .pdf-context { max-height: 30%; overflow: auto; padding-inline: var(--gutter); font-size: .9rem; }
-.pdf-context summary { padding-block: 10px; color: var(--accent); cursor: pointer; }
+.pdf-context summary { min-height: 48px; padding-block: 12px; color: var(--accent); cursor: pointer; }
 .pdf-context button { display: block; width: 100%; text-align: left; overflow-wrap: anywhere; padding-inline: 0; font-weight: 400; }
 .pdf-notice button { flex: none; color: var(--accent); }
-.pdf-controls { border-top: 1px solid var(--line); padding-bottom: calc(6px + var(--bottom)); }
+.pdf-controls { border-top: 1px solid var(--line); padding-bottom: calc(2px + var(--bottom)); }
 .pdf-controls span { white-space: nowrap; }
-.pdf-controls input { min-width: 40px; flex: 0 1 86px; text-align: center; font-size: 1rem; background: var(--bg); padding: 8px 2px; border-radius: 10px; }
-@media (max-width: 355px) {
+.pdf-controls input { min-height: 48px; min-width: 48px; flex: 0 1 86px; text-align: center; font-size: 1rem; background: var(--bg); padding: 8px 2px; border-radius: 10px; }
+@media (max-width: 390px) {
   .pdf-tabs, .pdf-controls { gap: 0; padding-inline: 3px; font-size: .82rem; flex-wrap: wrap; }
 }

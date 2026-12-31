@@ -112,6 +112,14 @@ test("Chinese feeds are opt-in, bounded and locally matched, and survive failure
   d.close();
   const restored = new Discovery(config, file);
   assert.deepEqual(restored.view().sources, ["sspai"]);
+  const phone = restored.mobileDigest();
+  assert.equal(phone.items.length, 1);
+  assert.deepEqual(Object.keys(phone.items[0]!).sort(), ["excerpt", "published", "title", "url"]);
+  assert.equal(phone.items[0]?.url, "https://sspai.com/post/53");
+  const postId = restored.view().papers.find(p => p.blog?.source === "sspai")!.id;
+  assert.ok(restored.update({ action: "mark", id: postId, mark: "hidden" }));
+  assert.equal(restored.mobileDigest().items.length, 0);
+  assert.ok(restored.update({ action: "mark", id: postId, mark: "none" }));
   assert.equal(restored.view().papers.find(p => p.id === paper.id)?.mark, "saved");
   assert.equal(restored.view().papers.length, 2);
   restored.close();

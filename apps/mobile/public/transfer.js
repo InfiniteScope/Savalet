@@ -49,12 +49,12 @@ export function transferPanel({ state, request, native, commit, render, notify }
       const flags = capabilities(result.capabilities);
       await commit(s => {
         if (p.token !== s.peer?.token) throw Error("changed");
-        s.peer.capabilities = flags;
+        s.peer = { ...s.peer, capabilities: flags };
       });
       if (!current()) return;
       render();
       node.textContent = [flags.knowledge && t("knowledge"), flags.upload && tr("提交笔记", "Submit notes"),
-        flags.profile && tr("画像", "Profile"), flags.agent && "Agent"].filter(Boolean).join(" · ") ||
+        flags.digest && tr("发现", "Discover"), flags.profile && tr("画像", "Profile"), flags.agent && "Agent"].filter(Boolean).join(" · ") ||
         tr("电脑尚未开放扩展权限", "No extra access granted");
       if (!flags.upload) return;
       const { receipts } = await request("transfer", { op: "status" }, p);

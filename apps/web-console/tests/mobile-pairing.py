@@ -146,6 +146,21 @@ def check_loopback(browser):
         button("Save access").click()
         expect(library).to_contain_text("Access saved")
         assert peer("knowledge", read, token)[0] == 403
+        # Public cached feed entries require a separate, revocable grant.
+        feed = panel.get_by_role("checkbox", name="Discovery feed", exact=True)
+        assert peer("digest", {}, token)[0] == 403
+        feed.check()
+        assert peer("digest", {}, token)[0] == 403
+        button("Save access").click()
+        expect(library).to_contain_text("Access saved")
+        assert peer("digest", {"query": "private"}, token)[0] == 400
+        status, snapshot = peer("digest", {}, token)
+        assert status == 200 and snapshot["items"] == []
+        assert peer("digest", {}, token)[0] == 429
+        feed.uncheck()
+        button("Save access").click()
+        expect(library).to_contain_text("Access saved")
+        assert peer("digest", {}, token)[0] == 403
         # Grant the profile independently after the library has been revoked.
         # Use only the throw-away owner and this loopback pairing.
         check_profile = lambda body: peer("profile", body, token)

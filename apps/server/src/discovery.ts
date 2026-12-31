@@ -321,6 +321,22 @@ export class Discovery {
       papers, tracking_workspace, tracking: tracking?.summary, use_feedback };
   }
 
+  // No refresh, translation, rankings, tracking, read history or subscription names.
+  // Only previously fetched, public items still in the enabled feeds are eligible.
+  mobileDigest() {
+    const sources = new Set(this.sources);
+    const items = this.state.items.filter(p => this.config.enabled && sources.has(p.blog?.source ?? "arxiv")
+      && this.state.marks[p.id] !== "hidden" && typeof p.title === "string" && !!p.title
+      && typeof p.summary === "string" && typeof p.published === "string"
+      && (p.blog ? !!p.blog.url && blogUrl(p.blog.source, p.blog.url) === p.blog.url : /^\d{4}\.\d{4,5}$/.test(p.id)))
+      .sort((a, b) => b.published.localeCompare(a.published)).slice(0, 64)
+      .map(p => ({
+        title: p.title.slice(0, 180), excerpt: p.summary.slice(0, 280), published: p.published.slice(0, 10),
+        url: p.blog?.url ?? "https://arxiv.org/abs/" + p.id,
+      })).filter(p => p.url.startsWith("https://") && p.url.length <= 768);
+    return { items, enabled: this.config.enabled };
+  }
+
   summary() {
     const { daily, checked_at, added, marks } = this.state;
     const today = checked_at && new Date(checked_at).toDateString() === new Date().toDateString();

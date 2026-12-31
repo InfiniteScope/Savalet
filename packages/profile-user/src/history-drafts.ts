@@ -14,6 +14,7 @@ const batches = new WeakSet<object>();
 export function isHistoryRoutine(item: { key?: string; observation_count?: number }) {
   const count = item.observation_count ?? 0;
   return count >= 3 && /^routine_(?:behavior|variant)_[a-f0-9]{40}$/.test(item.key ?? "") ||
+    count >= 2 && /^interest_recent_[a-f0-9]{12}$/.test(item.key ?? "") ||
     count >= 2 && /^(?:routine|response)_history_[a-f0-9]{20}$/.test(item.key ?? "");
 }
 

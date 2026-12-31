@@ -47,6 +47,11 @@ test("phones see global active preferences only, no evidence, unrelated drafts, 
   assert.equal(result.active, 1);
   assert.equal(result.drafts, 1);
   assert.equal(result.entries[0]?.value, add.value);
+  const hint = await run({ op: "topics" });
+  assert.ok("topics" in hint);
+  assert.deepEqual(Object.keys(hint), ["topics"]);
+  assert.doesNotMatch(JSON.stringify(hint), /private|not public|draft|work|session/i);
+  await assert.rejects(run({ op: "topics", scope: "ws:work" }));
   assert.equal(result.entries[0]?.pinned, true);
   assert.doesNotMatch(JSON.stringify(result), /private|pending|work|another|evidence|agent:/);
   assert.equal((await list({ status: "draft" }, "other")).drafts, 0);

@@ -97,7 +97,7 @@ private val deadlines by lazy {
 }
 
 internal fun post(route: PeerRoute, owner: String, action: String, token: String?, bytes: ByteArray, stream: PeerStream? = null): PeerReply {
-    require(bytes.size <= MAX_BYTES && action in setOf("pair", "confirm", "sync", "revoke", "chat", "chat-stream", "knowledge", "profile", "transfer"))
+    require(bytes.size <= MAX_BYTES && action in setOf("pair", "confirm", "sync", "revoke", "chat", "chat-stream", "knowledge", "profile", "digest", "transfer"))
     require((action == "chat-stream") == (stream != null))
     require((action == "pair") == (token == null))
     val seconds = when (action) {

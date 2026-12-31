@@ -1516,6 +1516,7 @@ export async function createSavaletServer(
       : env.SAVALET_MOBILE_RELAY_CONFIG,
   ) : undefined, createMobileKnowledge(options.ipc, () => config.workspaces.filter(ws => !!originalScope(ws.id)), () => folderEpoch,
     () => config.document_parser), {
+    ...(discovery && { digest: () => discovery!.mobileDigest() }),
     profile: createMobileProfile(() => services.profile_user),
     async write({ workspace, path, text, update, valid }) {
       // This callback is reachable only from the local owner approval endpoint.

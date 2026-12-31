@@ -11,6 +11,7 @@ import { workflowFeedback } from "./workflow-feedback.ts";
 import { recurringMethods } from "./recurring-methods.ts";
 import { repeatedSequences } from "./ordered-methods.ts";
 import { brokenRoutine, localRoutine, unsuitableRoutine } from "./local-routines.ts";
+import { collectInterests } from "./interest-observations.ts";
 import { bindDraftEvidence } from "./history-evidence.ts";
 
 /** Work on a single authorized client's bounded history. Never persist the
@@ -25,6 +26,7 @@ export function externalHistorySuggestions(sessions: readonly ConversationProfil
   const withdrawn: { text: string; time: number }[] = [];
   const qualifiers = new Map<object, string>();
   const current = currentConversations(sessions, undefined, qualifiers);
+  const interests = collectInterests(sessions, current, qualifiers, true);
   for (const s of current.sessions) {
     if (s.partition_id) continue;
     // An implicit frequency statement may be part of a longer burst or
@@ -36,6 +38,7 @@ export function externalHistorySuggestions(sessions: readonly ConversationProfil
       qualifiers, local ? localRoutine : undefined);
     const usable = s.turns.map((turn, index) => {
       if (turn.role === "assistant") return turn;
+      if (interests.bound.has(turn)) return { ...turn, text: "" };
       const fragment = fragments.get(turn);
       if (fragment) {
         if (fragments.get(s.turns[index + 1]!) !== fragment) {
@@ -161,7 +164,7 @@ export function externalHistorySuggestions(sessions: readonly ConversationProfil
     .map(({ session_ids: _, ...item }) => item);
   const methods = [...recurringMethods(eligible), ...repeatedSequences(eligible, current.vetoes)]
     .filter(item => !byKey.has(item.scope + ":" + item.key.replace(/_method$/, "")));
-  return [...scoped, ...habits, ...methods, ...byKey.values()].filter(item => {
+  return [...interests.drafts, ...scoped, ...habits, ...methods, ...byKey.values()].filter(item => {
     if (item.scope !== "global" && !/^domain:[a-z0-9_-]{2,40}$/.test(item.scope)) return false;
     if (productRequirement(item.value)) return false;
     if (!withdrawn.length) return true;

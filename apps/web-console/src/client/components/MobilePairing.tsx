@@ -168,11 +168,12 @@ type Folders = NonNullable<MobilePairingState["knowledgeWorkspaces"]>;
 type Access = PhonePermissions & { knowledgeIds?: string[] };
 
 function accessKey(access: Access) {
-  return JSON.stringify([[...(access.knowledgeIds ?? [])].sort(), !!access.agent, !!access.profile, !!access.upload]);
+  return JSON.stringify([[...(access.knowledgeIds ?? [])].sort(), !!access.agent, !!access.profile, !!access.upload, !!access.digest]);
 }
 
 function grants(access: Access, previous?: Access): PhonePermissions {
   return {
+    ...(access.digest || previous?.digest ? { digest: !!access.digest } : {}),
     ...(access.profile || previous?.profile ? { profile: !!access.profile } : {}),
     ...(access.agent || previous?.agent ? { agent: !!access.agent } : {}),
     ...(access.upload || previous?.upload ? { upload: !!access.upload } : {}),
@@ -227,6 +228,13 @@ function FolderChoices({ en, busy, folders, chat, access, setAccess, onSave, ini
         <span>{en ? "Agent tools" : "Agent 工具"}
           <span className="v2-setting-desc">{!chat ? en ? "Requires chat" : "需先允许对话"
             : en ? "Read-only tools. Results may go to the selected chat model." : "仅限只读工具，结果可能发送给所选模型。"}</span>
+        </span>
+      </label>
+      <label>
+        <input type="checkbox" disabled={busy} checked={!!access.digest} aria-label={en ? "Discovery feed" : "发现内容"}
+          onChange={e => setAccess({ ...access, digest: e.target.checked })} />
+        <span>{en ? "Discovery feed" : "发现内容"}
+          <span className="v2-setting-desc">{en ? "Share public titles, excerpts and links cached by Discover. The selection can reveal interests." : "共享发现页已缓存的公开标题、摘录和链接。选文可能透露兴趣。"}</span>
         </span>
       </label>
       <label>
