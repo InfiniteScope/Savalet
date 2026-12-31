@@ -151,6 +151,32 @@
 
 每个来源在本机单独保存最多 128 条关联摘要。单条发言生成的建议从发言时起最多核对 7 天。关联摘要只含散列值、时间和跨会话标记，绑定本机读取授权，切换复核模式时可继续核对。关闭来源后清除关联，重新授权不会沿用旧关联。拒绝学习会在本次核对后使对应会话的关联失效。摘要不随画像导出或备份迁移，不写入模型请求。查不到原发言、旧版本缺少关联、同一路径换了会话文件或匹配含糊时，保留原有条目。可在「用户画像 → 待审建议」中核对来源并选择「永久忽略」。手工创建、已编辑、已钉选、已忽略或已采纳的条目都由本人管理。
 
+## 可选的分条偏好审核
+
+有人会分开发出「滤纸」「她喜欢漂白的」「我一般都用原色的」。第一句给出话题，最后一句给出本人的习惯，中间一句属于别人。此时可以提出「滤纸用原色」这条草稿。如果随后补充「刚才那句是我同学的」，这条建议也应当消失。
+
+`@savalet/profile-user/fragments` 提供独立的服务端入口。桌面端、本机扫描和 MCP 默认流程保持原样。导入模块不会打开历史文件、选择模型或触发学习。
+
+```ts
+import { FragmentPreferenceReview } from "@savalet/profile-user/fragments";
+
+// 每个用户和已授权的历史来源各用一个实例。身份、授权和上下文由宿主提供。
+const identity = { owner: ctx.viewer.user_id, source: "codex" } as const;
+const review = new FragmentPreferenceReview(identity, getCurrentAccess, audit);
+const snapshot = await review.prepare(ctx, { ...identity, sessions }, reader);
+const drafts = await review.propose(ctx, profile, snapshot);
+
+// 交给现有审核流程。用户采纳前，brief 不会返回这条建议。
+const context = await review.brief(ctx, profile, snapshot, "滤纸我一般用什么颜色？");
+```
+
+- **准备。** 宿主只传入同一来源、同一用户的完整快照。使用本机主人上下文、可见的 `global` 范围和 `mcp:local-history` 会话。`getCurrentAccess()` 每次返回当前的 `{ owner, source, read, model }`。本机读取和模型复核都须单独开启。关闭任一授权、切换用户、历史轮换或准备替换快照时立即调用 `review.clear()`，在途回复会失效。
+- **复核。** 先检查拒绝学习和敏感内容，跳过有分区的会话及缺少发言时间的消息。拒绝的范围不明确时也会排除更早的会话。宿主的 `reader(messages)` 可收到筛选后的用户原话和助手上下文，需要按授权选择模型并限制日志。助手的话不能单独支撑偏好。每批最多 108 条、正文共 5,800 个 UTF-16 码元，相邻批次最多重叠 12 条。超过四批会在调用前拒绝。读取器应返回 `{ finish: "stop", text }`，其中 `text` 是请求约定的 JSON。截断、结构损坏或引文定位失败时，整次准备失败。
+- **提交。** 对同一份回复，先从发言重建证据，再核对原候选中的对象、本人取值、长期信号和后续更正。冲突无法消解时留空。`propose` 走已有的 `proposeFromLocalHistory`，由画像服务处理重复、拒绝记录和写锁内的授权复查。只保存建议所需的措辞和来源，不把整段原话附到草稿。
+- **查询。** 传回本次准备返回的同一个对象。每次重读已采纳的全局条目，核对用户、来源、键和内容，按当前话题最多返回四条完整偏好，总长不超过 500 个 UTF-16 码元。查询不调用模型。刷新或撤回只影响这个入口可返回的内容，已保存的草稿和已采纳条目仍由本人管理。
+
+规则主要覆盖中文短消息。省略对象、远距离指代和多人混合转述仍可能漏判或误判，不能省略人工审核。可从[说话人和话题用例](../packages/profile-user/src/fragments/binding.test.ts)和[实际草稿、授权及读取用例](../packages/profile-user/src/fragments/review.test.ts)复现上述流程。
+
 ## 验证
 
 [撤回指代](../packages/profile-user/src/preference-withdrawal.test.ts) 覆盖中英文正反例，[跨扫描草稿保护](../packages/profile-user/src/history-drafts.test.ts) 覆盖权限与审核并发。[本机学习服务测试](../apps/server/src/agent-learning.test.ts) 使用合成的 Codex 和 OpenCode 记录，覆盖重启、自动通知、重新授权及模型不可用。
