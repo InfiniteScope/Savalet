@@ -248,6 +248,7 @@ export interface OrchestratorDeps {
   /** 仅允许主人注入已确认的 user_profile；访客路径永远不会读取。 */
   userProfile?: UserProfileService;
   /** Saved local endpoint only. A remote knowledge model never receives profile text. */
+  preferenceReview?: import("@savalet/profile-user").PreferenceReviewer;
   profile_embedding?: import("@savalet/contracts").SqliteEmbeddingEndpoint | null;
   /** 由服务端已选择的分区提供，仅在用户画像流程中收窄范围。 */
   selectedProfileScope?: string;

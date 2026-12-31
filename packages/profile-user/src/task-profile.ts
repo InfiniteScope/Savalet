@@ -17,7 +17,14 @@ import { propertyChoice, propertyRequested } from "./property-choice.ts";
 import { preferenceRecall } from "./preference-recall.ts";
 import { matchingQuery, requestedText, ventingPreference } from "./preference-query.ts";
 
+import { conventionRequested } from "./device-conventions.ts";
+import { compactRecall, type PreferenceReviewer } from "./compact-recall.ts";
+
 export interface TaskProfileOptions {
+  preferenceReview?: PreferenceReviewer;
+  /** Re-read the owner-approved choices after waiting for an external reviewer. */
+  activeChoices?: () => Promise<UserProfileEntry[]>;
+  signal?: AbortSignal;
   user_id: string;
   /** 仅使用调用方已授权的范围，不从提问推断工作区。 */
   scopes: readonly string[];
@@ -292,7 +299,7 @@ function taskQuery(text: string) {
 }
 
 function eligible(entries: readonly UserProfileEntry[], options: TaskProfileOptions, view: ReturnType<typeof taskQuery>,
-    recall?: ReturnType<typeof preferenceRecall>): Candidate[] {
+    recall?: ReturnType<typeof preferenceRecall>, choicesForReview?: UserProfileEntry[]): Candidate[] {
   const now = options.now ?? Date.now();
   const scopes = new Set(options.scopes);
   if (!options.user_id || !options.query.trim() || declinesContext(options.query) ||
@@ -344,6 +351,15 @@ function eligible(entries: readonly UserProfileEntry[], options: TaskProfileOpti
         (entry.key.startsWith("decision_") && !entry.scope.startsWith("ws:")))) continue;
     if (conflictsWithRequest(entry, query, explanatory.some(Boolean)) ||
         originalChoices && conflictsWithRequest(entry, original, explanatory.some(Boolean))) continue;
+    if (entry.key.startsWith("device_convention_") && entry.origin === "inferred" && !entry.pinned) {
+      if (!options.small_talk && entry.label && conventionRequested(query, entry.label)) choicesForReview?.push(entry);
+      continue;
+    }
+    if (entry.key.startsWith("compact_") && entry.origin === "inferred" && entry.scope === "global" && !entry.pinned) {
+      if (!options.small_talk && !requestOverrides(query, requested, entry, entry.value, taskChoices(entry.value, entry), false))
+        choicesForReview?.push(entry);
+      continue;
+    }
     const property = lesson ? undefined : propertyChoice(entry, positive);
     if (property === false) continue;
     const requestedField = property && propertyRequested(property, query, positive, requests);
@@ -442,7 +458,8 @@ export async function selectTaskContext(
 ) {
   const recall = options.small_talk ? undefined : preferenceRecall(options.query, options.user_id, endpoint);
   const view = taskQuery(options.query);
-  let candidates = eligible(entries, options, view, recall);
+  const compact: UserProfileEntry[] = [];
+  let candidates = eligible(entries, options, view, recall, compact);
   const matches = new Map<UserProfileEntry, SemanticMatch>();
   if (recall) {
     if (!candidates.some(c => c.property)) candidates.push(...await recall.select(fetchImpl));
@@ -478,6 +495,11 @@ export async function selectTaskContext(
     }
   }
   const selected = rankEntries(candidates, options, view.positive, matches);
+  const device = compact.filter(e => e.key.startsWith("device_convention_"));
+  const choice = device.length === 1 ? device[0] : await compactRecall(
+    compact.filter(e => !e.key.startsWith("device_convention_")), options, endpoint, fetchImpl);
+  if (choice && !selected.some(e => e.key === choice.key || e.value === choice.value || conflictingChoices(
+    taskChoices(e.value, e), taskChoices(choice.value, choice)))) selected.push(choice);
   return { entries: selected, exampleHint: exampleContextHint(entries, options, selected) };
 }
 

@@ -315,11 +315,13 @@ test("CLI starter preview narrows brief by partition and carries the selected Ag
   }
 });
 
-test("the local history help and model consent explain the on-device evidence limit", () => {
+test("history help explains legacy retention and consent bounds question review to three approved preferences", () => {
   const source = clientSource("components/AgentLearning.tsx");
   assert.match(source, /128 条行为摘要，最长 30 天。摘要不含对话原文，关闭该来源即清除/);
   assert.match(source, /128 behavior summaries per client[^.]*30 days/);
-  assert.match(source, /explanation=.*?[\s\S]*?retentionNotice\(en\)/);
+  assert.match(source, /至多 3 条已确认偏好/);
+  assert.match(source, /up to 3 approved preferences/);
+  assert.match(source, /explanation=.*?[\s\S]*?本机保留去重标识/);
   assert.match(source, /retentionNotice\(en\)\}<\/SettingHelp>/);
 });
 

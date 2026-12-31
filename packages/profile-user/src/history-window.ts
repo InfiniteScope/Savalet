@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { deviceConventions } from "./device-conventions.ts";
 import { collectInterests } from "./interest-observations.ts";
 import type { ProgrammaticCandidate } from "./knowledge-analyzer.ts";
 import { bindDraftEvidence } from "./history-evidence.ts";
@@ -57,7 +58,7 @@ function prose(text: string) {
 const reference = /这样|那个|这个|刚才|前面|一版|上面|第一|第二|前者|后者|改成|别再|太.{1,6}了|\b(?:that|this|either|former|latter|second|first|instead|too|keep|same)\b/i;
 export function historyWindow(sessions: readonly ConversationProfileSource[], mode: Exclude<HistoryMode, "local">,
     reviewed?: ReadonlySet<string>, optionalSignal?: (row: Observation) => boolean,
-    interests?: { now: number; drafts: ProgrammaticCandidate[] }) {
+    interests?: { now: number; drafts: ProgrammaticCandidate[]; conventions?: boolean }) {
   const rows: Observation[] = [];
   const hidden = new Set<Observation>();
   const timed = new WeakSet<Observation>();
@@ -67,6 +68,7 @@ export function historyWindow(sessions: readonly ConversationProfileSource[], mo
   const qualifiers = new Map<object, string>();
   const current = currentConversations(sessions, invalid, qualifiers);
   if (interests) {
+    if (interests.conventions) interests.drafts.push(...deviceConventions(current.sessions));
     const local = collectInterests(sessions, current, qualifiers, true, interests.now, true);
     interests.drafts.push(...local.drafts);
     // Standalone interests have no model-side rule format. Resolve them on-device

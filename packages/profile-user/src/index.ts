@@ -216,7 +216,7 @@ export interface UserProfileService {
   /** 列出条目（按作用域或状态筛选；guest 永远禁止）。 */
   listEntries(
     ctx: RequestContext,
-    filter?: { scope?: string; status?: UserProfileStatus },
+    filter?: { scope?: string; status?: UserProfileStatus; for_brief?: boolean },
   ): Promise<UserProfileEntry[]>;
 
   /** 列出当前已记录的永久忽略墓碑（仅 owner 可读）。 */
@@ -330,6 +330,7 @@ export {
 } from "./lifecycle.ts";
 
 export { isLesson, matchesLesson, parseLesson, projectStatement } from "./lessons.ts";
+export type { PreferenceReviewer } from "./compact-recall.ts";
 export { reviewHistory, type ReviewMemory, type ReviewStats } from "./history-review.ts";
 export { behaviorProof } from "./history-window.ts";
 export { decision as behaviorDecision } from "./behavior-ledger.ts";

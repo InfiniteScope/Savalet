@@ -3130,6 +3130,9 @@ export async function createSavaletServer(
           }
         : {}),
       ragConfig: effectiveRagConfig,
+      ...(owner && deployment.mode === "local" && !resolvedAttachments.length && !requestedPartitionId && {
+        preferenceReview: (client: string) => agentLearning?.preferenceReview(client),
+      }),
       profile_embedding: owner && effectiveRagConfig.preference_embedding_enabled
         ? profileEmbeddingEndpoint(modelRegistry.getActiveEmbeddingTarget()) : null,
       ...(activeRerankExecutor ? { rerank: activeRerankExecutor } : {}),
@@ -4683,15 +4686,18 @@ export async function createSavaletServer(
       if (req.method !== "POST") return sendMethodNotAllowed(res, "GET, POST");
       const body = await readJsonBody(req, 1024);
       if (!body.ok || !body.value) return sendFailure(res, body.status, body.error ?? "INVALID_BODY");
-      const { action, client, enabled, recent, mode, model_id, since } = body.value;
-      const reviewFields = (mode === "hybrid" || mode === "deep") && typeof model_id === "string" ? 2 : 0;
+      const { action, client, enabled, recent, mode, model_id, since, review_version } = body.value;
+      const priorMode = mode === "hybrid" || mode === "deep";
+      const reviewFields = typeof model_id !== "string" ? 0
+        : review_version === 2 && (mode === "light" || priorMode) ? 3
+        : review_version === undefined && priorMode ? 2 : 0;
       if (!(action === "scan" && Object.keys(body.value).length === 1) &&
           !(action === "deep_read_codex" && Object.keys(body.value).length === 1 + reviewFields) &&
           !(action === "backfill" && Object.keys(body.value).length === 2 + reviewFields) &&
           !(action === "set_recent_default" && Object.keys(body.value).length === 2) &&
           !(action === "set_mode" && typeof client === "string" &&
             ((mode === "local" && Object.keys(body.value).length === 3) ||
-             (reviewFields && Number.isSafeInteger(since) && Object.keys(body.value).length === 5))) &&
+             (reviewFields && Number.isSafeInteger(since) && Object.keys(body.value).length === 3 + reviewFields))) &&
           !(action === "configure" && Object.keys(body.value).length ===
             (enabled === true && typeof body.value.location_id === "string" ? 5 : 4))) return sendFailure(res, 400, "INVALID_ARGUMENTS");
       const ctx = ownerContext({}, "");
@@ -4704,17 +4710,17 @@ export async function createSavaletServer(
         if (!rateLimiter.check("agent-learning:scan", now()).allowed) return sendFailure(res, 429, "RATE_LIMITED");
         if (action === "deep_read_codex") {
           if (agentLearning.pending) return sendFailure(res, 409, "ACTION_BUSY");
-          if (!agentLearning.deepReadCodex(mode, model_id)) return sendFailure(res, 403, "ACTION_FORBIDDEN");
+          if (!agentLearning.deepReadCodex(mode, model_id, review_version)) return sendFailure(res, 403, "ACTION_FORBIDDEN");
         } else if (agentLearning.usesModel) {
           if (agentLearning.pending) return sendFailure(res, 409, "ACTION_BUSY");
           void agentLearning.scan(true);
         } else await agentLearning.scan(true);
       } else if (action === "set_mode") {
         if (!isAutoProfileSyncEnabled()) return sendFailure(res, 403, "ACTION_FORBIDDEN");
-        if (!agentLearning.setMode(client, mode, model_id, since)) return sendFailure(res, 409, "ACTION_FORBIDDEN");
+        if (!agentLearning.setMode(client, mode, model_id, since, review_version)) return sendFailure(res, 409, "ACTION_FORBIDDEN");
       } else if (action === "backfill") {
         if (!isAutoProfileSyncEnabled()) return sendFailure(res, 403, "ACTION_FORBIDDEN");
-        if (!agentLearning.backfill(client, mode, model_id)) return sendFailure(res, 400, "INVALID_ARGUMENTS");
+        if (!agentLearning.backfill(client, mode, model_id, review_version)) return sendFailure(res, 400, "INVALID_ARGUMENTS");
       } else if (action === "set_recent_default") {
         if (typeof recent !== "boolean") return sendFailure(res, 400, "INVALID_ARGUMENTS");
         if (!agentLearning.setRecentDefault(recent)) return sendFailure(res, 403, "ACTION_FORBIDDEN");
@@ -9061,6 +9067,7 @@ export async function createSavaletServer(
 
   const mcpHttpHandler = createMcpHttpHandler({
     get profile_embedding() { return profileEmbeddingEndpoint(modelRegistry.getActiveEmbeddingTarget()); },
+    preferenceReview: (client: string) => deployment.mode === "local" ? agentLearning?.preferenceReview(client) : undefined,
     get retrieval() { return ragSettings.resolveRetrieval(); },
     ipc: options.ipc,
     ...(services.profile_user ? { profile_user: services.profile_user } : {}),
@@ -9085,6 +9092,7 @@ export async function createSavaletServer(
 
   const contextBriefHttpHandler = createContextBriefHttpHandler({
     get profile_embedding() { return profileEmbeddingEndpoint(modelRegistry.getActiveEmbeddingTarget()); },
+    preferenceReview: (client: string) => deployment.mode === "local" ? agentLearning?.preferenceReview(client) : undefined,
     get retrieval() { return ragSettings.resolveRetrieval(); },
     ipc: options.ipc,
     ...(services.profile_user ? { profile_user: services.profile_user } : {}),

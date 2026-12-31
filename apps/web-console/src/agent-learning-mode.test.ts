@@ -7,7 +7,7 @@ for (const success of [true, false]) {
   test(`reopening waits for a ${success ? "saved" : "rejected"} grant and a queued return to local analysis`, async t => {
     const save = Promise.withResolvers<Response>();
     const revoke = Promise.withResolvers<Response>();
-    const action = { action: "set_mode", client: "codex", mode: "hybrid", model_id: "checked-model", since: 1000 } as const;
+    const action = { action: "set_mode", client: "codex", mode: "hybrid", model_id: "checked-model", since: 1000, review_version: 2 } as const;
     const reset = { action: "set_mode", client: "codex", mode: "local" } as const;
     const status = {
       available: true, running: false, recent_default: false,

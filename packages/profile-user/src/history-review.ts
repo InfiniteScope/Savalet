@@ -1,3 +1,4 @@
+import { compactReview } from "./compact-review.ts";
 import type { LlmGateway } from "@savalet/llm-gateway";
 import type { ConversationProfileSource } from "./index.ts";
 import type { ProgrammaticCandidate } from "./knowledge-analyzer.ts";
@@ -34,6 +35,8 @@ export interface ReviewMemory {
 export interface ReviewStats { requests: number; input_tokens: number; output_tokens: number; analyzed: number }
 export interface ReviewOptions {
   mode: HistoryMode;
+  /** Explicit consent for the compact extractor. Existing grants retain their original window. */
+  preferenceMode?: "light" | "hybrid" | "deep";
   model?: LlmGateway;
   /** Only supplied for a consented local reviewer with semantic matching enabled. */
   behaviorEmbedding?: BehaviorModel;
@@ -121,7 +124,7 @@ export async function reviewHistory(sessions: readonly ConversationProfileSource
   })();
   const interests: ProgrammaticCandidate[] = [];
   const window = historyWindow(sessions, options.mode, seen, endpoint ? row => !!decision(row) : undefined,
-    { now, drafts: interests });
+    { now, drafts: interests, conventions: !!options.preferenceMode });
   const localInterests = interests.filter(item => {
     const fingerprint = historyDigest(JSON.stringify(["interest", item.key, item.value, item.observation_count]));
     if (seen.has(fingerprint)) return false;
@@ -132,6 +135,11 @@ export async function reviewHistory(sessions: readonly ConversationProfileSource
   eligible = window.eligible;
   skipped = window.skipped;
   const rows = window.rows;
+  if (options.preferenceMode) {
+    const result = await compactReview(rows, options, memory, usage, live);
+    ({ error, pending, selected } = result);
+    return finish(live() ? [...result.drafts, ...localInterests] : []);
+  }
   if (endpoint) memory.behavior = retainedVotes(options.memory?.behavior, now, evidenceModel(endpoint),
     rows, window.invalidated);
   const waiting = new Map(((memory.behavior && options.memory?.pendingBehavior) ?? [])

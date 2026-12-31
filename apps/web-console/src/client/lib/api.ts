@@ -2446,14 +2446,14 @@ export async function deleteAnnotation(
 
 export type LearningClient = import("@savalet/contracts/agent-clients").LearningClient;
 type HistorySource = import("@savalet/contracts/agent-clients").HistorySource;
-export type LearningMode = "local" | "hybrid" | "deep";
-type ModelReview = { mode: "hybrid" | "deep"; model_id: string };
-type ReadScope = ModelReview | { mode?: never; model_id?: never };
+export type LearningMode = "local" | "light" | "hybrid" | "deep";
+type ModelReview = { mode: Exclude<LearningMode, "local">; model_id: string };
+type ReadScope = (ModelReview & { review_version?: 2 }) | { mode?: never; model_id?: never; review_version?: never };
 export type LearningAction =
   | { action: "configure"; client: LearningClient; location_id?: string; enabled: boolean; recent: boolean }
   | ({ action: "backfill"; client: HistorySource } & ReadScope)
   | { action: "set_mode"; client: HistorySource; mode: "local" }
-  | ({ action: "set_mode"; client: HistorySource; since: number } & ModelReview)
+  | ({ action: "set_mode"; client: HistorySource; since: number; review_version: 2 } & ModelReview)
   | ({ action: "deep_read_codex" } & ReadScope)
   | { action: "set_recent_default"; recent: boolean }
   | { action: "scan" };
@@ -2476,6 +2476,7 @@ export interface AgentLearningStatus {
     can_backfill?: boolean;
     mode?: LearningMode;
     model_changed?: boolean;
+    legacy_mode?: boolean;
     model_error?: "unavailable" | "invalid" | "limited" | "rejected";
     pending_messages?: number;
     stats?: { sessions: number; messages: number; limited: boolean; invalid?: true; deferred?: number; distinct_messages?: number };

@@ -426,6 +426,8 @@ export async function loadOwnerProfileContext(
         scopeFilter = (exported.scope_filter ?? scopeFilter).filter(scope =>
           (scopeFilter.includes(scope) || scope === activeDomain) && evaluatePolicy(ctx, "profile.user.read", { scope }).allowed);
         return selectTaskContext(exported.entries, {
+          preferenceReview: deps.preferenceReview, signal: deps.signal,
+          activeChoices: () => deps.userProfile?.listEntries?.(ctx, { scope: "global", status: "active" }) ?? Promise.resolve([]),
           user_id: ctx.viewer.user_id, query: ctx.message, scopes: scopeFilter,
           matchedScenarioLabel: exported.matched_scenario ? labels?.[exported.matched_scenario] : undefined,
           domain: activeDomain, small_talk: smallTalk, workspaceScope: workspace, now: deps.now?.(),

@@ -15,7 +15,9 @@ import { DatabaseSync } from "node:sqlite";
 import { createMockSavaletdClient } from "@savalet/contracts";
 import type { LlmGateway, PromptEnvelope } from "@savalet/llm-gateway";
 import { createModelRegistryStore, createRagSettingsStore, createSavaletServer, normalizeAppConfig } from "./index.ts";
-import { localSuggestions } from "./agent-learning.ts";
+import { AuditTrail } from "@savalet/policy-core";
+import { createUserProfileService } from "@savalet/profile-user";
+import { createAgentLearning, localSuggestions } from "./agent-learning.ts";
 import { profileQueue } from "./profile-scheduler.ts";
 
 const path = "/api/admin/agent-learning";
@@ -106,6 +108,191 @@ async function modelFixture(t: TestContext, beforeReply?: (signal?: AbortSignal)
   });
   return Object.assign(f, { calls });
 }
+
+test("history-only grants never imply query review, including when re-selecting the same mode", async t => {
+  const f = await modelFixture(t);
+  const status = await f.set("codex", true, true);
+  const old = modeRequest(status, "hybrid");
+  assert.equal((await f.post(old)).status, 200);
+  await f.restart();
+  assert.equal(codexGrant(await f.idle()).legacy_mode, true);
+  for (const invalid of [{ ...old, mode: "light" }, { ...old, review_version: 1 }, { ...old, review_version: "2" },
+    { ...old, review_version: 2, ignored: false }]) {
+    assert.equal((await f.post(invalid)).status, 400);
+  }
+  const grantFile = join(f.data, "agent-learning.json");
+  const grants = () => JSON.parse(readFileSync(grantFile, "utf8")).codex;
+  assert.equal(grants().review_v2, undefined);
+  let epoch = grants().review.epoch;
+  for (const mode of ["hybrid", "light", "deep"]) {
+    const request = { ...modeRequest(status, mode), review_version: 2 };
+    assert.equal((await f.post({ ...request, since: request.since - 1 })).status, 409);
+    assert.equal((await f.post(request)).status, 200);
+    await f.idle();
+    assert.equal(grants().review, undefined, "old clients must see no approval for model processing");
+    const { review_version, epoch: next } = grants().review_v2;
+    assert.equal(review_version, 2);
+    assert.notEqual(next, epoch);
+    epoch = next;
+    await f.restart();
+    const value = codexGrant(await f.idle());
+    assert.equal(value.mode, mode);
+    assert.equal(value.legacy_mode, undefined);
+    assert.equal((await f.post(request)).status, 200);
+    assert.equal(grants().review_v2.epoch, epoch);
+  }
+  const last = grants();
+  const { review_v2, ...local } = last;
+  const legacy = { ...review_v2, review_version: undefined };
+  for (const invalid of [local, { ...last, review: legacy }, { ...local, review_v2: legacy }, { ...local, review: review_v2 }]) {
+    writeFileSync(grantFile, JSON.stringify({ codex: invalid }));
+    await f.restart();
+    assert.equal(codexGrant(await f.idle()).mode, "local");
+  }
+  assert.equal(f.calls.length, 0);
+});
+
+test("a stale legacy history dialog cannot extend a re-approved grant with the same mode and model", async t => {
+  const f = await modelFixture(t);
+  const status = await f.set("codex", true);
+  const legacy = modeRequest(status);
+  const { mode, model_id } = legacy;
+  assert.equal((await f.post(legacy)).status, 200);
+  await f.idle();
+  const backfill = { action: "backfill", client: "codex", mode, model_id };
+  assert.equal((await f.post({ ...backfill, review_version: 2 })).status, 400);
+  assert.equal((await f.post({ ...legacy, review_version: 2 })).status, 200);
+  await f.idle();
+  const longer = { action: "deep_read_codex", mode, model_id };
+  assert.equal((await f.post(longer)).status, 403);
+  assert.equal((await f.post(backfill)).status, 400);
+  assert.equal(codexGrant(await f.state()).since, legacy.since);
+  assert.equal((await f.post({ ...longer, review_version: 2 })).status, 200);
+  await f.idle();
+  assert.equal((await f.post({ ...backfill, review_version: 2 })).status, 200);
+  assert.ok(codexGrant(await f.idle()).since < legacy.since);
+});
+
+test("changing query review does not rebill processed history on the same approved model", async t => {
+  const calls: PromptEnvelope[] = [];
+  const f = await fixture(t, () => {}, {
+    async generate(prompt, budget) {
+      calls.push(prompt);
+      return {
+        text: JSON.stringify({ p: [] }),
+        usage: { model_calls: 1, model_tier: budget.model_tier, input_tokens: 41, output_tokens: 9, cached_tokens: 0, latency_ms: 1 },
+      };
+    },
+  });
+  jsonl(codexFile(f.home), [header, event(habit, Date.now() - 1000)]);
+  const state = await f.set("codex", true, true);
+  for (const mode of ["light", "hybrid", "deep"]) {
+    assert.equal((await f.post({ ...modeRequest(state, mode), review_version: 2 })).status, 200);
+    await f.idle();
+    assert.equal((await f.post({ action: "scan" })).status, 200);
+    const result = await f.idle();
+    assert.equal(codexGrant(result).mode, mode);
+    assert.equal(codexGrant(result).model_error, undefined);
+    assert.equal(result.usage.requests, 1);
+    assert.equal(result.usage.analyzed, 1);
+    assert.equal(calls.length, 1);
+    await f.restart();
+    await f.idle();
+  }
+  assert.deepEqual(JSON.parse(calls[0]!.dynamic_suffix[0]!), [[1, 1, habit]]);
+  const previous = JSON.parse(readFileSync(join(f.data, "agent-learning.json"), "utf8")).codex.review_v2;
+  assert.equal((await f.post({ action: "set_mode", client: "codex", mode: "local" })).status, 200);
+  await f.idle();
+  assert.equal((await f.post({ ...modeRequest(state, "light"), review_version: 2 })).status, 200);
+  const active = JSON.parse(readFileSync(join(f.data, "agent-learning.json"), "utf8")).codex.review_v2;
+  assert.equal(active.extraction_epoch, undefined);
+  assert.notEqual(active.epoch, previous.extraction_epoch);
+});
+
+test("query review resolves a per-source live grant and rechecks it at the gateway", async t => {
+  const home = mkdtempSync(join(tmpdir(), "savalet-mode-"));
+  const dataDir = join(home, "data");
+  let model = "a".repeat(64);
+  let enabled = true;
+  const sent: AbortSignal[] = [];
+  const jobs: Promise<unknown>[] = [];
+  const create = () => createAgentLearning({
+    home, dataDir, now: Date.now, enabled: () => enabled, hostWatch() {}, track: job => jobs.push(job),
+    context: () => ({
+      request_id: "mode-test", session_id: "local", message: "", received_at: new Date().toISOString(),
+      viewer: { role: "owner", user_id: "owner", visible_scopes: ["global"] }, location: { kind: "local" },
+    }),
+    audit: new AuditTrail(), service: createUserProfileService({ storage_path: join(dataDir, "profile.json") }),
+    model: () => ({ id: model, label: "internal", host: "model.invalid", gateway: {
+      async generate(_prompt, budget, options) {
+        const signal = options!.signal!;
+        sent.push(signal);
+        await Promise.race([once(signal, "abort"), wait(1600)]);
+        // Simulate a provider that answers even after a request was canceled.
+        return { text: "1", usage: { model_calls: 1, model_tier: budget.model_tier, input_tokens: 14,
+          output_tokens: 1, cached_tokens: 0, latency_ms: 1 } };
+      },
+    } }),
+  });
+  const owner = create();
+  let second: ReturnType<typeof create> | undefined;
+  t.after(async () => {
+    owner.close();
+    second?.close();
+    await Promise.allSettled(jobs);
+    rmSync(home, { force: true, recursive: true });
+  });
+  assert.equal(owner.configure("codex", true, false), true);
+  const since = owner.status().clients.find(row => row.client === "codex")!.since!;
+  assert.equal(owner.preferenceReview("codex"), undefined);
+  assert.equal(owner.setMode("codex", "hybrid", model, since), true);
+  assert.equal(owner.preferenceReview("codex"), undefined);
+  assert.equal(owner.setMode("codex", "hybrid", model, since, 2), true);
+  assert.equal(owner.preferenceReview("opencode"), undefined);
+  assert.equal(owner.preferenceReview("cursor"), undefined);
+  const smart = owner.preferenceReview("codex")!;
+  assert.equal(smart.mode, "hybrid");
+  assert.ok(smart.authorized());
+  enabled = false;
+  assert.equal(smart.authorized(), false);
+  enabled = true;
+  const check = (grant: typeof smart, signal?: AbortSignal) => grant.gateway.generate(
+    { stable_prefix: [], dynamic_suffix: [] },
+    { model_tier: "fast", max_steps: 0, max_input_tokens: 80, max_output_tokens: 8, timeout_ms: 2000 },
+    signal ? { signal } : undefined);
+  const first = check(smart);
+  assert.equal(sent[0]!.aborted, false);
+  model = "b".repeat(64);
+  owner.settingsChanged();
+  assert.ok(sent[0]!.aborted);
+  await assert.rejects(first, { name: "AbortError" });
+  assert.equal(smart.authorized(), false);
+  assert.equal(owner.preferenceReview("codex"), undefined);
+  assert.equal(owner.setMode("codex", "light", model, since, 2), true);
+  assert.equal(owner.preferenceReview("codex"), undefined);
+  assert.equal(owner.setMode("codex", "deep", model, since, 2), true);
+  const strict = owner.preferenceReview("codex")!;
+  assert.equal(strict.mode, "deep");
+  assert.ok(strict.authorized());
+  strict.onUsage({ requests: 1, input_tokens: 14, output_tokens: 1, analyzed: 0 });
+  assert.equal(owner.status().usage?.requests, 1);
+  assert.equal(owner.status().usage?.input_tokens, 14);
+  const canceled = new AbortController();
+  const localCancel = check(strict, canceled.signal);
+  canceled.abort();
+  await assert.rejects(localCancel, { name: "AbortError" });
+  const pending = check(strict);
+  assert.equal(sent[2]!.aborted, false);
+  second = create();
+  assert.ok(second.preferenceReview("codex")?.authorized());
+  assert.ok(second.configure("codex", false, false));
+  await assert.rejects(pending, { name: "AbortError" });
+  assert.ok(sent[2]!.aborted);
+  assert.equal(strict.authorized(), false);
+  await assert.rejects(check(strict), /authorization changed/);
+  assert.equal(sent.length, 3);
+  assert.equal(owner.preferenceReview("codex"), undefined);
+});
 
 test("custom locations require dedicated consent, including after restarts and changes", async t => {
   const secondary = mkdtempSync(join(tmpdir(), "sv relocation-"));
@@ -1524,4 +1711,50 @@ test("DSH retries a partially appended compressed user event without learning a 
   appendFileSync(file, update.subarray(22));
   await f.post({ action: "scan" });
   assert.deepEqual((await f.entries()).map(e => e.value), ["称呼我为小鹿"]);
+});
+
+test("a separate withdrawal-only Codex session suspends an approved preference offline, without rebilling or replay", async t => {
+  let calls = 0;
+  const f = await fixture(t, () => {}, {
+    async generate(_prompt, budget) {
+      calls++;
+      return {
+        text: JSON.stringify({ p: [["打印照片", "尺寸", "六寸", [1]]] }),
+        usage: { model_calls: 1, model_tier: budget.model_tier, input_tokens: 47, output_tokens: 9, cached_tokens: 0, latency_ms: 1 },
+      };
+    },
+  });
+  const scan = async () => {
+    assert.equal((await f.post({ action: "scan" })).status, 200);
+    return f.idle();
+  };
+  const state = await f.set("codex", true, true);
+  assert.equal((await f.post({ ...modeRequest(state, "deep"), review_version: 2 })).status, 200);
+  await f.idle();
+  const file = codexFile(f.home);
+  const at = Date.now() - 60_000;
+  jsonl(file, [header, event("我打印照片时，尺寸偏好六寸。", at)]);
+  await scan();
+  const old = (await f.entries()).find(e => e.key.startsWith("compact_"));
+  assert.ok(old);
+  const approve = await fetch(f.base + "/api/admin/profile/confirm", {
+    method: "POST", headers, body: JSON.stringify({ entry_id: old.entry_id }),
+  });
+  assert.equal(approve.status, 200);
+  assert.equal((await f.post({ action: "set_mode", client: "codex", mode: "local" })).status, 200);
+  await f.idle();
+  renameSync(file, file + ".inactive");
+  jsonl(join(dirname(file), "rollout-second.jsonl"), [header, event("请撤销我打印照片的尺寸偏好。", at + 5000)]);
+  await f.restart();
+  await f.idle();
+  const grant = codexGrant(await scan());
+  assert.equal(grant.created, 0);
+  assert.equal(calls, 1);
+  const active = await fetch(f.base + "/api/admin/profile?status=active", { headers });
+  assert.deepEqual((await active.json() as any).entries, []);
+  assert.match((await f.entries()).find(e => e.entry_id === old.entry_id)?.evidence.excerpt ?? "", /暂停/);
+  renameSync(file + ".inactive", file);
+  await scan();
+  assert.equal(calls, 1);
+  assert.equal((await f.entries()).length, 1);
 });

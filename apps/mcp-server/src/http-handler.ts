@@ -429,6 +429,7 @@ export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHan
     const server = createMcpServer({
       retrieval: options.retrieval,
       get profile_embedding() { return options.profile_embedding; },
+      preferenceReview: options.preferenceReview,
       ipc: options.ipc,
       preferences_only: options.preferences_only === true,
       allowed_scopes: scopes,
@@ -622,6 +623,7 @@ export function createContextBriefHttpHandler(
         {
           retrieval: options.retrieval,
           get profile_embedding() { return options.profile_embedding; },
+          preferenceReview: options.preferenceReview,
           ipc: options.ipc,
           allowed_scopes: scopes,
           role: auth.role,

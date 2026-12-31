@@ -13,13 +13,13 @@ type SetMode = Extract<LearningAction, { action: "set_mode" }>;
 function backfillKey(item: Source, status?: AgentLearningStatus) {
   const review = item.mode && item.mode !== "local" ? item.mode : undefined;
   const model = review && !item.model_changed && status?.model;
-  return JSON.stringify([item.client, item.since, review, model && model.id]);
+  return JSON.stringify([item.client, item.since, review, item.legacy_mode, model && model.id]);
 }
 
 function retentionNotice(en: boolean) {
   return en
-    ? "With local embedding matching, Smart and Deep keep up to 128 behavior summaries per client on this device for up to 30 days. They contain no original messages. Turning off the source clears them. This does not extend access to chat history."
-    : "同时使用本机向量匹配和智能或深度模式时，每个客户端在本机最多保留 128 条行为摘要，最长 30 天。摘要不含对话原文，关闭该来源即清除。不会扩大历史记录的读取范围。";
+    ? "With local embeddings, legacy modes keep up to 128 behavior summaries per client on this device for up to 30 days. They exclude original messages. Disabling the source clears them."
+    : "旧模式启用本机向量匹配时，每个客户端在本机最多保留 128 条行为摘要，最长 30 天。摘要不含对话原文，关闭该来源即清除。";
 }
 
 function ModePicker({ client, item, en, status, operation, apply, onConfirmChange }: {
@@ -46,37 +46,50 @@ function ModePicker({ client, item, en, status, operation, apply, onConfirmChang
   }, [grant, available, model?.id, item.since]);
   const mode = item.mode ?? "local";
   const saving = operation?.action === "set_mode" && operation.client === client;
-  const labels = { local: tr("仅本机", "Local"), hybrid: tr("智能", "Smart"), deep: tr("深度", "Deep") };
+  const labels = { local: tr("仅本机", "Local"), light: tr("轻量", "Light"), hybrid: tr("智能", "Smart"), deep: tr("严谨", "Strict") };
+  const hints = {
+    local: tr("本机提取和匹配，不调用大模型", "Extract and match on device without an LLM"),
+    light: tr("模型归纳，本机匹配", "Model extraction, local matching"),
+    hybrid: tr("模型归纳，仅在匹配不确定时复核", "Model extraction, review uncertain matches"),
+    deep: tr("模型归纳，本机命中后逐次复核", "Model extraction, review every local match"),
+  };
+  const legacyLabel = mode === "deep" ? tr("深度", "Deep") : labels.hybrid;
   const name = names[client];
   const canReview = available && !!model && !!item.since;
   const since = grant && new Date(grant.since).toLocaleString(en ? "en" : "zh-CN");
   const scope = tr(`${since} 以来的已授权记录和后续新消息`, `authorized chats since ${since} and future messages`);
-  const selection = confirm === "deep"
-    ? tr("深度模式会检查更多符合条件的片段，用量可能更高。", "Deep reviews more eligible excerpts and can cost more.")
-    : tr("智能模式先在本机筛选可能包含偏好的片段，再分批发送。", "Smart looks for signs of preferences on this device and sends matching excerpts in batches.");
+  const selection = confirm === "light"
+    ? tr("只在归纳时调用模型，匹配偏好时不发送当前问题。", "Matching stays local. Current questions are not sent for review.")
+    : tr(
+      `${confirm === "deep" ? "本机命中时" : "匹配不确定时"}，还会发送你在 Savalet 或连接本服务的客户端提出的当前问题（经筛选），以及来自 ${name} 的至多 3 条已确认偏好，供模型复核。独立 stdio 只在本机匹配。`,
+      `${confirm === "deep" ? "For every local match" : "For uncertain matches"}, the model also receives your screened question from Savalet or a connected client and up to 3 approved preferences from ${name} for review. Standalone stdio matches locally.`);
   async function save(action: SetMode) {
     setGrant(undefined);
     setResult(undefined);
     const next = await apply(action);
     const value = next?.clients.find(source => source.client === client);
     const saved = !!value?.enabled && (value.mode ?? "local") === action.mode &&
-      (action.mode === "local" || (!value.model_changed && next?.model?.id === action.model_id));
+      (action.mode === "local" || (!value.model_changed && !value.legacy_mode && next?.model?.id === action.model_id));
     setResult({ mode: action.mode, state: saved ? "saved" : "failed" });
   }
   function choose(target: LearningMode) {
     if (target === "local") void save({ action: "set_mode", client, mode: target });
-    else if (model && item.since) setGrant({ action: "set_mode", client, mode: target, model_id: model.id, since: item.since });
+    else if (model && item.since) setGrant({ action: "set_mode", client, mode: target, model_id: model.id, since: item.since, review_version: 2 });
   }
   const error = item.model_error;
   return <div className="agent-learning-policy">
     <div className="agent-learning-picker" role="group" aria-label={tr(`${name} 学习模式`, `${name} learning mode`)}>
-      {(["local", "hybrid", "deep"] as const).map(target => <button key={target} type="button"
-        aria-pressed={mode === target} disabled={!!operation || (target !== "local" && !canReview)}
-        onClick={() => { if (target !== mode || item.model_changed) choose(target); }}>{labels[target]}</button>)}
+      {(["local", "light", "hybrid", "deep"] as const).map(target => <button key={target} type="button"
+        title={hints[target]} aria-pressed={!item.legacy_mode && !item.model_changed && mode === target} disabled={!!operation || (target !== "local" && !canReview)}
+        onClick={() => { if (target !== mode || item.model_changed || item.legacy_mode) choose(target); }}>{labels[target]}</button>)}
     </div>
+    {!item.model_changed && (item.legacy_mode
+      ? <small>{tr(`原「${legacyLabel}」仅归纳历史，不复核问题。选择新模式后需确认。`,
+        `Legacy ${legacyLabel} only analyzes history. Confirm a new mode to review queries.`)}</small>
+      : <small>{hints[mode]}</small>)}
     <div role="status">
       {saving ? tr("保存中…", "Saving…")
-        : result?.state === "saved" ? result.mode === mode && !item.model_changed && tr("已保存", "Saved")
+        : result?.state === "saved" ? result.mode === mode && !item.model_changed && !item.legacy_mode && tr("已保存", "Saved")
         : result && <span className="agent-learning-alert">
           {result.state === "changed" ? tr("授权范围或模型已变动，确认已取消。", "Scope or model changed. Confirmation canceled. ")
             : tr("模式保存失败。", "Couldn’t save mode. ")}
@@ -104,8 +117,8 @@ function ModePicker({ client, item, en, status, operation, apply, onConfirmChang
     {grant && confirm && model && available && grant.model_id === model.id && grant.since === item.since && <ConfirmAction destructive={false}
       title={tr(`允许 ${name} 使用${labels[confirm]}模式？`, `Enable ${labels[confirm]} for ${name}?`)}
       explanation={tr(
-        `${selection}范围包括${scope}。Savalet 会自动将脱敏后的用户发言和必要的相邻上下文发送给归纳模型 ${model.label}（${model.host}）。片段仍可能含私人信息。服务可能在远程运行并按用量计费。切回仅本机或关闭此来源可停止后续发送。`,
-        `${selection} For ${scope}, Savalet will automatically send sanitized user messages and necessary adjacent context to ${model.label} at ${model.host}. Excerpts may still contain private information. The provider may be remote and charge for usage. Choose Local or disable this source to stop sending.`) + " " + retentionNotice(en)}
+        `${name} 的${scope}中，经筛选的用户发言会自动发送给 ${model.label}（${model.host}）归纳。${selection}本机保留去重标识。内容可能含私人信息，远程服务可能按量计费。切回仅本机或关闭来源可停止后续发送。`,
+        `For ${scope} in ${name}, Savalet automatically sends screened user excerpts to ${model.label} at ${model.host} for extraction. ${selection} Deduplication IDs stay local. Content may include private data. A remote provider may charge for usage. Choose Local or disable this source to stop sending.`)}
       cancel={tr("取消", "Cancel")} confirm={tr("允许并开启", "Allow and enable")}
       onCancel={() => setGrant(undefined)} onConfirm={() => void save(grant)} />}
   </div>;
@@ -285,13 +298,13 @@ export function AgentLearning({ en, launch, onReviewSuggestions }: {
     </div>
     <p className="learning-scope">
       {hooks ? (en ? "Add the hook to your client after enabling it. New prompts stay local." : "开启后需在客户端配置 Hook。只在本机处理新消息。")
-        : (en ? "Local by default. Smart and Deep send excerpts to a model with per-client approval."
-          : "默认仅本机。智能、深度模式须逐个授权，才会将片段发送给模型。")}
+        : (en ? "Local by default. Approve model use separately for each client."
+          : "默认仅本机。使用模型需逐个客户端确认。")}
       <SettingHelp label={en ? "About learning permissions" : "学习权限说明"}>{hooks
         ? (en ? "Turn off learning here and remove the hook in your client to stop the program from launching."
           : "在这里关闭开关可停止学习。移除客户端的 Hook 可避免继续启动程序。")
-        : (en ? "Only approved logs are watched. Replies help confirm your choices. Long or unsupported logs may be skipped. Smart filters on device. Deep sends more excerpts."
-          : "只跟踪已授权的记录，用上一条回复核对你的选择。过长或不支持的记录可能跳过。智能模式先在本机筛选，深度模式发送更多片段。") + " " + retentionNotice(en)}</SettingHelp>
+        : (en ? "Only approved logs are watched. Replies help confirm your choices. Long or unsupported logs may be skipped. Light uses a model to extract preferences. Smart also reviews uncertain matches. Strict reviews each local match. Standalone stdio always matches locally."
+          : "只跟踪已授权的记录，用上一条回复核对你的选择。过长或不支持的记录可能跳过。轻量用模型归纳偏好。智能还会复核不确定的匹配，严谨每次在本机命中后都复核。独立 stdio 只在本机匹配。") + " " + retentionNotice(en)}</SettingHelp>
     </p>
     {status && !status.available && <p className="agent-learning-alert">{en ? "Enable automatic profile suggestions under Security first." : "请先在「安全与权限」中开启「自动归纳用户画像建议」。"}</p>}
     {!hooks && status?.available && <div className="agent-learning-history">
@@ -319,8 +332,8 @@ export function AgentLearning({ en, launch, onReviewSuggestions }: {
             : status.model.route === "preference" ? (en ? "Uses the preference model in Models & RAG." : "使用「模型与 RAG」中单独指定的偏好归纳模型。")
             : (en ? "Uses the configured fallback model." : "使用服务配置中的备用模型。")}
             {!modelEnabled && (en ? " All sources are local. No messages are sent." : "当前均为仅本机，未向模型发送消息。")}</small></>
-        : (en ? "Local only. Check preference review and chat routing in Models & RAG to use Smart or Deep."
-          : "当前仅本机分析。请在「模型与 RAG」中检查偏好归纳和对话模型，再选择智能或深度模式。")}</p>}
+        : (en ? "Local only. Check preference review and chat routing in Models & RAG to enable model modes."
+          : "当前仅本机分析。请在「模型与 RAG」中检查偏好归纳和对话模型，再选择使用模型的模式。")}</p>}
       {status?.usage && (!!status.usage.requests || modelEnabled) && <ModelUsage usage={status.usage} en={en} />}
     </div>}
     <div className="agent-learning-clients">
@@ -329,11 +342,13 @@ export function AgentLearning({ en, launch, onReviewSuggestions }: {
         const review = item.mode && item.mode !== "local" ? item.mode : undefined;
         const sends = review && !item.model_changed && status?.model;
         const blocked = !!review && !sends;
-        const readScope = sends ? { mode: review, model_id: sends.id } : {};
+        const readScope = sends ? {
+          mode: review, model_id: sends.id, ...(!item.legacy_mode && { review_version: 2 as const }),
+        } : {};
         const readKey = backfillKey(item, status);
         const extra = sends && <small className="agent-learning-alert">{en
-          ? `This mode may send additional sanitized excerpts to ${sends.label} at ${sends.host}. Charges may apply.`
-          : `当前模式可能将新增的脱敏片段发送给 ${sends.label}（${sends.host}），可能产生费用。`}</small>;
+          ? `This mode may send additional screened excerpts to ${sends.label} at ${sends.host}. Charges may apply.`
+          : `当前模式可能将新增的筛选片段发送给 ${sends.label}（${sends.host}），可能产生费用。`}</small>;
         return <div className="agent-learning-client" key={client}>
           <div>{names[client]}
             {item.directories?.map(folder => <small className="agent-history-folder" key={folder} dir="auto">{folder}</small>)}

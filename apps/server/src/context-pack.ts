@@ -247,7 +247,7 @@ async function compileProfileMarkdown(
   // One owner-scoped snapshot keeps each workspace's same-key preferences
   // separate. Export formatting drops statistics, expired interests and duplicates.
   const entries = profileUser
-    ? await profileUser.listEntries(ctx, includeDrafts ? {} : { status: "active" }).catch(() => {
+    ? await profileUser.listEntries(ctx, includeDrafts ? { for_brief: true } : { status: "active" }).catch(() => {
       throw new ContextPackError("PROFILE_UNAVAILABLE", "无法读取当前画像，请稍后重试。", 503);
     })
     : [];

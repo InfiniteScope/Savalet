@@ -5,6 +5,8 @@ import type { WithdrawalVeto } from "./preference-withdrawal.ts";
 import { chatDigest, digest, draftEvidence, routineEvidence } from "./history-evidence.ts";
 import { activityFrame, currentConversations } from "./preference-frame.ts";
 import { activityChoices } from "./activity-choices.ts";
+import { bindHistoryChoice, historyLifecycle } from "./history-lifecycle.ts";
+export { bindHistoryChoice };
 
 /** Opaque device-local receipts. Do not include them in the profile,
  * prompts, portable snapshots, audit records or learning status. */
@@ -98,10 +100,11 @@ function covered(fields: string[], peers: Field[]) {
 // conversation. For an excluded chat only the reader can attest to an
 // original turn followed by an explicit refusal of the whole conversation.
 export function prepareHistoryDrafts(client: HistorySource, sessions: readonly ConversationProfileSource[],
-    issued: readonly DraftReceipt[], authorize: (scope: string) => boolean,
+    issued: readonly DraftReceipt[], authorize: (scope: string, action?: "withdraw_local_suggestion" | "local_suggestion") => boolean,
     refusedTurns: ReadonlySet<string> = new Set()) {
   if (!isHistorySource(client)) throw Error("Invalid history source");
   const source = "agent:" + client;
+  const lifecycle = historyLifecycle(source, sessions, authorize);
   const tracked = new Set(issued.map(r => r.chat));
   const originalTurns = new Set(issued.map(r => r.turn));
   const events = new Map<string, WithdrawalVeto[]>();
@@ -139,7 +142,16 @@ export function prepareHistoryDrafts(client: HistorySource, sessions: readonly C
   const created: DraftReceipt[] = [];
   const batch = Object.freeze({
     source, reconsider, withdrawn,
+    lifecycle, hasLifecycleEvents: lifecycle.hasEvents, hasHistoryChoice: lifecycle.bound,
     track(input: UpsertProfileInput, item: object, id: string) {
+      // The local, no-model extractor also creates explicitly grounded
+      // multi-field decisions. Reuse its literal clauses, not its key alone.
+      if (/^routine_choice_[a-f0-9]{16}$/.test(input.key ?? "") && draftEvidence(item)) {
+        const { activity, field, method } = statement(input);
+        if (activity && field) bindHistoryChoice(item, { topic: activity, field,
+          value: valueOf(method, field).replace(/[。.!！]+$/u, "") }, item);
+      }
+      lifecycle.track(input, item);
       const witnesses = routineEvidence(item);
       if (witnesses && isHistoryRoutine(input)) {
         routines.set(input, witnesses.map(w => ({ ...w, id, routine: true })));
@@ -160,7 +172,8 @@ export function prepareHistoryDrafts(client: HistorySource, sessions: readonly C
         for (const witness of witnesses) created.push({ ...witness, state, at });
         return;
       }
-      const receipt = add.get(input);
+      const local = lifecycle.proof(input);
+      const receipt = add.get(input) ?? (local && { ...local, id: digest([input.scope, input.key, input.value]) });
       if (receipt) {
         const state = stamp(entry);
         created.push({ ...receipt, state });

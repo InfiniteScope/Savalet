@@ -105,6 +105,7 @@ export class ContextBriefError extends Error {
 export interface ContextBriefOptions {
   retrieval?: RetrievalPreferences | undefined;
   profile_embedding?: SqliteEmbeddingEndpoint | null | undefined;
+  preferenceReview?: import("@savalet/profile-user").PreferenceReviewer;
   ipc: SavaletdClient;
   /** 服务端配置的允许作用域；调用方不能扩大。 */
   allowed_scopes: readonly string[];
@@ -456,6 +457,8 @@ export async function loadProfileMarkdown(
       (scopeFilter.includes(scope) || scope === matched) && policyFor(options, ctx, "profile.user.read", { scope }).allowed);
     const task = {
       user_id: ctx.viewer.user_id, query, scopes, domain, now: Date.parse(ctx.received_at),
+      preferenceReview: options.preferenceReview, signal,
+      activeChoices: () => options.profile_user!.listEntries(ctx, { scope: "global", status: "active" }),
       workspaceScope: workspaceId ? workspace : undefined,
       matchedScenarioLabel: matched ? exported.scenario_labels?.[matched] : undefined,
       explicitDomain: !!raw && domain !== "global",

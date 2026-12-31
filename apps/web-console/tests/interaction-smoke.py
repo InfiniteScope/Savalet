@@ -326,7 +326,8 @@ def check_learning_modes(page, origin, t, restarted):
     panel = page.locator(".agent-learning")
     card = panel.locator(".agent-learning-client").filter(has_text="OpenCode")
     picker = card.locator(".agent-learning-picker")
-    local, smart, deep = [picker.locator("button").nth(i) for i in range(3)]
+    expect(picker.locator("button")).to_have_count(4)
+    local, light, smart, deep = [picker.locator("button").nth(i) for i in range(4)]
     dialog = page.locator("dialog.sv-removal[open]")
     submit = dialog.locator("button").last
     state = card.locator(".agent-learning-policy [role=status]")
@@ -381,10 +382,19 @@ def check_learning_modes(page, origin, t, restarted):
     page.set_viewport_size({"width": 730, "height": 740})
     assert picker.evaluate("(e) => e.scrollWidth <= e.clientWidth")
     smart.press("Enter")
-    for detail in ("OpenCode", "test-model", "test.local", t("脱敏", "sanitized"), t("计费", "charge")):
+    for detail in ("OpenCode", "test-model", "test.local", t("经筛选", "screened"), t("计费", "charge"),
+                   t("至多 3 条已确认偏好", "up to 3 approved preferences"), "stdio"):
         expect(dialog).to_contain_text(detail)
     page.keyboard.press("Escape")
     expect(smart).to_be_focused()
+    selected(local, "local")
+
+    light.click()
+    expect(dialog).to_contain_text(t("不发送当前问题", "Current questions are not sent"))
+    submit.click()
+    selected(light, "light")
+    assert not source(read()).get("legacy_mode")
+    local.click()
     selected(local, "local")
 
     # Delay a failed write. No second change can slip past the prompt or the pending save.
@@ -405,7 +415,7 @@ def check_learning_modes(page, origin, t, restarted):
     failed = pending.pop()
     before = read()
     assert failed.request.post_data_json == dict(action="set_mode", client="opencode", mode="hybrid",
-                                                 model_id=before["model"]["id"], since=source(before)["since"])
+                                                 model_id=before["model"]["id"], since=source(before)["since"], review_version=2)
     failed.fulfill(status=500, json={"error": "TEST_MODE_SAVE_FAILURE"})
     selected(local, "local")
     state.get_by_role("button", name=t("重试", "Retry")).click()
@@ -418,7 +428,7 @@ def check_learning_modes(page, origin, t, restarted):
     selected(smart, "hybrid")
 
     deep.click()
-    expect(dialog).to_contain_text(t("更多", "more eligible"))
+    expect(dialog).to_contain_text(t("本机命中时", "For every local match"))
     dialog.locator("button").first.click()
     selected(smart, "hybrid")
     page.set_viewport_size({"width": 1390, "height": 948})
@@ -458,7 +468,15 @@ def check_learning_modes(page, origin, t, restarted):
         panel.locator(".agent-learning-modes button").first.click()
 
     page.route(url, simulate)
-    source(fixture).update(model_changed=True)
+    source(fixture).update(legacy_mode=True)
+    refresh()
+    expect(card).to_contain_text(t("仅归纳历史", "only analyzes history"))
+    expect(picker.locator("button[aria-pressed=true]")).to_have_count(0)
+    deep.click()
+    expect(dialog).to_contain_text("stdio")
+    page.keyboard.press("Escape")
+    assert not expansions
+    source(fixture).update(model_changed=True, legacy_mode=False)
     fixture["model"] = dict(id="other-model", label="other", host="changed.local", route="default")
     refresh()
     expect(panel.locator(".agent-learning-model")).to_contain_text(t("跟随对话中的默认模型", "default chat model"))
@@ -495,8 +513,8 @@ def check_learning_modes(page, origin, t, restarted):
     codex.locator(".agent-history-confirm button").last.click()
     expect(extra).to_be_enabled()
     assert expansions == [
-        dict(action="deep_read_codex", mode="hybrid", model_id="replacement"),
-        dict(action="backfill", client="codex", mode="hybrid", model_id="replacement"),
+        dict(action="deep_read_codex", mode="hybrid", model_id="replacement", review_version=2),
+        dict(action="backfill", client="codex", mode="hybrid", model_id="replacement", review_version=2),
     ]
     extra.click()
     source(fixture, "codex").update(model_changed=True)
@@ -511,6 +529,7 @@ def check_learning_modes(page, origin, t, restarted):
     fixture.pop("model")
     source(fixture, "codex").update(model_changed=False)
     refresh()
+    expect(light).to_be_disabled()
     expect(smart).to_be_disabled()
     expect(deep).to_be_disabled()
     expect(local).to_be_enabled()
@@ -642,6 +661,8 @@ def check(browser, lang, theme, home, restarted):
         page.locator('button[title="' + t("发现", "Discover") + '"]').first.click()
         form = page.locator(".discover-form")
         if not restarted:
+            # New profiles start with no subscriptions. Exercise both controls without fetching feeds.
+            form.get_by_role("button", name=t("全选", "All"), exact=True).click()
             form.get_by_role("button", name=t("清空", "Clear"), exact=True).click()
             entry = form.locator(".discover-add input")
             entry.fill("camera,nature")

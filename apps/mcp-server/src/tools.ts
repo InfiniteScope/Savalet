@@ -587,6 +587,7 @@ function createExecutor(
         {
           retrieval: options.retrieval,
           get profile_embedding() { return options.profile_embedding; },
+          preferenceReview: options.preferenceReview,
           ipc: options.ipc,
           allowed_scopes: allowedScopes,
           role,

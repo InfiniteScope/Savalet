@@ -119,15 +119,17 @@ export function guideTopics({ language, local, desktop }: GuideEnvironment): Gui
           "Choose Read-only preferences, Library & tools or Preference suggestions. Preview the changes and confirm."),
         t("展开「从本机 Agent 对话学习偏好」，逐个开启客户端。默认只整理新消息。「近 7 天」会自动保存，只影响之后开启的客户端。已开启的可单独选「补读近 7 天」。若 Codex 只读到部分记录，可展开「检查长对话」。点「查看待审建议」核对结果。",
           "Enable learning for each client. By default, only new messages are processed. The 7-day default autosaves and applies to future grants. For an existing client, choose Read the last 7 days. For partial Codex results, open Check longer conversations. Select Review suggestions to check drafts."),
-        t("本机记录默认用「仅本机」，不调用模型。「智能」先在本机筛选，「深度」会分析更多片段。优先使用「后台任务」里的「偏好归纳」模型，未指定时随默认或智能路由的「简单问答」模型。两种模式都要逐个客户端授权，模型或地址变动后暂停发送，可能产生费用。切回「仅本机」或关闭来源可停止后续发送。",
-          "Local history defaults to Local, which makes no model calls. Smart selects likely preferences on your device. Deep reviews more excerpts. Review uses the preference model under Background tasks, otherwise the default or smart routing’s simple questions model. Both modes require approval per client. Model or endpoint changes pause sending. Charges may apply. Choose Local or disable the source to stop future sends."),
+        t("本机记录按客户端选模式。默认「仅本机」不调用大模型。「轻量」用模型归纳偏好，在本机匹配。「智能」遇到不确定的匹配时才让模型复核。「严谨」每次在本机命中后都复核。旧授权只归纳历史，重新选模式后才会改变。",
+          "Choose a mode per client. Local, the default, uses no LLM. Light uses a model to extract preferences and matches locally. Smart also reviews uncertain matches. Strict reviews each local match. Legacy grants stay limited to history until you select a new mode."),
+        t("复核时，模型会收到你在 Savalet 或连接本服务的客户端提出的当前问题（经筛选）及该来源至多 3 条已确认偏好。独立 stdio 只在本机匹配。优先使用「后台任务」里的「偏好归纳」模型，未指定时跟随默认或智能路由的「简单问答」模型。服务可能收费。更换模型或地址后暂停发送，切回「仅本机」或关闭来源可停止后续发送。",
+          "Review sends your screened question from Savalet or a connected client and up to 3 approved preferences from that source. Standalone stdio matches locally. Set a preference model under Background tasks or use the default or smart routing’s simple questions model. Charges may apply. Model or endpoint changes pause sending. Choose Local or disable the source to stop future sends."),
         t("重启客户端并新建对话，问「按我的习惯总结上次评审」。检查工具调用是否有 Savalet。远程模型可能收到查询结果。",
           "Restart the client and ask in a new chat, “Summarize the last review in my usual style.” Check for a Savalet tool call. Remote models may receive the results."),
       ] : [
         t("选择「导出简报」，限定范围和任务。", "Open Export brief and choose the scope and task."),
         t("预览内容，去掉无需分享的资料。", "Review the contents and exclude unnecessary material."),
         t("复制或下载简报，交给受信任的客户端。资料变化时重新导出。", "Copy or download it for a trusted client. Export again after changes."),
-      ], tags: "Agent MCP CLI skill OpenCode Codex Claude Code DSH WorkBuddy CodeBuddy Qoder ZCode Marvis Kiro Copilot 简报 扫描 跨端 一键接入 外部 本机记录 智能 深度 history smart deep",
+      ], tags: "Agent MCP CLI skill OpenCode Codex Claude Code DSH WorkBuddy CodeBuddy Qoder ZCode Marvis Kiro Copilot 简报 扫描 跨端 一键接入 外部 本机记录 轻量 智能 严谨 深度 history light smart strict deep",
     },
   ];
 

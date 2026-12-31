@@ -27,7 +27,7 @@ const models = [
 ] as const;
 
 const interop = [
-  ["local", "本机接入", "Local clients", "MCP CLI 本机接入 本机 Agent 一键接入 自动接入 扫描 检测 重扫 重新扫描 自检 诊断 复制接入提示词 本机记录 智能 深度 补读 近 7 天 新消息事件 OpenCode Codex DSH Claude Code Kimi Code WorkBuddy Qoder ZCode CodeBuddy Marvis 马维斯 Copilot Kiro agents preferences scan connect doctor check diagnose local history learning smart deep new prompts"],
+  ["local", "本机接入", "Local clients", "MCP CLI 本机接入 本机 Agent 一键接入 自动接入 扫描 检测 重扫 重新扫描 自检 诊断 复制接入提示词 本机记录 轻量 智能 严谨 深度 补读 近 7 天 新消息事件 OpenCode Codex DSH Claude Code Kimi Code WorkBuddy Qoder ZCode CodeBuddy Marvis 马维斯 Copilot Kiro agents preferences scan connect doctor check diagnose local history learning light smart strict deep new prompts"],
   ["pack", "导出简报", "Export brief", "静态 上下文 镜像 画像 场景 偏好 分区 context pack markdown"],
   ["manual", "手动配置", "Manual setup", "cli skill mcp stdio http 配置 示例 命令"],
   ["mobile", "手机配对", "Pair a phone", "扫码 二维码 配对密钥 移动端 局域网 手机连接 同步 phone mobile Android QR code key pairing"],

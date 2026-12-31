@@ -99,7 +99,7 @@ const server = await createSavaletServer({
     async generate(_prompt, _budget, options) {
       const sawPage = atlas?.pdf_fixture && options?.images?.[0]?.data?.startsWith("iVBOR");
       return {
-        text: sawPage ? "Synthetic page received" : JSON.stringify({ items: [] }),
+        text: sawPage ? "Synthetic page received" : JSON.stringify({ items: [], p: [] }),
         usage: { model_calls: 1, model_tier: "fast", input_tokens: 120, output_tokens: 8, cached_tokens: 0, latency_ms: 1 },
       };
     },

@@ -7,6 +7,7 @@ import { mineScenarios, summarizeScenarioDocuments, type MinedScenario, type Sce
 import { isScenarioLearning, moveSuggestedDrafts, refreshProposals, reviewableScenarios, settleProposals, type ScenarioLearning } from "./scenario-review.ts";
 import type { ConversationProfileSource, ScopedUserProfileExport } from "./index.ts";
 import { isHistoryDraftBatch, isHistoryRoutine, type HistoryDraftBatch } from "./history-drafts.ts";
+import { heldHistoryIds, historyStates, resolveHistoryReviews, type HistoryState } from "./history-lifecycle.ts";
 import { currentCorrections, feedbackId, rememberEdit, reviewFeedback, type ReviewCorrection } from "./review-feedback.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -131,6 +132,7 @@ interface StoreFile {
   entries: UserProfileEntry[];
   rejected_fingerprints: StoredTombstone[];
   review_corrections?: ReviewCorrection[];
+  history_lifecycle?: HistoryState[];
   scenarios: StoredScenario[];
   scenario_learning: ScenarioLearning;
 }
@@ -356,10 +358,11 @@ async function loadStoreFromDisk(storagePath: string, source?: unknown): Promise
   entries: UserProfileEntry[];
   tombstones: StoredTombstone[];
   corrections: ReviewCorrection[];
+  lifecycle: HistoryState[];
   scenarios: StoredScenario[];
   learning: ScenarioLearning;
 }> {
-  const empty = () => ({ entries: [], tombstones: [], corrections: [], scenarios: [], learning: { pending: [], dismissed: [] } });
+  const empty = () => ({ entries: [], tombstones: [], corrections: [], lifecycle: [], scenarios: [], learning: { pending: [], dismissed: [] } });
   try {
     if (source === null) return empty();
     const parsed: unknown = source ?? JSON.parse(await readFile(storagePath, "utf8"));
@@ -391,7 +394,7 @@ async function loadStoreFromDisk(storagePath: string, source?: unknown): Promise
     }
     const learning = parsed.scenario_learning ?? empty().learning;
     if (!isScenarioLearning(learning)) throw new UserProfileError("STORAGE_ERROR", "场景建议数据无效，已保留原文件");
-    return { entries, tombstones, corrections, scenarios, learning };
+    return { entries, tombstones, corrections, lifecycle: historyStates(parsed.history_lifecycle, entries), scenarios, learning };
   } catch (error) {
     if (
       error &&
@@ -412,6 +415,7 @@ async function writeStoreToDisk(
   entries: readonly UserProfileEntry[],
   tombstones: readonly StoredTombstone[],
   corrections: ReviewCorrection[],
+  lifecycle: HistoryState[],
   scenarios: StoredScenario[],
   learning: ScenarioLearning,
 ): Promise<void> {
@@ -422,6 +426,7 @@ async function writeStoreToDisk(
     entries: [...entries],
     rejected_fingerprints: [...tombstones], scenarios, scenario_learning: learning,
     ...(corrections.length && { review_corrections: corrections }),
+    ...(lifecycle.length && { history_lifecycle: lifecycle }),
   };
   const temporary = `${storagePath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
   await writeFile(temporary, `${JSON.stringify(payload, null, 2)}\n`, {
@@ -541,6 +546,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
   let entries: UserProfileEntry[] | null = null;
   let tombstones: StoredTombstone[] = [];
   let corrections: ReviewCorrection[] = [];
+  let lifecycle: HistoryState[] = [];
   let scenarios: StoredScenario[] = [];
   let learning: ScenarioLearning = { pending: [], dismissed: [] };
   // The last authorized catalog summary is enough for the quick post-chat pass.
@@ -573,6 +579,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
           entries = loaded.entries;
           tombstones = loaded.tombstones;
           corrections = loaded.corrections;
+          lifecycle = loaded.lifecycle;
           scenarios = loaded.scenarios;
           learning = loaded.learning;
           loadedStamp = currentStamp;
@@ -620,12 +627,15 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
   }
 
   async function persist(): Promise<void> {
+    if (entries) entries = resolveHistoryReviews(lifecycle, entries);
     corrections = currentCorrections(corrections, entries ?? []);
+    lifecycle = historyStates(lifecycle, entries ?? []);
     if (deps.core) {
       const payload: StoreFile = {
         schema_version: STORE_SCHEMA_VERSION, user_id: entries?.[0]?.user_id ?? "owner",
         entries: entries ?? [], rejected_fingerprints: tombstones, scenarios, scenario_learning: learning,
         ...(corrections.length && { review_corrections: corrections }),
+        ...(lifecycle.length && { history_lifecycle: lifecycle }),
       };
       try {
         revision = (await deps.core.save("profile", revision, payload)).revision;
@@ -634,7 +644,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       }
       return;
     }
-    await writeStoreToDisk(storagePath, entries ?? [], tombstones, corrections, scenarios, learning);
+    await writeStoreToDisk(storagePath, entries ?? [], tombstones, corrections, lifecycle, scenarios, learning);
     loadedStamp = readDiskStamp(storagePath);
   }
 
@@ -772,12 +782,23 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       });
       if (retained.length !== previous.length) entries = retained;
     }
+    // Both reconciliation paths must observe the original state. A
+    // same-chat retirement cannot erase the referent for a correction.
+    const timeline = batch?.lifecycle.start(ctx.viewer.user_id, previous, lifecycle, scope => {
+      assertProfilePolicy(ctx, "profile.user.write", scope);
+      ensureScopeVisible(ctx, scope);
+    });
+    if (timeline?.entries) {
+      const retained = entries !== previous && new Set(entries?.map(e => e.entry_id));
+      entries = retained ? timeline.entries.filter(e => retained.has(e.entry_id)) : timeline.entries;
+    }
     const created: UserProfileEntry[] = [];
     const reviewed = ctx.session_id === "mcp:local-history"
       ? reviewFeedback(previous, corrections, ctx.viewer.user_id) : undefined;
     const custom = scenarios.filter(s => s.user_id === ctx.viewer.user_id).map(s => ({ ...s, custom: true }));
     const overridden = new Set(custom.map(s => s.scope));
-    for (const original of inputs) {
+    for (const original of timeline?.suggestions.length ? [...inputs, ...timeline.suggestions] : inputs) {
+      if (!timeline && ctx.session_id === "mcp:local-history" && /^(?:compact_|device_convention_)/.test(original.key ?? "")) continue;
       if (redactText(original.value) !== original.value || (original.excerpt && redactText(original.excerpt) !== original.excerpt)) continue;
       const statement = original.source_session_id?.startsWith("agent:") ? original.value : original.excerpt || original.value;
       const match = !original.scope?.startsWith("ws:") && !isExplicitGlobalDirective(statement.replace(/^我?平时/, "")) &&
@@ -786,6 +807,9 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       // Don't attach an unrelated draft to it or promote the draft to global.
       if (!match && overridden.has(original.scope)) continue;
       let input = match ? { ...original, scope: match.scope } : original;
+      const choice = timeline?.prepare(original, input);
+      if (timeline && !choice) continue;
+      if (choice) input = choice.input;
       // The owner may already have reviewed the same habit before accepting
       // its scenario. A rescan must respect that choice of scope.
       if (match && entries?.some(e => e.user_id === ctx.viewer.user_id && e.scope !== match.scope &&
@@ -812,7 +836,10 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
         const entry = applyUpsert(ctx, input, true);
         if (entry.status === "draft" && !entry.pinned && (!changedOnly || entries !== before)) {
           created.push(entry);
-          if (batch && !before?.some(e => e.entry_id === entry.entry_id)) batch.inserted(original, entry);
+          if (batch && !before?.some(e => e.entry_id === entry.entry_id)) {
+            choice?.inserted?.(entry);
+            batch.inserted(original, entry);
+          }
         }
       } catch (error) {
         if (!(error instanceof UserProfileError && error.code === "VALIDATION_ERROR")) throw error;
@@ -823,7 +850,9 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       const user = ctx.viewer.user_id;
       learning = refreshProposals(user, learning, scenarioList(user, scenarios, entries ?? previous), mined);
     }
-    if (entries !== previous || !isDeepStrictEqual(beforeLearning, learning)) await persist();
+    const previousStates = lifecycle;
+    if (timeline) lifecycle = timeline.states();
+    if (entries !== previous || !isDeepStrictEqual(beforeLearning, learning) || !isDeepStrictEqual(previousStates, lifecycle)) await persist();
     return created;
   });
 
@@ -1384,7 +1413,9 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
     if (!updated.supersedes_entry_id) return;
     const previous = entries?.find(e => e.entry_id === updated.supersedes_entry_id &&
       e.user_id === updated.user_id && e.scope === updated.scope &&
-      e.category === updated.category && e.status === "active");
+      e.category === updated.category && (e.status === "active" ||
+        e.status === "draft" && heldHistoryIds(lifecycle).has(e.entry_id) &&
+        updated.evidence.source_session_id === e.evidence.source_session_id && updated.key === e.key + "_evolve_history"));
     if (!previous) {
       if (isLesson(updated.key) || updated.evidence.source_session_id.startsWith("agent:")) {
         throw new UserProfileError("INVALID_STATE", "原记录已变更，请重新核对");
@@ -1472,7 +1503,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
         } else {
           delete updated.rejected_at;
           const replaced = prepareReplacement(updated);
-          if (replaced && supersededIds.has(replaced)) {
+          if (replaced && (supersededIds.has(replaced) || idSet.has(replaced))) {
             throw new UserProfileError("INVALID_STATE", "同一偏好有多条更新建议，请分别审核");
           }
           if (replaced) supersededIds.add(replaced);
@@ -1571,7 +1602,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
 
   async function listEntries(
     ctx: RequestContext,
-    filter: { scope?: string; status?: UserProfileStatus } = {},
+    filter: { scope?: string; status?: UserProfileStatus; for_brief?: boolean } = {},
   ): Promise<UserProfileEntry[]> {
     assertProfilePolicy(ctx, "profile.user.read");
     await ensureLoaded();
@@ -1586,6 +1617,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       ? ctx.viewer.visible_scopes
       : [];
 
+    const held = heldHistoryIds(lifecycle);
     return (entries ?? [])
       .filter((entry) => entry.user_id === ctx.viewer.user_id)
       .filter(
@@ -1596,7 +1628,10 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
       )
       .filter((entry) => (scope ? entry.scope === scope : true))
       .filter((entry) => (filter.status ? entry.status === filter.status : true))
-      .map((entry) => ({ ...entry }));
+      .filter((entry) => !filter.for_brief || !held.has(entry.entry_id))
+      .map((entry) => held.has(entry.entry_id)
+        ? { ...entry, evidence: { ...entry.evidence, excerpt: "后续对话中已撤回或更正，暂停使用。重新采纳可恢复。" } }
+        : { ...entry });
   }
 
   async function listTombstones(ctx: RequestContext): Promise<RejectedProfileTombstone[]> {
@@ -1648,6 +1683,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
   ): Promise<ScopedUserProfileExport> {
     assertProfilePolicy(ctx, "profile.user.read");
     const current = await ensureLoaded();
+    const held = heldHistoryIds(lifecycle);
     let requested = Array.isArray(options?.scope_filter) ? options.scope_filter : [];
     const user = ctx.viewer.user_id;
     const query = options?.scenario_query;
@@ -1698,7 +1734,7 @@ function createService(deps: UserProfileServiceDeps): UserProfileService {
     // The local model may have yielded to a concurrent profile edit. Use a
     // consistent snapshot for the selection, entries and their display names.
     for (const entry of current) {
-      if (entry.user_id !== ctx.viewer.user_id || !allowedStatuses.has(entry.status)) continue;
+      if (entry.user_id !== ctx.viewer.user_id || !allowedStatuses.has(entry.status) || held.has(entry.entry_id)) continue;
       if (!allowed.has(entry.scope) && !(includeAllDomains && isDomainScope(entry.scope))) continue;
       const bucket = byScope.get(entry.scope) ?? [];
       bucket.push(entry);

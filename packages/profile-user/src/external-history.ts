@@ -1,3 +1,4 @@
+import { deviceConventions } from "./device-conventions.ts";
 import { condition, former, retractsChoice, temporaryChoice, withdraws } from "./preference-evidence.ts";
 import { currentConversations, lacksAgency } from "./preference-frame.ts";
 import { completeRoutine, fragmentDeclarations, routineStatements, statedRoutines } from "./preference-statements.ts";
@@ -26,6 +27,7 @@ export function externalHistorySuggestions(sessions: readonly ConversationProfil
   const withdrawn: { text: string; time: number }[] = [];
   const qualifiers = new Map<object, string>();
   const current = currentConversations(sessions, undefined, qualifiers);
+  const conventions = local ? deviceConventions(current.sessions) : [];
   const interests = collectInterests(sessions, current, qualifiers, true);
   for (const s of current.sessions) {
     if (s.partition_id) continue;
@@ -164,7 +166,7 @@ export function externalHistorySuggestions(sessions: readonly ConversationProfil
     .map(({ session_ids: _, ...item }) => item);
   const methods = [...recurringMethods(eligible), ...repeatedSequences(eligible, current.vetoes)]
     .filter(item => !byKey.has(item.scope + ":" + item.key.replace(/_method$/, "")));
-  return [...interests.drafts, ...scoped, ...habits, ...methods, ...byKey.values()].filter(item => {
+  return [...conventions, ...interests.drafts, ...scoped, ...habits, ...methods, ...byKey.values()].filter(item => {
     if (item.scope !== "global" && !/^domain:[a-z0-9_-]{2,40}$/.test(item.scope)) return false;
     if (productRequirement(item.value)) return false;
     if (!withdrawn.length) return true;

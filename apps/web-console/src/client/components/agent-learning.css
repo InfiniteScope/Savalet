@@ -52,9 +52,10 @@
 .agent-learning-usage summary { padding: 4px 0; }
 .agent-learning-client > :is(.agent-learning-policy, .agent-learning-read) { margin: 0; grid-column: 1 / -1; font-size: 12px; font-weight: 450; }
 .agent-learning-read > small:first-child { margin-top: 0; }
-.agent-learning-picker { display: flex; padding: 3px; gap: 2px; border-radius: 8px; background: var(--bg-surface-soft); }
+.agent-learning-picker { display: flex; flex-wrap: wrap; padding: 3px; gap: 2px; border-radius: 8px; background: var(--bg-surface-soft); }
 .agent-learning-picker button {
-  flex: 1;
+  flex: 1 0 4em;
+  white-space: nowrap;
   padding: 5px 2px;
   cursor: pointer;
   font: inherit;

@@ -8,7 +8,7 @@ import { learningClients as clients, historySources, type HistorySource, isHisto
 import { evaluatePolicy, type AuditTrail } from "@savalet/policy-core";
 import {
   behaviorDecision, behaviorProof, externalHistorySuggestions, historyDigest, historyWindow, prepareHistoryDrafts,
-  reviewHistory, type ReviewMemory,
+  reviewHistory, type ReviewMemory, type ReviewStats,
   type ConversationProfileSource, type UpsertProfileInput, type UserProfileService,
 } from "@savalet/profile-user";
 import { historyLocation } from "./agent-history-locations.mjs";
@@ -21,7 +21,18 @@ export const localSuggestions = externalHistorySuggestions;
 type Timer = ReturnType<typeof setTimeout>;
 type Changes = Map<Client, string[][] | undefined>;
 const week = 7 * 86400000;
-type Review = { mode: "hybrid" | "deep"; model_id: string; epoch: string };
+type Review = {
+  mode: "light" | "hybrid" | "deep"; model_id: string; epoch: string; review_version?: 2;
+  // Compact modes share extraction, not permission to review new questions.
+  extraction_epoch?: string;
+};
+const extractionEpoch = (review: Review) => review.extraction_epoch ?? review.epoch;
+// No version means the old, narrower history-only grant. Unknown versions
+// must never acquire a new meaning during migration or downgrade.
+function reviewMode(mode: unknown, version: unknown): mode is Review["mode"] {
+  if (version === 2) return mode === "light" || mode === "hybrid" || mode === "deep";
+  return version === undefined && (mode === "hybrid" || mode === "deep");
+}
 type Consent = { location_id?: string; source_epoch?: string; since: number; handled: string[]; review?: Review };
 type Model = {
   route?: "simple" | "default" | "config" | "preference"; id: string; host: string; label: string; gateway: LlmGateway;
@@ -58,14 +69,15 @@ export function createAgentLearning(options: Options) {
   const deadlines = new WeakMap<Timer, number>();
   const ready = new Set<Client>();
   let controller: AbortController | undefined;
+  const queryReviews = new Map<AbortController, { client: Client; modelId: string }>();
   function target() {
     try { return options.enabled() && !stopped ? options.model?.() : undefined; }
     catch { return undefined; }
   }
-  function sameMode(client: Client, mode: unknown, modelId: unknown) {
+  function sameMode(client: Client, mode: unknown, modelId: unknown, reviewVersion: unknown) {
     const review = consent.get(client)?.review;
-    return !review ? mode === undefined && modelId === undefined :
-      mode === review.mode && modelId === review.model_id && modelId === target()?.id;
+    return !review ? mode === undefined && modelId === undefined && reviewVersion === undefined :
+      mode === review.mode && reviewVersion === review.review_version && modelId === review.model_id && modelId === target()?.id;
   }
   // This default never grants access. Keep it separate so changing it cannot
   // rewrite another workbench's grants, scan cursors or prompt hook permissions.
@@ -101,7 +113,7 @@ export function createAgentLearning(options: Options) {
       const viewer = options.context().viewer;
       if (viewer.role !== "owner") return;
       return historyDigest(JSON.stringify([client, viewer.user_id, state.location_id, state.source_epoch,
-        state.review.epoch, model.id, endpoint.url, endpoint.model, endpoint.dimensions,
+        extractionEpoch(state.review), model.id, endpoint.url, endpoint.model, endpoint.dimensions,
         ...(endpoint.weights_revision ? [endpoint.weights_revision] : [])]));
     } catch { return; }
   }
@@ -123,10 +135,14 @@ export function createAgentLearning(options: Options) {
   // Settings changes can happen while a worker is idle or a result is
   // waiting to acquire the profile lock. Invalidate both cases immediately.
   function settingsChanged() {
+    if (queryReviews.size) {
+      const id = target()?.id;
+      for (const [request, grant] of queryReviews) if (grant.modelId !== id) request.abort();
+    }
     if (!authorized()) return;
     recheckBinding?.();
     for (const [client, state] of consent) if (state.review) {
-      try { store.load(client, state.review.epoch, binding(client, state)); }
+      try { store.load(client, extractionEpoch(state.review), binding(client, state)); }
       catch { /* rechecked on the next read, even when the transcript is unchanged */ }
     }
   }
@@ -163,11 +179,21 @@ export function createAgentLearning(options: Options) {
             if (typeof item.location_id !== "string" || !/^[a-f0-9]{64}$/.test(item.location_id)) continue;
             grant.location_id = item.location_id;
           }
-          const r = item.review;
-          if (r && isHistorySource(client) && (r.mode === "hybrid" || r.mode === "deep") &&
+          // Never combine conflicting grants, or treat a stripped version as
+          // legacy approval for sharing the old, wider assistant context.
+          const r = item.review_v2 !== undefined
+            ? (item.review === undefined && item.review_v2?.review_version === 2 && item.review_v2)
+            : (item.review?.review_version === undefined && item.review);
+          if (r && isHistorySource(client) && reviewMode(r.mode, r.review_version) &&
               typeof r.model_id === "string" && /^[0-9a-f]{64}$/.test(r.model_id) &&
               typeof r.epoch === "string" && /^[0-9a-f-]{36}$/.test(r.epoch)) {
             grant.review = { mode: r.mode, model_id: r.model_id, epoch: r.epoch };
+            if (r.review_version === 2) {
+              grant.review.review_version = 2;
+              if (typeof r.extraction_epoch === "string" && /^[0-9a-f-]{36}$/.test(r.extraction_epoch)) {
+                grant.review.extraction_epoch = r.extraction_epoch;
+              }
+            }
           }
           grants.set(client, grant);
         }
@@ -178,15 +204,22 @@ export function createAgentLearning(options: Options) {
   if (options.enabled()) for (const [client, grant] of loadGrants() ?? []) consent.set(client, grant);
   function save() {
     mkdirSync(options.dataDir, { recursive: true });
-    writeAtomic(file, JSON.stringify(Object.fromEntries(consent)));
+    // An older installation only knows "review". On downgrade it must fall
+    // back to local processing instead of sending a different set of messages.
+    const grants = Object.fromEntries(Array.from(consent, ([client, grant]) => {
+      const { review, ...local } = grant;
+      return [client, review?.review_version === 2 ? { ...local, review_v2: review } : grant];
+    }));
+    writeAtomic(file, JSON.stringify(grants));
   }
   function releaseWorker() {
     clearTimeout(idle);
     if (worker) void worker.terminate();
     worker = undefined;
   }
-  function cancel() {
+  function cancel(changed?: readonly Client[]) {
     version++;
+    for (const [request, grant] of queryReviews) if (!changed || changed.includes(grant.client)) request.abort();
     controller?.abort();
     for (const [client, handle] of flush) {
       clearTimeout(handle);
@@ -217,7 +250,7 @@ export function createAgentLearning(options: Options) {
       for (const [client, grant] of disk ?? []) consent.get(client)!.handled = grant.handled;
       return disk ? "current" : "unavailable";
     }
-    cancel();
+    cancel(changed);
     consent.clear();
     for (const client of changed) {
       fingerprints.delete(client);
@@ -343,7 +376,7 @@ export function createAgentLearning(options: Options) {
       const review = state.review;
       const scope = review ? binding(client, state, data) : undefined;
       if (review && (data?.unchanged || !data?.sessions || !data.fingerprint)) {
-        try { store.load(client, review.epoch, scope); }
+        try { store.load(client, extractionEpoch(review), scope); }
         catch { /* never use unreadable state */ }
       }
       if (data?.unchanged) {
@@ -379,18 +412,19 @@ export function createAgentLearning(options: Options) {
         if (review) {
           // Removal does not require a working model. Apply it before
           // coalescing the next batch, including a scan with no new text.
-          const window = historyWindow(data.sessions, review.mode, undefined, scope ? row => !!behaviorDecision(row) : undefined);
+          const windowMode = review.review_version === 2 || review.mode === "deep" ? "deep" : "hybrid";
+          const window = historyWindow(data.sessions, windowMode, undefined, scope ? row => !!behaviorDecision(row) : undefined);
           const blocked = new Set(data.invalidated);
           if (scope) {
             for (const chat of window.invalidated) scope.revoked.add(chat);
             for (const row of [...window.rows, ...window.localOnly]) scope.proofs.get(row.session)?.add(behaviorProof(row.sample.user));
           }
-          const cached = store.load(client, review.epoch, scope);
+          const cached = store.load(client, extractionEpoch(review), scope);
           if ((blocked.size || window.invalidated.length) && valid() && authorized()) {
             const observations = cached.observations.filter(row => !blocked.has(row.chat) && window.retains(row));
             if (observations.length < cached.observations.length) {
               cached.observations = observations;
-              store.save(client, review.epoch, cached, scope);
+              store.save(client, extractionEpoch(review), cached, scope);
             }
           }
           if (manual || ready.has(client)) {
@@ -423,7 +457,8 @@ export function createAgentLearning(options: Options) {
             let reviewed = false;
             try {
               const result = await reviewHistory(data.sessions, {
-                mode: review.mode, model: model.gateway, signal: request.signal, authorized: canSend,
+                mode: windowMode, ...(review.review_version === 2 && { preferenceMode: review.mode }),
+                model: model.gateway, signal: request.signal, authorized: canSend,
                 // Recheck the client grant, route and current vector setting at each stage.
                 ...(scope && { behaviorEmbedding: () => authorizedTarget()?.behaviorEmbedding?.() }),
                 // Complete this one-off long-read snapshot in place. Reopening
@@ -432,7 +467,7 @@ export function createAgentLearning(options: Options) {
                 memory: cached, now, onUsage: stats => store.add(stats),
               });
               recheckBinding();
-              if (invalidated && valid() && authorized()) store.load(client, review.epoch);
+              if (invalidated && valid() && authorized()) store.load(client, extractionEpoch(review));
               if (!canSend() || request.signal.aborted) return;
               memory = result.memory;
               check.pending_messages = result.pending;
@@ -469,17 +504,17 @@ export function createAgentLearning(options: Options) {
         const proofs = new Set(data.refusedTurns);
         const pending = new Set(data.pendingTurns);
         const refusedTurns = new Set(receipts.filter(r => r.generation && blocked.has(r.chat) && proofs.has(r.turn)).map(r => r.turn));
-        const updates = prepareHistoryDrafts(client, data.sessions, receipts, scope => {
+        const updates = prepareHistoryDrafts(client, data.sessions, receipts, (scope, action = "withdraw_local_suggestion") => {
           const decision = evaluatePolicy(ctx, "profile.user.write", { scope });
-          options.audit.record(ctx, "profile.user.write", { action: "withdraw_local_suggestion", mode: client, scope }, decision);
+          options.audit.record(ctx, "profile.user.write", { action, mode: client, scope }, decision);
           return decision.allowed;
         }, refusedTurns);
         // Bound the window before deduplication. Even a huge backlog must
         // settle after one pass, not cycle through old or blocked entries.
         const changes = candidates.map(item => ({
           item, id: createHash("sha256").update(JSON.stringify([item.scope, item.key, item.value])).digest("hex"),
-        })).filter(entry => !known.has(entry.id) || updates.reconsider.has(entry.id));
-        if (changes.length || updates.reconsider.size) {
+        })).filter(entry => !known.has(entry.id) || updates.reconsider.has(entry.id) || updates.hasHistoryChoice(entry.item));
+        if (changes.length || updates.reconsider.size || updates.hasLifecycleEvents) {
           const inputs: UpsertProfileInput[] = [];
           const attempted: string[] = [];
           for (const { item, id } of changes) {
@@ -515,7 +550,7 @@ export function createAgentLearning(options: Options) {
             sameGeneration(r) && (!blocked.has(r.chat) || r.generation && pending.has(r.turn)))));
         }
         if (memory && review && canCommit()) {
-          store.save(client, review.epoch, memory, scope);
+          store.save(client, extractionEpoch(review), memory, scope);
           if (memory.pendingBehavior?.length) retryVectors.add(client);
           else retryVectors.delete(client);
           if (check.created) store.add(undefined, check.created);
@@ -572,7 +607,7 @@ export function createAgentLearning(options: Options) {
   function start() {
     if (stopped) return;
     for (const [client, state] of consent) if (state.review && !readable(client)) {
-      try { store.load(client, state.review.epoch); } catch { /* location remains disabled */ }
+      try { store.load(client, extractionEpoch(state.review)); } catch { /* location remains disabled */ }
     }
     options.hostWatch?.(options.enabled() ? readers().filter(id => !localWatch(id)) : []);
     if (!readers().length || !options.enabled() || timer) return;
@@ -585,9 +620,54 @@ export function createAgentLearning(options: Options) {
     get usesModel() { return [...consent.values()].some(state => !!state.review); },
     get pending() { return !!running; },
     get active() { return readers().length > 0 && options.enabled() && !stopped; },
-    deepReadCodex(mode?: unknown, modelId?: unknown) {
+    // The caller restricts candidates to this source. Resolve the live grant
+    // again before sending, even if the model call was queued in another task.
+    preferenceReview(client: string) {
+      if (!isHistorySource(client) || !authorized() || !readable(client)) return;
+      const review = consent.get(client)?.review;
+      if (review?.review_version !== 2 || review.mode === "light") return;
+      const viewer = options.context().viewer;
+      if (viewer.role !== "owner" || target()?.id !== review.model_id) return;
+      const resolve = () => {
+        if (!authorized() || !readable(client)) return;
+        const current = consent.get(client)?.review;
+        if (current?.review_version !== 2 || current.epoch !== review.epoch || current.mode !== review.mode ||
+            current.model_id !== review.model_id) return;
+        const owner = options.context().viewer;
+        if (owner.role !== "owner" || owner.user_id !== viewer.user_id) return;
+        const model = target();
+        return model?.id === review.model_id ? model : undefined;
+      };
+      const gateway: LlmGateway = {
+        async generate(envelope, budget, request) {
+          const model = resolve();
+          if (!model) throw Error("Preference review authorization changed");
+          const active = new AbortController();
+          const signal = request?.signal ? AbortSignal.any([request.signal, active.signal]) : active.signal;
+          signal.throwIfAborted();
+          queryReviews.set(active, { client, modelId: review.model_id });
+          // Same-process changes abort immediately. Check for another workbench
+          // revoking its grant only while a remote review is actually pending.
+          const guard = setInterval(() => { if (!resolve()) active.abort(); }, 500);
+          try {
+            const reply = await model.gateway.generate(envelope, budget, { ...request, signal });
+            signal.throwIfAborted();
+            if (!resolve()) throw Error("Preference review authorization changed");
+            return reply;
+          } finally {
+            clearInterval(guard);
+            queryReviews.delete(active);
+          }
+        },
+      };
+      return {
+        mode: review.mode, epoch: review.epoch, modelId: review.model_id, gateway,
+        authorized: () => !!resolve(), onUsage: (stats: ReviewStats) => store.add(stats),
+      };
+    },
+    deepReadCodex(mode?: unknown, modelId?: unknown, reviewVersion?: unknown) {
       if (stopped || !options.enabled() || !consent.has("codex") || !readable("codex") || running || !authorized() ||
-          !sameMode("codex", mode, modelId)) return false;
+          !sameMode("codex", mode, modelId, reviewVersion)) return false;
       void scan(true, false, true);
       return true;
     },
@@ -607,6 +687,7 @@ export function createAgentLearning(options: Options) {
             ...(location && state && !readable(client) && { location_changed: true }),
             ...(state ? {
             ...(isHistorySource(client) && { mode: state.review?.mode ?? "local",
+              ...(state.review && !state.review.review_version && { legacy_mode: true }),
               model_changed: !!state.review && model?.id !== state.review.model_id }),
             since: state.since, can_backfill: isHistorySource(client) && state.since > options.now() - week,
             ...results.get(client),
@@ -614,7 +695,7 @@ export function createAgentLearning(options: Options) {
         }),
       };
     },
-    setMode(client: unknown, mode: unknown, modelId: unknown, since: unknown) {
+    setMode(client: unknown, mode: unknown, modelId: unknown, since: unknown, reviewVersion?: unknown) {
       if (!isClient(client) || !isHistorySource(client) || !authorized()) return false;
       const current = consent.get(client);
       if (!current) return false;
@@ -622,18 +703,23 @@ export function createAgentLearning(options: Options) {
       const next: Consent = { since: current.since, handled: current.handled, location_id: current.location_id,
         source_epoch: current.source_epoch };
       if (mode !== "local") {
-        if (since !== current.since || (mode !== "hybrid" && mode !== "deep") ||
+        if (since !== current.since || !reviewMode(mode, reviewVersion) ||
             typeof modelId !== "string" || target()?.id !== modelId) return false;
-        if (current.review?.mode === mode && current.review.model_id === modelId) return true;
+        const prior = current.review;
+        if (prior?.mode === mode && prior.model_id === modelId && prior.review_version === reviewVersion) return true;
         next.review = { mode, model_id: modelId, epoch: randomUUID() };
+        if (reviewVersion === 2) {
+          next.review.review_version = 2;
+          if (prior?.review_version === 2 && prior.model_id === modelId) next.review.extraction_epoch = extractionEpoch(prior);
+        }
       } else if (!current.review) return true;
-      cancel();
+      cancel([client]);
       consent.set(client, next);
       try { save(); }
       catch (error) { consent.set(client, current); start(); throw error; }
       fingerprints.delete(client);
       results.delete(client);
-      store.clear(client);
+      if (!next.review?.extraction_epoch) store.clear(client);
       start();
       return true;
     },
@@ -643,12 +729,12 @@ export function createAgentLearning(options: Options) {
       return true;
     },
     // Widen only this existing grant, never all sources or a prompt hook.
-    backfill(client: unknown, mode?: unknown, modelId?: unknown) {
+    backfill(client: unknown, mode?: unknown, modelId?: unknown, reviewVersion?: unknown) {
       if (!isClient(client) || !isHistorySource(client) || stopped || !options.enabled() || !authorized()) return false;
       const current = consent.get(client);
       const since = options.now() - week;
-      if (!current || !readable(client) || current.since <= since || !sameMode(client, mode, modelId)) return false;
-      cancel();
+      if (!current || !readable(client) || current.since <= since || !sameMode(client, mode, modelId, reviewVersion)) return false;
+      cancel([client]);
       consent.set(client, { ...current, since });
       try { save(); }
       catch (error) { consent.set(client, current); start(); throw error; }
@@ -666,7 +752,7 @@ export function createAgentLearning(options: Options) {
       if (refreshGrants() === "unavailable" || consent.get(client)?.since !== previous) return false;
       const old = consent.get(client);
       if (!!old === enabled) return !recent;
-      cancel();
+      cancel([client]);
       if (enabled) consent.set(client, { location_id: location?.id, since: options.now() - (recent ? week : 0), handled: [],
         ...(isHistorySource(client) && { source_epoch: randomUUID() }) });
       else consent.delete(client);
